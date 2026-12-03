@@ -384,7 +384,12 @@ func TestAtomicWithdrawalSurvivesRecovery(t *testing.T) {
 				}{
 					{"confirmed", fresh, raw}, {"unverified", stale, before},
 				} {
-					recovered, _, err := new(ManagedResourceWriter).resolvePendingIntent(t.Context(), owner, test.live, raw, "", converter, hash, base, secret)
+					stored, err := decodeResourceIntent(secret.Data)
+					if err != nil {
+						t.Fatal(err)
+					}
+					loaded := resourceHistory{confirmed: base, pending: stored, secret: secret}
+					recovered, err := new(ManagedResourceWriter).resolvePendingIntent(t.Context(), owner, test.live, raw, converter, hash, loaded)
 					if err != nil {
 						t.Fatal(err)
 					}

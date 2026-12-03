@@ -963,12 +963,14 @@ HandleResource(Publish/Update/Delete)
 
 **HandleResource Call Chain**:
 ```
-HandleResource(Publish/Update/Delete)
+HandleResource(Publish/Update)
     -> TemplateParseWithBaseline  (get OperatorBaseline -> deep-merge Spec -> template-render entire Spec)
     -> HandlePreActions           (execute pre-actions)
     -> handleExtraResource        (publish extra resources - same as Middleware)
     -> handleRBAC                 (generate SA + Role/ClusterRole + RB/CRB)
-    -> buildDeployment            (create/update/delete Deployment, set ControllerReference)
+    -> buildDeployment            (create or update Deployment, set ControllerReference)
+HandleResource(Delete)
+    -> hydrateDeleteContext -> handleExtraResource -> handleRBAC -> k8s.DeleteDeployment
 ```
 
 ### 5.4 MiddlewareOperatorBaseline Controller
@@ -1088,7 +1090,7 @@ HandleResource(Publish)
 | `TemplateParseWithBaseline` | Get OperatorBaseline -> merge entire Spec -> render -> HandlePreActions |
 | `HandleResource` | Orchestrator: template parsing -> PreActions -> extra resources -> RBAC -> Deployment |
 | `handleRBAC` | Iterate permissions -> generate SA + Role/ClusterRole + RoleBinding/ClusterRoleBinding |
-| `buildDeployment` | Deserialize Deployment -> set name/namespace/labels/ownerRef -> create/update/delete |
+| `buildDeployment` | Deserialize Deployment -> set name/namespace/labels/ownerRef -> create or update |
 | `CompareDeployment` | Compare actual Deployment with expected, restore if inconsistent |
 
 #### middlewarepackage (pkg/service/middlewarepackage/)

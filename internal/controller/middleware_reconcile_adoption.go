@@ -94,7 +94,7 @@ func (r *MiddlewareReconciler) captureMiddlewarePause(ctx context.Context, mid *
 		}
 		if err := r.patchMiddlewarePauseStatus(ctx, mid, func(status *v1.MiddlewareStatus) {
 			markReconcilePaused(ctx, &status.Conditions, mid.Generation)
-			clearReconcileAdoptionCondition(&status.Conditions)
+			removeCondition(&status.Conditions, v1.CondTypeReconcileAdoption)
 		}); err != nil {
 			return true, ctrl.Result{}, err
 		}
@@ -107,7 +107,7 @@ func (r *MiddlewareReconciler) captureMiddlewarePause(ctx context.Context, mid *
 	}
 	if err := k8s.NewManagedResourceWriter(r.Client).PublishReconcilePauseSnapshot(ctx, mid, snapshot, func(status *v1.MiddlewareStatus) {
 		markReconcilePaused(ctx, &status.Conditions, mid.Generation)
-		clearReconcileAdoptionCondition(&status.Conditions)
+		removeCondition(&status.Conditions, v1.CondTypeReconcileAdoption)
 	}); err != nil {
 		return true, ctrl.Result{}, err
 	}
@@ -183,10 +183,10 @@ func (r *MiddlewareReconciler) finalizeMiddlewareReconcileResume(ctx context.Con
 			return
 		}
 		status.ReconcilePause = nil
-		clearReconcilePaused(&status.Conditions)
+		removeCondition(&status.Conditions, v1.CondTypeReconcilePaused)
 		// A previous failed merge must not keep the Middleware Unavailable after
 		// an explicitly approved apply or a later merged apply has succeeded.
-		clearReconcileAdoptionCondition(&status.Conditions)
+		removeCondition(&status.Conditions, v1.CondTypeReconcileAdoption)
 		cleared = true
 	}); err != nil {
 		return err
@@ -197,8 +197,8 @@ func (r *MiddlewareReconciler) finalizeMiddlewareReconcileResume(ctx context.Con
 	if err := k8s.NewManagedResourceWriter(r.Client).CleanupReconcilePauseSnapshot(ctx, mid, mid.Status.ReconcilePause); err != nil {
 		log.FromContext(ctx).Error(err, "pause Secret cleanup deferred to background collection", "name", mid.Name, "namespace", mid.Namespace)
 	}
-	clearReconcilePaused(&mid.Status.Conditions)
-	clearReconcileAdoptionCondition(&mid.Status.Conditions)
+	removeCondition(&mid.Status.Conditions, v1.CondTypeReconcilePaused)
+	removeCondition(&mid.Status.Conditions, v1.CondTypeReconcileAdoption)
 	return nil
 }
 

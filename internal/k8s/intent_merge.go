@@ -18,6 +18,7 @@ package k8s
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -90,9 +91,12 @@ func supplementIntentDefaults(converter managedfields.TypeConverter, source, raw
 	if err != nil {
 		return nil, fmt.Errorf("cannot inspect declared resource fields for defaults")
 	}
-	effectiveFields, err := effectiveDesired.ToFieldSet()
-	if err != nil {
-		return nil, fmt.Errorf("cannot inspect effective resource fields for defaults")
+	effectiveFields := rawFields
+	if effectiveDesired != rawDesired {
+		effectiveFields, err = effectiveDesired.ToFieldSet()
+		if err != nil {
+			return nil, fmt.Errorf("cannot inspect effective resource fields for defaults")
+		}
 	}
 	include := fieldpath.NewSet()
 	candidates.Iterate(func(path fieldpath.Path) {
@@ -215,6 +219,10 @@ func intentDefaultsObjects(converter managedfields.TypeConverter, objects ...*un
 		}
 		if obj.GroupVersionKind() != objects[0].GroupVersionKind() || obj.GetName() != objects[0].GetName() || obj.GetNamespace() != objects[0].GetNamespace() {
 			return nil, fmt.Errorf("resource intent defaults requires matching apiVersion, kind, name and namespace")
+		}
+		if previous := slices.Index(objects[:i], obj); previous >= 0 {
+			parsed[i] = parsed[previous]
+			continue
 		}
 		var err error
 		parsed[i], err = converter.ObjectToTyped(intentMergeScope(obj))

@@ -180,7 +180,7 @@ var _ = Describe("MO Configuration deletion", func() {
 				finishDeletion()
 				expectDeleted(target)
 			})
-			It("retains both namespaces and the finalizer until the explicit namespace resolves", func() {
+			It("uses the published identity or waits until the explicit namespace resolves", func() {
 				target := &corev1.ConfigMap{}
 				manifest := configMapManifest()
 				publish(manifest, target, client.ObjectKey{Name: targetName, Namespace: "default"})
@@ -190,13 +190,15 @@ var _ = Describe("MO Configuration deletion", func() {
 				}
 				changeTemplate(strings.Replace(manifest, "namespace: default", `namespace: '{{ required "target namespace missing" .Globe.absent }}'`, 1))
 				Expect(k8sClient.Delete(ctx, owner)).To(Succeed())
-				Expect(reconcile()).To(HaveOccurred())
-				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(owner), owner)).To(Succeed())
-				Expect(owner.DeletionTimestamp).NotTo(BeNil())
-				Expect(owner.Finalizers).To(ContainElement(v1.FinalizerMiddlewareOperator))
-				expectUnchanged(target)
-				expectUnchanged(decoy)
-				changeTemplate(manifest)
+				if history == "without inventory" {
+					Expect(reconcile()).To(HaveOccurred())
+					Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(owner), owner)).To(Succeed())
+					Expect(owner.DeletionTimestamp).NotTo(BeNil())
+					Expect(owner.Finalizers).To(ContainElement(v1.FinalizerMiddlewareOperator))
+					expectUnchanged(target)
+					expectUnchanged(decoy)
+					changeTemplate(manifest)
+				}
 				finishDeletion()
 				expectDeleted(target)
 				expectUnchanged(decoy)

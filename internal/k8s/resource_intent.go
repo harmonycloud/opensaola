@@ -137,7 +137,8 @@ func (w *ManagedResourceWriter) preflightResourceIntent(ctx context.Context, own
 	if err != nil {
 		return err
 	}
-	_, err = converter.ObjectToTyped(intentObject(desired))
+	input := intentObject(desired)
+	_, err = converter.ObjectToTyped(input)
 	if err != nil {
 		return fmt.Errorf("rendered intent does not match the resource schema")
 	}
@@ -151,11 +152,11 @@ func (w *ManagedResourceWriter) preflightResourceIntent(ctx context.Context, own
 	if err := w.Client.Create(ctx, preview, w.createFieldOwner(preview), client.DryRunAll); err != nil {
 		return err
 	}
-	input := intentObject(desired)
-	if err := ValidateDeclaredResourceIntent(converter, input, intentObject(preview)); err != nil {
+	accepted := intentObject(preview)
+	if err := ValidateDeclaredResourceIntent(converter, input, accepted); err != nil {
 		return err
 	}
-	effective, err := CaptureResourceIntentDefaults(converter, input, input, input, intentObject(preview))
+	effective, err := CaptureResourceIntentDefaults(converter, input, input, input, accepted)
 	if err != nil {
 		return err
 	}
@@ -216,64 +217,77 @@ func verifyIntentIdentity(owner client.Object, live, desired *unstructured.Unstr
 	return nil
 }
 
+// A single read supplies the last confirmed declaration, any pending write,
+// and the Secret version used for optimistic concurrency.
+type resourceHistory struct {
+	confirmed *resourceIntent
+	pending   *resourceIntent
+	secret    *corev1.Secret
+}
+
 func (w *ManagedResourceWriter) loadResourceIntent(ctx context.Context, owner client.Object, live *unstructured.Unstructured, configuration string) (*resourceIntent, *corev1.Secret, error) {
-	return w.loadResourceHistory(ctx, owner, live, configuration, false)
+	history, err := w.loadResourceHistory(ctx, owner, live, configuration, false)
+	return history.confirmed, history.secret, err
 }
 
 // Adoption can encounter an old owner's pointer. Only history for this exact
 // owner and target lifetime is eligible for use as deletion evidence.
-func (w *ManagedResourceWriter) loadResourceHistory(ctx context.Context, owner client.Object, live *unstructured.Unstructured, configuration string, adopting bool) (*resourceIntent, *corev1.Secret, error) {
+func (w *ManagedResourceWriter) loadResourceHistory(ctx context.Context, owner client.Object, live *unstructured.Unstructured, configuration string, adopting bool) (resourceHistory, error) {
 	stable := &corev1.Secret{}
 	key := client.ObjectKey{Namespace: owner.GetNamespace(), Name: intentLedgerName(owner, live, configuration)}
 	if err := w.Reader.Get(ctx, key, stable); err == nil {
 		rec, err := readIntentLedger(stable, owner, live, configuration)
 		if err != nil {
-			return nil, nil, err
+			return resourceHistory{}, err
 		}
 		if rec.Attempt != nil {
-			return rec.DeletionBase, stable, nil
+			return resourceHistory{confirmed: rec.DeletionBase, pending: rec, secret: stable}, nil
 		}
-		return rec, stable, nil
+		return resourceHistory{confirmed: rec, secret: stable}, nil
 	} else if !apierrors.IsNotFound(err) {
-		return nil, nil, err
+		return resourceHistory{}, err
 	}
 	name := live.GetAnnotations()[AnnotationResourceIntent]
 	if name == "" {
-		return nil, nil, nil
+		return resourceHistory{}, nil
 	}
 	secret := &corev1.Secret{}
 	if err := w.Reader.Get(ctx, client.ObjectKey{Namespace: owner.GetNamespace(), Name: name}, secret); err != nil {
 		if adopting && name != key.Name && apierrors.IsNotFound(err) {
-			return nil, nil, nil
+			return resourceHistory{}, nil
 		}
-		return nil, nil, fmt.Errorf("read resource intent record %s: %w", name, err)
+		return resourceHistory{}, fmt.Errorf("read resource intent record %s: %w", name, err)
 	}
 	if adopting && !metav1.IsControlledBy(secret, owner) {
-		return nil, nil, nil
+		return resourceHistory{}, nil
 	}
 	if secret.Immutable == nil || !*secret.Immutable || secret.Labels[intentRecordLabel] != string(owner.GetUID()) || secret.DeletionTimestamp != nil {
-		return nil, nil, managedWriteBlocked("invalid resource intent record")
+		return resourceHistory{}, managedWriteBlocked("invalid resource intent record")
 	}
 	ref := metav1.GetControllerOf(secret)
 	expected, err := intentOwnerReference(owner)
 	if err != nil {
-		return nil, nil, err
+		return resourceHistory{}, err
 	}
 	if ref == nil || ref.UID != expected.UID || ref.Name != expected.Name || ref.Kind != expected.Kind || ref.APIVersion != expected.APIVersion {
-		return nil, nil, managedWriteBlocked("resource intent record owner mismatch")
+		return resourceHistory{}, managedWriteBlocked("resource intent record owner mismatch")
 	}
 	record, err := decodeResourceIntent(secret.Data)
 	if err != nil || !supportedResourceIntentVersion(record.Version) || record.Desired == nil || record.Pause != nil {
-		return nil, nil, managedWriteBlocked("invalid resource intent record data")
+		return resourceHistory{}, managedWriteBlocked("invalid resource intent record data")
 	}
 	if record.OwnerUID != owner.GetUID() || record.ResourceUID != live.GetUID() || record.Configuration != configuration || !sameIntentResource(record.Desired.GroupVersionKind(), live.GroupVersionKind()) || client.ObjectKeyFromObject(record.Desired) != client.ObjectKeyFromObject(live) {
-		return nil, nil, managedWriteBlocked("resource intent record identity mismatch")
+		return resourceHistory{}, managedWriteBlocked("resource intent record identity mismatch")
 	}
 	effective, err := effectiveResourceIntent(record, secret)
 	if err != nil {
-		return nil, nil, err
+		return resourceHistory{}, err
 	}
-	return effective, secret, nil
+	history := resourceHistory{confirmed: effective, secret: secret}
+	if effective.pendingDeletion {
+		history.pending = record
+	}
+	return history, nil
 }
 
 func intentOwnerReference(owner client.Object) (metav1.OwnerReference, error) {
@@ -336,13 +350,14 @@ func (w *ManagedResourceWriter) initializeResourceIntent(ctx context.Context, ow
 		return err
 	}
 	input := intentObject(desired)
-	plan, err := PlanDeclaredResourceIntent(converter, nil, intentObject(live), input, input, nil)
+	liveInput := intentObject(live)
+	plan, err := PlanDeclaredResourceIntent(converter, nil, liveInput, input, input, nil)
 	if err != nil {
 		return err
 	}
 	effective := input
 	if createdResponse {
-		effective, err = CaptureResourceIntentDefaults(converter, input, input, input, intentObject(live))
+		effective, err = CaptureResourceIntentDefaults(converter, input, input, input, liveInput)
 		if err != nil {
 			return err
 		}
@@ -355,17 +370,17 @@ func (w *ManagedResourceWriter) initializeResourceIntent(ctx context.Context, ow
 		if err = plan.Validate(converter, intentObject(current)); err != nil {
 			return err
 		}
-		base, previous, err := w.loadResourceIntent(ctx, owner, current, configuration)
+		history, err := w.loadResourceHistory(ctx, owner, current, configuration, false)
 		if err != nil {
 			return err
 		}
-		base, previous, err = w.resolvePendingIntent(ctx, owner, current, desired, configuration, converter, hash, base, previous)
+		base, err := w.resolvePendingIntent(ctx, owner, current, desired, converter, hash, history)
 		if err == nil && base != nil {
 			return nil
 		}
 		if err == nil {
 			candidate := newIntentCandidate(owner, current, input, effective, configuration, hash, nil)
-			err = w.publishIntent(ctx, owner, current, current.DeepCopy(), candidate, base, previous, plan, converter, nil)
+			err = w.publishIntent(ctx, owner, current, current.DeepCopy(), candidate, base, history.secret, plan, converter, nil)
 		}
 		if !apierrors.IsConflict(err) {
 			return err
@@ -413,17 +428,18 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 	if err != nil {
 		return err
 	}
-	record, previous, err := w.loadResourceHistory(ctx, owner, live, configuration, adopting)
+	history, err := w.loadResourceHistory(ctx, owner, live, configuration, adopting)
 	if err != nil {
 		return err
 	}
-	migrating := record != nil && (record.Desired.GroupVersionKind() != live.GroupVersionKind() || !record.matchesSchema(schemaHash))
+	base := history.confirmed
+	migrating := base != nil && (base.Desired.GroupVersionKind() != live.GroupVersionKind() || !base.matchesSchema(schemaHash))
 	defer func() {
 		if migrating && retErr != nil {
 			retErr = fmt.Errorf("field topology migration: %w", retErr)
 		}
 	}()
-	record, previous, err = w.resolvePendingIntent(ctx, owner, live, desired, configuration, converter, schemaHash, record, previous)
+	record, err := w.resolvePendingIntent(ctx, owner, live, desired, converter, schemaHash, history)
 	if err != nil {
 		return err
 	}
@@ -459,7 +475,8 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 	if record != nil && record.atomicReleaseReceipt != "" {
 		mode = retryAfterAtomicRelease
 	}
-	mergeLive := intentObject(live)
+	liveInput := intentObject(live)
+	mergeLive := liveInput
 	var preserved []string
 	var legacyChecks, legacyReleases []DeclaredDeletionCheck
 	if record != nil && record.Version == 1 {
@@ -499,7 +516,7 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 	// Carry system and lifecycle metadata from live. The merge only authors the
 	// rendered business surface and labels/annotations.
 	after := live.DeepCopy()
-	for key := range intentObject(live).Object {
+	for key := range liveInput.Object {
 		if key != "metadata" && key != "apiVersion" && key != "kind" {
 			delete(after.Object, key)
 		}
@@ -510,7 +527,7 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 		}
 	}
 	annotations := after.GetAnnotations()
-	for key := range intentObject(live).GetAnnotations() {
+	for key := range liveInput.GetAnnotations() {
 		delete(annotations, key)
 	}
 	if annotations == nil {
@@ -539,6 +556,7 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 			return err
 		}
 	}
+	previous := history.secret
 	if !adopting && isIntentLedger(previous) && !ledgerPending(previous) && live.GetAnnotations()[AnnotationResourceIntent] == previous.Name && record != nil && record.versionSource == nil && record.Version == currentResourceIntentVersion && record.matchesSchema(schemaHash) &&
 		value.Equals(value.NewValueInterface(record.Desired.Object), value.NewValueInterface(input.Object)) &&
 		(value.Equals(value.NewValueInterface(live.Object), value.NewValueInterface(after.Object)) || declaredNativeObjectEquivalent(live, after)) {
@@ -550,10 +568,11 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 	if err != nil {
 		return err
 	}
-	if err := plan.Validate(converter, intentObject(accepted)); err != nil {
+	acceptedInput := intentObject(accepted)
+	if err := plan.Validate(converter, acceptedInput); err != nil {
 		return err
 	}
-	effective, err := CaptureResourceIntentDefaults(converter, input, effectiveInput, intentObject(after), intentObject(accepted))
+	effective, err := CaptureResourceIntentDefaults(converter, input, effectiveInput, intentObject(after), acceptedInput)
 	if err != nil {
 		return err
 	}

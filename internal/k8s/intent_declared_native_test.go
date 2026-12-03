@@ -299,6 +299,20 @@ func TestDeclaredEnvOrderAcrossRecovery(t *testing.T) {
 	}
 }
 
+func TestActionEditsNativeToleration(t *testing.T) {
+	live := declaredPodObject(t, `{"tolerations":[{"key":"pool","operator":"Equal","value":"old","effect":"NoSchedule"}]}`)
+	edit := declaredPodObject(t, `{"tolerations":[{"value":"new"}]}`)
+	want := declaredPodObject(t, `{"tolerations":[{"key":"pool","operator":"Equal","value":"new","effect":"NoSchedule"}]}`)
+	before := live.DeepCopy()
+	result, err := OverlayActionFields(declaredNativePodConverter(t), live, edit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(result.Object, want.Object) || !reflect.DeepEqual(live.Object, before.Object) {
+		t.Fatalf("toleration edit returned %s from %s", intentTestJSON(result), intentTestJSON(live))
+	}
+}
+
 func TestCustomContainerEnvPreservesLiveOrder(t *testing.T) {
 	c := declaredTestConverter(t)
 	live := intentTestObject(t, `{"template":{"spec":{"containers":[{"name":"app","env":[{"name":"B"},{"name":"A"}]}]}}}`)

@@ -235,61 +235,51 @@ func (w *ManagedResourceWriter) finishLedger(ctx context.Context, owner client.O
 	return err
 }
 
-func (w *ManagedResourceWriter) resolvePendingIntent(ctx context.Context, owner client.Object, live, desired *unstructured.Unstructured, config string, converter managedfields.TypeConverter, hash string, base *resourceIntent, previous *corev1.Secret) (*resourceIntent, *corev1.Secret, error) {
-	var err error
-	base, err = w.historyForVersion(ctx, owner, converter, hash, base, live, desired)
-	if err != nil {
-		return nil, nil, err
+func (w *ManagedResourceWriter) resolvePendingIntent(ctx context.Context, owner client.Object, live, desired *unstructured.Unstructured, converter managedfields.TypeConverter, hash string, history resourceHistory) (*resourceIntent, error) {
+	base, err := w.historyForVersion(ctx, owner, converter, hash, history.confirmed, live, desired)
+	if err != nil || history.pending == nil {
+		return base, err
 	}
-	if previous == nil {
-		return base, previous, nil
-	}
+	previous := history.secret
 	if !isIntentLedger(previous) {
-		return w.resolveLegacyPending(ctx, owner, converter, hash, live, desired, base, previous)
+		return w.resolveLegacyPending(ctx, owner, converter, hash, live, desired, base, history.pending)
 	}
-	if !ledgerPending(previous) {
-		return base, previous, nil
-	}
-	pending, err := readIntentLedger(previous, owner, live, config)
+	pending, err := w.historyForVersion(ctx, owner, converter, hash, history.pending, live, desired)
 	if err != nil {
-		return nil, nil, err
-	}
-	pending, err = w.historyForVersion(ctx, owner, converter, hash, pending, live, desired)
-	if err != nil {
-		return nil, nil, fmt.Errorf("pending field topology migration: %w", err)
+		return nil, fmt.Errorf("pending field topology migration: %w", err)
 	}
 	if err := w.verifyIntentSchema(ctx, owner, converter, hash, base, live, pending.Desired); err != nil {
-		return nil, nil, fmt.Errorf("pending field topology migration: %w", err)
+		return nil, fmt.Errorf("pending field topology migration: %w", err)
 	}
 	if err := w.verifyIntentSchema(ctx, owner, converter, hash, pending, live, pending.Desired); err != nil {
-		return nil, nil, fmt.Errorf("pending field topology migration: %w", err)
+		return nil, fmt.Errorf("pending field topology migration: %w", err)
 	}
 	// The original live read preceded the ledger read. Only a fresh observation
 	// can prove a target resourceVersion fence was crossed.
 	actual := live.DeepCopy()
 	if err = w.Reader.Get(ctx, client.ObjectKeyFromObject(live), actual); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if actual.GetResourceVersion() != live.GetResourceVersion() || actual.GetUID() != live.GetUID() {
-		return nil, nil, ledgerConflict(previous.Name)
+		return nil, ledgerConflict(previous.Name)
 	}
 	if live.GetResourceVersion() == pending.BaseResourceVersion {
 		// A timed-out request may still commit. Expire its RV before replacing
 		// the pending slot (including when the user withdrew the change).
-		if err := w.checkIntentWriteOwner(ctx, owner, live, config); err != nil {
-			return nil, nil, err
+		if err := w.checkIntentWriteOwner(ctx, owner, live, pending.Configuration); err != nil {
+			return nil, err
 		}
 		fence := previous.DeepCopy()
 		fence.UID = types.UID(pending.Attempt.ID)
 		gc := ResourceIntentCollector{Client: w.Client, Reader: w.Reader}
 		if err := gc.fencePublication(ctx, live, fence); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, nil, ledgerConflict(previous.Name)
+		return nil, ledgerConflict(previous.Name)
 	}
 	checks, err := RestoreDeletionChecks(pending.Attempt.Deletions)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	// Older pending attempts relied on whole-value comparison for withdrawn
 	// atomic children. Recover those obligations from the two immutable raw
@@ -302,29 +292,29 @@ func (w *ManagedResourceWriter) resolvePendingIntent(ctx context.Context, owner 
 			history, err = PlanDeclaredResourceIntent(converter, base.Desired, base.Desired, pending.Desired, pending.Desired, nil)
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		checks = append(checks, history.atomicReleases...)
 	}
 	plan, err := NewDeclaredValidationPlan(converter, pending.Desired, checks, pending.Attempt.NamedEmptyLists...)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	operation := live.GetAnnotations()[AnnotationResourceIntentOperation]
-	identityOK := verifyIntentIdentity(owner, live, pending.Desired, config) == nil
+	identityOK := verifyIntentIdentity(owner, live, pending.Desired, pending.Configuration) == nil
 	if operation == pending.Attempt.ID && identityOK && plan.Validate(converter, intentObject(live)) == nil {
 		if pending.versionSource != nil {
 			if err := w.archiveCurrentSchema(ctx, owner, converter); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 		}
 		if err := w.finishLedger(ctx, owner, live, previous, pending); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		pending.Attempt = nil
 		pending.versionSource = nil
 		pending.DeletionBase = nil
-		return pending, previous, nil
+		return pending, nil
 	}
 	// No target receipt and the RV was fenced by our own recovery, or a
 	// competing write expired the original RV before any business write.
@@ -336,14 +326,14 @@ func (w *ManagedResourceWriter) resolvePendingIntent(ctx context.Context, owner 
 		// old confirmed baseline for every outstanding granular/whole deletion.
 		retryBase := *base
 		retryBase.atomicReleaseReceipt = operation
-		return &retryBase, previous, nil
+		return &retryBase, nil
 	}
 	if !fenced && !sameDeclaration {
 		if !previousProjectionSatisfied(converter, base, pending, live) {
-			return nil, nil, managedWriteBlocked("pending field transaction only partially verified; restore the previous or pending declaration before retrying")
+			return nil, managedWriteBlocked("pending field transaction only partially verified; restore the previous or pending declaration before retrying")
 		}
 	}
-	return base, previous, nil
+	return base, nil
 }
 
 // Accept a changed declaration after a failed mixed write only if even the
@@ -352,33 +342,27 @@ func previousProjectionSatisfied(c managedfields.TypeConverter, base, pending *r
 	if base == nil {
 		return false
 	}
-	p, err := PlanDeclaredResourceIntent(c, pending.Desired, intentObject(live), base.Desired, base.Desired, nil)
+	liveInput := intentObject(live)
+	p, err := PlanDeclaredResourceIntent(c, pending.Desired, liveInput, base.Desired, base.Desired, nil)
 	if err != nil {
 		return false
 	}
 	p.DeletionChecks = append(p.DeletionChecks, p.atomicReleases...)
-	return p.Validate(c, intentObject(live)) == nil
+	return p.Validate(c, liveInput) == nil
 }
 
 // An old v2 pending payload predates persisted checks. Reconstruct only the
 // obligations justified by the original baseline and its topology.
-func (w *ManagedResourceWriter) resolveLegacyPending(ctx context.Context, owner client.Object, c managedfields.TypeConverter, hash string, live, desired *unstructured.Unstructured, base *resourceIntent, s *corev1.Secret) (*resourceIntent, *corev1.Secret, error) {
-	if base == nil || !base.pendingDeletion {
-		return base, s, nil
-	}
-	candidate, err := decodeResourceIntent(s.Data)
+func (w *ManagedResourceWriter) resolveLegacyPending(ctx context.Context, owner client.Object, c managedfields.TypeConverter, hash string, live, desired *unstructured.Unstructured, base, candidate *resourceIntent) (*resourceIntent, error) {
+	candidate, err := w.historyForVersion(ctx, owner, c, hash, candidate, live, desired)
 	if err != nil {
-		return nil, nil, err
-	}
-	candidate, err = w.historyForVersion(ctx, owner, c, hash, candidate, live, desired)
-	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := w.verifyIntentSchema(ctx, owner, c, hash, base, live, candidate.Desired); err != nil {
-		return nil, nil, fmt.Errorf("legacy pending field topology migration: %w", err)
+		return nil, fmt.Errorf("legacy pending field topology migration: %w", err)
 	}
 	if err := w.verifyIntentSchema(ctx, owner, c, hash, candidate, live, candidate.Desired); err != nil {
-		return nil, nil, fmt.Errorf("legacy pending field topology migration: %w", err)
+		return nil, fmt.Errorf("legacy pending field topology migration: %w", err)
 	}
 	before := base.Desired
 	if base.Effective != nil {
@@ -392,14 +376,14 @@ func (w *ManagedResourceWriter) resolveLegacyPending(ctx context.Context, owner 
 	if base.Version == 1 {
 		legacy, e := PlanLegacyResourceIntentDeletions(c, before, before, effective, nil)
 		if e != nil {
-			return nil, nil, e
+			return nil, e
 		}
 		plan, err = NewDeclaredValidationPlan(c, candidate.Desired, append(legacy.DeletionChecks, legacy.atomicReleases...))
 	} else {
 		plan, err = PlanDeclaredResourceIntent(c, before, before, effective, candidate.Desired, nil)
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	plan.DeletionChecks = append(plan.DeletionChecks, plan.atomicReleases...)
 	if plan.Validate(c, intentObject(live)) == nil {
@@ -407,10 +391,10 @@ func (w *ManagedResourceWriter) resolveLegacyPending(ctx context.Context, owner 
 		if candidate.versionSource != nil {
 			candidate.versionSource.DeletionBase = nil
 		}
-		return candidate, s, nil
+		return candidate, nil
 	}
 	if !reflect.DeepEqual(intentObject(desired).Object, candidate.Desired.Object) && !previousProjectionSatisfied(c, base, candidate, live) {
-		return nil, nil, managedWriteBlocked("legacy pending field transaction is only partially verified")
+		return nil, managedWriteBlocked("legacy pending field transaction is only partially verified")
 	}
-	return base, s, nil
+	return base, nil
 }

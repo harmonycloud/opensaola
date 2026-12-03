@@ -45,7 +45,7 @@ func TestReconcilePausedConditionLifecycle(t *testing.T) {
 	if got := pausedCondition(t, conditions).LastTransitionTime; !got.Equal(&pauseStartedAt) {
 		t.Fatalf("pause transition time changed from %v to %v", pauseStartedAt, got)
 	}
-	if removed := clearReconcilePaused(&conditions); !removed {
+	if removed := removeCondition(&conditions, v1.CondTypeReconcilePaused); !removed {
 		t.Fatal("pause marker was not removed")
 	}
 	if hasReconcilePaused(conditions) {

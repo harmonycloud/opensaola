@@ -190,11 +190,12 @@ func TestPendingLedgerAtomicWithdrawalBeforeUpgrade(t *testing.T) {
 				t.Fatal(err)
 			}
 			cli := intentUnitClient(t, owner, live, ledger)
-			if err := cli.Get(t.Context(), client.ObjectKeyFromObject(ledger), ledger); err != nil {
+			writer := &ManagedResourceWriter{Client: cli, Reader: cli}
+			loaded, err := writer.loadResourceHistory(t.Context(), owner, live, "", false)
+			if err != nil {
 				t.Fatal(err)
 			}
-			writer := &ManagedResourceWriter{Client: cli, Reader: cli}
-			recovered, _, err := writer.resolvePendingIntent(t.Context(), owner, live, raw, "", converter, schemaHash, history, ledger)
+			recovered, err := writer.resolvePendingIntent(t.Context(), owner, live, raw, converter, schemaHash, loaded)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -355,7 +356,7 @@ func TestAtomicReleaseRetriesAfterInvalidCommittedReceipt(t *testing.T) {
 			if err != nil || !reflect.DeepEqual(final, map[string]string{"max": "2", "limit": "default"}) || hook.writes != 2 {
 				t.Fatalf("final=%v total business writes=%d error=%v", final, hook.writes, err)
 			}
-			record, ledger, err := restarted.loadResourceHistory(ctx, owner, live, "", false)
+			record, ledger, err := restarted.loadResourceIntent(ctx, owner, live, "")
 			if err != nil || record == nil || ledgerPending(ledger) || !reflect.DeepEqual(record.Desired.Object, intentObject(raw).Object) {
 				t.Fatalf("retry did not confirm the new raw declaration: %v", err)
 			}

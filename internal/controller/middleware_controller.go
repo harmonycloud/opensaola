@@ -68,6 +68,16 @@ func currentFalseCondition(conditions []metav1.Condition, generation int64) (met
 	return metav1.Condition{}, false
 }
 
+// Keep an upgrade failure visible until all other conditions have recovered.
+func clearCompletedUpgradeCondition(conditions *[]metav1.Condition) {
+	for _, c := range *conditions {
+		if c.Type != v1.CondTypeUpdating && c.Status != metav1.ConditionTrue {
+			return
+		}
+	}
+	removeCondition(conditions, v1.CondTypeUpdating)
+}
+
 // A package switch can change the published resources without changing the
 // owner's generation. Old controllers persisted these failures as plain text.
 func needsFieldTopologyRetry(conditions []metav1.Condition, generation int64, primary bool) bool {
@@ -97,104 +107,7 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	if !mid.DeletionTimestamp.IsZero() {
-		log.FromContext(ctx).Info("Middleware entering deletion branch",
-			"name", mid.Name,
-			"namespace", mid.Namespace,
-			"hasFinalizer", controllerutil.ContainsFinalizer(mid, v1.FinalizerMiddleware),
-			"deletionTimestamp", mid.GetDeletionTimestamp(),
-			"packageName", mid.GetLabels()[v1.LabelPackageName],
-			"configurationsCount", len(mid.Spec.Configurations),
-		)
-		if controllerutil.ContainsFinalizer(mid, v1.FinalizerMiddleware) {
-			resolved, usedLegacy, legacyReason, resolveErr := middleware.ResolveDeleteContext(ctx, r.Client, mid)
-			path := "mainline"
-			if usedLegacy {
-				path = "legacy"
-			}
-			cleanupResult := "success"
-			if resolveErr != nil {
-				if !middleware.CanSkipDeleteCleanup(mid) {
-					log.FromContext(ctx).Error(resolveErr, "Middleware delete context resolution failed",
-						"name", mid.Name,
-						"namespace", mid.Namespace,
-						"path", path,
-						"finalizer_action", "keep",
-						"legacy_reason", legacyReason,
-						"cleanup_result", "error",
-					)
-					return ctrl.Result{}, resolveErr
-				}
-				cleanupResult = "skipped"
-				log.FromContext(ctx).Info("Middleware delete cleanup skipped because no managed resources were created",
-					"warning", true,
-					"name", mid.Name,
-					"namespace", mid.Namespace,
-					"path", path,
-					"finalizer_action", "remove",
-					"legacy_reason", legacyReason,
-					"cleanup_result", cleanupResult,
-					"resolve_error", resolveErr.Error(),
-				)
-			} else if cleanErr := middleware.HandleResource(ctx, r.Client, consts.HandleActionDelete, resolved); cleanErr != nil {
-				if !middleware.CanSkipDeleteCleanup(resolved) {
-					log.FromContext(ctx).Error(cleanErr, "Middleware cleanup failed",
-						"name", mid.Name,
-						"namespace", mid.Namespace,
-						"path", path,
-						"finalizer_action", "keep",
-						"legacy_reason", legacyReason,
-						"cleanup_result", "error",
-					)
-					return ctrl.Result{}, cleanErr
-				}
-				cleanupResult = "skipped"
-				log.FromContext(ctx).Info("Middleware delete cleanup skipped after cleanup error because no managed resources were created",
-					"warning", true,
-					"name", mid.Name,
-					"namespace", mid.Namespace,
-					"path", path,
-					"finalizer_action", "remove",
-					"legacy_reason", legacyReason,
-					"cleanup_result", cleanupResult,
-					"cleanup_error", cleanErr.Error(),
-				)
-			}
-			if updateErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				latest, getErr := k8s.GetMiddleware(ctx, r.Client, req.Name, req.Namespace)
-				if getErr != nil {
-					return getErr
-				}
-				if latest.UID != mid.UID {
-					return nil // The finalizer belonged to the previous owner.
-				}
-				controllerutil.RemoveFinalizer(latest, v1.FinalizerMiddleware)
-				return r.Update(ctx, latest)
-			}); updateErr != nil {
-				if !apiErrors.IsNotFound(updateErr) {
-					return ctrl.Result{}, updateErr
-				}
-			}
-			r.Recorder.Event(mid, "Normal", "Deleted", "Middleware cleanup completed")
-			log.FromContext(ctx).Info("Middleware deletion cleanup completed",
-				"name", mid.Name,
-				"namespace", mid.Namespace,
-				"path", path,
-				"finalizer_action", "remove",
-				"legacy_reason", legacyReason,
-				"cleanup_result", cleanupResult,
-			)
-		} else {
-			log.FromContext(ctx).Info("Middleware has no finalizer on deletion, skipping cleanup",
-				"warning", true,
-				"name", mid.Name,
-				"namespace", mid.Namespace,
-				"path", "mainline",
-				"finalizer_action", "missing",
-				"legacy_reason", "",
-				"cleanup_result", "skipped",
-			)
-		}
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.deleteMiddleware(ctx, mid)
 	}
 	if !controllerutil.ContainsFinalizer(mid, v1.FinalizerMiddleware) {
 		controllerutil.AddFinalizer(mid, v1.FinalizerMiddleware)
@@ -238,22 +151,7 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		_, requested := mid.Annotations[v1.LabelUpdate]
 		upgrading := requested || mid.Annotations[v1.AnnotationPendingUpgrade] != ""
 		if !upgrading {
-			allOtherTrue := true
-			for _, c := range mid.Status.Conditions {
-				if c.Type != "Updating" && c.Status != metav1.ConditionTrue {
-					allOtherTrue = false
-					break
-				}
-			}
-			if allOtherTrue {
-				filtered := mid.Status.Conditions[:0]
-				for _, c := range mid.Status.Conditions {
-					if c.Type != "Updating" {
-						filtered = append(filtered, c)
-					}
-				}
-				mid.Status.Conditions = filtered
-			}
+			clearCompletedUpgradeCondition(&mid.Status.Conditions)
 		}
 
 		if condition, ok := currentFalseCondition(mid.Status.Conditions, mid.Generation); ok {
@@ -378,6 +276,62 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	return ctrl.Result{}, nil
+}
+
+func (r *MiddlewareReconciler) deleteMiddleware(ctx context.Context, mid *v1.Middleware) error {
+	logger := log.FromContext(ctx).WithValues("name", mid.Name, "namespace", mid.Namespace)
+	hasFinalizer := controllerutil.ContainsFinalizer(mid, v1.FinalizerMiddleware)
+	logger.Info("Middleware entering deletion branch", "hasFinalizer", hasFinalizer,
+		"deletionTimestamp", mid.GetDeletionTimestamp(), "packageName", mid.GetLabels()[v1.LabelPackageName],
+		"configurationsCount", len(mid.Spec.Configurations))
+	if !hasFinalizer {
+		logger.Info("Middleware has no finalizer on deletion, skipping cleanup", "warning", true,
+			"path", "mainline", "finalizer_action", "missing", "legacy_reason", "", "cleanup_result", "skipped")
+		return nil
+	}
+
+	resolved, usedLegacy, legacyReason, err := middleware.ResolveDeleteContext(ctx, r.Client, mid)
+	path := "mainline"
+	if usedLegacy {
+		path = "legacy"
+	}
+	logger = logger.WithValues("path", path, "legacy_reason", legacyReason)
+	cleanupResult := "success"
+	if err != nil {
+		if !middleware.CanSkipDeleteCleanup(mid) {
+			logger.Error(err, "Middleware delete context resolution failed", "finalizer_action", "keep", "cleanup_result", "error")
+			return err
+		}
+		cleanupResult = "skipped"
+		logger.Info("Middleware delete cleanup skipped because no managed resources were created",
+			"warning", true, "finalizer_action", "remove", "cleanup_result", cleanupResult, "resolve_error", err.Error())
+	} else if err := middleware.HandleResource(ctx, r.Client, consts.HandleActionDelete, resolved); err != nil {
+		if !middleware.CanSkipDeleteCleanup(resolved) {
+			logger.Error(err, "Middleware cleanup failed", "finalizer_action", "keep", "cleanup_result", "error")
+			return err
+		}
+		cleanupResult = "skipped"
+		logger.Info("Middleware delete cleanup skipped after cleanup error because no managed resources were created",
+			"warning", true, "finalizer_action", "remove", "cleanup_result", cleanupResult, "cleanup_error", err.Error())
+	}
+
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest, err := k8s.GetMiddleware(ctx, r.Client, mid.Name, mid.Namespace)
+		if err != nil {
+			return err
+		}
+		if latest.UID != mid.UID {
+			return nil // The finalizer belonged to the previous owner.
+		}
+		controllerutil.RemoveFinalizer(latest, v1.FinalizerMiddleware)
+		return r.Update(ctx, latest)
+	})
+	if err != nil && !apiErrors.IsNotFound(err) {
+		return err
+	}
+	r.Recorder.Event(mid, "Normal", "Deleted", "Middleware cleanup completed")
+	logger.Info("Middleware deletion cleanup completed", "finalizer_action", "remove", "cleanup_result", cleanupResult)
+	return nil
 }
 
 // SetupWithManager sets up the controller with the Manager.

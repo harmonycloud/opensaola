@@ -19,6 +19,7 @@ package k8s
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 
 	"github.com/harmonycloud/opensaola/pkg/tools"
@@ -97,11 +98,17 @@ func planDeclaredResourceIntent(converter managedfields.TypeConverter, before, l
 	if live.GetAPIVersion() == "" || live.GetKind() == "" {
 		return nil, fmt.Errorf("declared intent merge requires an explicit apiVersion and kind")
 	}
-	objects := make([]intentDeclaredValue, 4)
+	inputs := []*unstructured.Unstructured{before, live, effectiveDesired, rawDesired}
+	objects := make([]intentDeclaredValue, len(inputs))
+	var liveScope *unstructured.Unstructured
 	var topology *schema.Schema
 	var root schema.TypeRef
-	for i, obj := range []*unstructured.Unstructured{before, live, effectiveDesired, rawDesired} {
+	for i, obj := range inputs {
 		if obj == nil {
+			continue
+		}
+		if previous := slices.Index(inputs[:i], obj); previous >= 0 {
+			objects[i] = objects[previous]
 			continue
 		}
 		scoped := intentMergeScope(obj)
@@ -109,7 +116,8 @@ func planDeclaredResourceIntent(converter managedfields.TypeConverter, before, l
 		if err != nil {
 			return nil, fmt.Errorf("declared intent schema validation failed for input %d", i)
 		}
-		if i == 1 {
+		if obj == live {
+			liveScope = scoped
 			topology, root = parsed.Schema(), parsed.TypeRef()
 		}
 		objects[i] = intentDeclaredValue{value: scoped.Object, present: true}
@@ -128,7 +136,7 @@ func planDeclaredResourceIntent(converter managedfields.TypeConverter, before, l
 		return nil, fmt.Errorf("merged declarations do not match the resource schema")
 	}
 	restoreIntentSystemFields(result, live)
-	if len(merger.atomicReleases) == 0 && declaredNativeObjectEquivalent(intentMergeScope(result), intentMergeScope(live)) {
+	if len(merger.atomicReleases) == 0 && declaredNativeObjectEquivalent(intentMergeScope(result), liveScope) {
 		// Avoid repeated patches for already satisfied native omitempty values.
 		// This is semantic equality after merging, never removal of raw intent.
 		result = live.DeepCopy()
@@ -251,9 +259,10 @@ func (m *intentDeclaredMerger) merge(b, l, d, raw intentDeclaredValue, typ inten
 			return m.mergeList(b, l, d, raw, atom, opaque, keys, path)
 		}
 		if current, ok := l.value.([]any); m.mode == actionOverlay && ok {
-			// Both operands have been copied into the merge scope; the package
-			// overlay preserves an existing array for an empty edit.
-			return intentDeclaredValue{value: tools.MergeArray(current, wanted), present: true}, nil
+			// MergeArray edits existing entries in place. The final comparison
+			// still needs the original live values.
+			base, _ := runtime.DeepCopyJSONValue(current).([]any)
+			return intentDeclaredValue{value: tools.MergeArray(base, wanted), present: true}, nil
 		}
 		return m.mergeAtomic(b, l, raw, typ, path)
 	default:

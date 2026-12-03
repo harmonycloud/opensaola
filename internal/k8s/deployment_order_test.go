@@ -51,30 +51,31 @@ func TestDeploymentStartupDrift(t *testing.T) {
 			injected := corev1.Container{Name: "injected", Image: "helper"}
 			p.InitContainers = slices.Insert(p.InitContainers, 1, injected)
 			tc.mutate(p)
-			same, err := CompareDeploymentSpec(t.Context(), live, desired)
-			if err != nil || same == tc.drift {
-				t.Fatalf("same=%v err=%v, want drift=%v", same, err, tc.drift)
-			}
-			if !tc.drift {
-				return
-			}
 			cli := fake.NewClientBuilder().WithObjects(live).Build()
 			key := client.ObjectKeyFromObject(live)
 			if err := cli.Get(t.Context(), key, live); err != nil {
 				t.Fatal(err)
 			}
-			if err := RestoreDeploymentSpec(t.Context(), cli, live, desired); err != nil {
+			observed := live.ResourceVersion
+			if err := ReconcileDeploymentSpec(t.Context(), cli, live, desired.Spec); err != nil {
 				t.Fatal(err)
 			}
 			if err := cli.Get(t.Context(), key, live); err != nil {
 				t.Fatal(err)
 			}
+			if changed := live.ResourceVersion != observed; changed != tc.drift {
+				t.Fatalf("wrote Deployment=%t, want drift=%t", changed, tc.drift)
+			}
 			got := live.Spec.Template.Spec.InitContainers
 			if len(got) != 3 || got[1].Name != injected.Name || got[1].Image != injected.Image {
 				t.Fatalf("lost injected step: %v", got)
 			}
-			if same, err := CompareDeploymentSpec(t.Context(), live, desired); err != nil || !same {
-				t.Fatalf("repair did not converge: same=%v err=%v", same, err)
+			observed = live.ResourceVersion
+			if err := ReconcileDeploymentSpec(t.Context(), cli, live, desired.Spec); err != nil {
+				t.Fatal(err)
+			}
+			if err := cli.Get(t.Context(), key, live); err != nil || live.ResourceVersion != observed {
+				t.Fatalf("repair did not converge: version=%s, want %s, err=%v", live.ResourceVersion, observed, err)
 			}
 		})
 	}

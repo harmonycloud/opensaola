@@ -536,15 +536,21 @@ func planLegacyResourceIntentDeletions(converter managedfields.TypeConverter, be
 			return nil, fmt.Errorf("legacy deletion planning requires matching resource identities")
 		}
 	}
-	b, err := converter.ObjectToTyped(intentMergeScope(before))
+	beforeScope := intentMergeScope(before)
+	b, err := converter.ObjectToTyped(beforeScope)
 	if err != nil {
 		return nil, fmt.Errorf("previous resource schema validation failed during legacy deletion planning")
 	}
-	l, err := converter.ObjectToTyped(intentMergeScope(live))
-	if err != nil {
-		return nil, fmt.Errorf("live resource schema validation failed during legacy deletion planning")
+	liveScope, l := beforeScope, b
+	if live != before {
+		liveScope = intentMergeScope(live)
+		l, err = converter.ObjectToTyped(liveScope)
+		if err != nil {
+			return nil, fmt.Errorf("live resource schema validation failed during legacy deletion planning")
+		}
 	}
-	d, err := converter.ObjectToTyped(intentMergeScope(desired))
+	desiredScope := intentMergeScope(desired)
+	d, err := converter.ObjectToTyped(desiredScope)
 	if err != nil {
 		return nil, fmt.Errorf("desired resource schema validation failed during legacy deletion planning")
 	}
@@ -560,7 +566,6 @@ func planLegacyResourceIntentDeletions(converter managedfields.TypeConverter, be
 	beforeLookup := declaredDeletionLookup{merger: &merger, lists: map[string]map[string]intentDeclaredMember{}}
 	liveLookup := declaredDeletionLookup{merger: &merger, lists: map[string]map[string]intentDeclaredMember{}}
 	rootType := intentDeclaredType{ref: b.TypeRef()}
-	beforeScope, liveScope := intentMergeScope(before), intentMergeScope(live)
 	type removedTarget struct {
 		path         fieldpath.Path
 		before, live intentDeclaredValue
@@ -669,7 +674,6 @@ func planLegacyResourceIntentDeletions(converter managedfields.TypeConverter, be
 	// as atomic. In particular, never infer old ownership of named CR items.
 	replace := fieldpath.NewSet()
 	desiredLookup := declaredDeletionLookup{merger: &merger, lists: map[string]map[string]intentDeclaredMember{}}
-	desiredScope := intentMergeScope(desired)
 	shouldReplace := func(path fieldpath.Path) (bool, error) {
 		wanted, typ, err := desiredLookup.find(desiredScope.Object, rootType, path)
 		if err != nil {

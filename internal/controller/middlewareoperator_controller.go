@@ -34,7 +34,6 @@ import (
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -83,7 +82,7 @@ func (r *MiddlewareOperatorReconciler) Reconcile(ctx context.Context, req ctrl.R
 	if err := migrateConfigurationReferences(ctx, r.Client, r.Recorder, mo); err != nil {
 		defer retryConfigurationMigration(&result, &retErr)
 	}
-	if err := r.handleMiddlewareOperator(ctx, req, mo); err != nil {
+	if err := r.handleMiddlewareOperator(ctx, mo); err != nil {
 		if errors.Is(err, errMiddlewareOperatorFinalizerAdded) {
 			return ctrl.Result{Requeue: true}, nil
 		}
@@ -120,74 +119,10 @@ func (r *MiddlewareOperatorReconciler) Reconcile(ctx context.Context, req ctrl.R
 
 // handleMiddlewareOperator handles the middlewareOperator reconcile logic.
 // Uses named return value retErr so the deferred status-write logic can detect and propagate errors.
-func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Context, req ctrl.Request, mo *v1.MiddlewareOperator) (retErr error) {
+func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Context, mo *v1.MiddlewareOperator) (retErr error) {
 	var err error
-	// Finalizer logic (always enabled)
 	if !mo.DeletionTimestamp.IsZero() {
-		// Object is being deleted, perform cleanup
-		if controllerutil.ContainsFinalizer(mo, v1.FinalizerMiddlewareOperator) {
-			resolved, usedLegacy, legacyReason, resolveErr := middlewareoperator.ResolveDeleteContext(ctx, r.Client, mo)
-			path := "mainline"
-			if usedLegacy {
-				path = "legacy"
-			}
-			if resolveErr != nil {
-				log.FromContext(ctx).Error(resolveErr, "MiddlewareOperator delete context resolution failed",
-					"name", mo.Name,
-					"namespace", mo.Namespace,
-					"path", path,
-					"finalizer_action", "pending",
-					"legacy_reason", legacyReason,
-					"cleanup_result", "error",
-				)
-				return resolveErr
-			}
-			if cleanErr := middlewareoperator.HandleResource(ctx, r.Client, consts.HandleActionDelete, resolved); cleanErr != nil {
-				log.FromContext(ctx).Error(cleanErr, "MiddlewareOperator cleanup failed",
-					"name", mo.Name,
-					"namespace", mo.Namespace,
-					"path", path,
-					"finalizer_action", "pending",
-					"legacy_reason", legacyReason,
-					"cleanup_result", "error",
-				)
-				return cleanErr
-			}
-			if updateErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				latest := &v1.MiddlewareOperator{}
-				if getErr := r.Get(ctx, types.NamespacedName{Name: mo.Name, Namespace: mo.Namespace}, latest); getErr != nil {
-					return getErr
-				}
-				if latest.UID != mo.UID {
-					return nil // The finalizer belonged to the previous owner.
-				}
-				controllerutil.RemoveFinalizer(latest, v1.FinalizerMiddlewareOperator)
-				return r.Update(ctx, latest)
-			}); updateErr != nil {
-				return updateErr
-			}
-			k8s.MiddlewareOperatorCache.Delete(req.NamespacedName.String())
-			r.Recorder.Event(mo, "Normal", "Deleted", "MiddlewareOperator cleanup completed")
-			log.FromContext(ctx).Info("MiddlewareOperator deletion cleanup completed",
-				"name", mo.Name,
-				"namespace", mo.Namespace,
-				"path", path,
-				"finalizer_action", "remove",
-				"legacy_reason", legacyReason,
-				"cleanup_result", "success",
-			)
-		} else {
-			log.FromContext(ctx).Info("MiddlewareOperator has no finalizer on deletion, skipping cleanup",
-				"warning", true,
-				"name", mo.Name,
-				"namespace", mo.Namespace,
-				"path", "mainline",
-				"finalizer_action", "missing",
-				"legacy_reason", "",
-				"cleanup_result", "skipped",
-			)
-		}
-		return nil
+		return r.deleteMiddlewareOperator(ctx, mo)
 	}
 	// Object is not being deleted, ensure finalizer exists
 	if !controllerutil.ContainsFinalizer(mo, v1.FinalizerMiddlewareOperator) {
@@ -231,29 +166,9 @@ func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Cont
 		reason := ""
 		noOperator := middlewareoperator.IsNoOperatorResource(mo) || errors.Is(retErr, consts.NoOperator)
 		if !noOperator {
-			// Remove stale Updating condition only when:
-			// 1. No upgrade is in progress (no update annotation), AND
-			// 2. All other conditions are True (the issue has been resolved)
-			// This keeps the user aware of upgrade failures (Unavailable) until
-			// the problem is actually fixed, but allows recovery once everything
-			// else is healthy.
-			if _, hasUpdate := mo.GetAnnotations()[v1.LabelUpdate]; !hasUpdate {
-				allOtherTrue := true
-				for _, c := range mo.Status.Conditions {
-					if c.Type != "Updating" && c.Status != metav1.ConditionTrue {
-						allOtherTrue = false
-						break
-					}
-				}
-				if allOtherTrue {
-					filtered := mo.Status.Conditions[:0]
-					for _, c := range mo.Status.Conditions {
-						if c.Type != "Updating" {
-							filtered = append(filtered, c)
-						}
-					}
-					mo.Status.Conditions = filtered
-				}
+			_, upgrading := mo.Annotations[v1.LabelUpdate]
+			if !upgrading {
+				clearCompletedUpgradeCondition(&mo.Status.Conditions)
 			}
 
 			if condition, ok := currentFalseCondition(mo.Status.Conditions, mo.Generation); ok {
@@ -268,7 +183,7 @@ func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Cont
 			}
 
 			// If the update annotation (middleware.cn/update) exists, prefer showing Updating (unless already Unavailable).
-			if _, ok := mo.GetAnnotations()[v1.LabelUpdate]; ok && state == v1.StateAvailable {
+			if upgrading && state == v1.StateAvailable {
 				state = v1.StateUpdating
 				reason = ""
 			}
@@ -320,7 +235,7 @@ func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Cont
 			return fmt.Errorf("failed to generate resources: %w", err)
 		}
 		if wasReconcilePaused && status.GetCondition(ctx, &mo.Status.Conditions, v1.CondTypeChecked).Status == metav1.ConditionTrue {
-			clearReconcilePaused(&mo.Status.Conditions)
+			removeCondition(&mo.Status.Conditions, v1.CondTypeReconcilePaused)
 		}
 		r.Recorder.Event(mo, "Normal", "Published", "MiddlewareOperator published successfully")
 	} else if generation > observedGeneration || mo.Status.State == v1.StateUpdating || wasReconcilePaused || mo.Status.PendingConfigurationWrite != nil || needsFieldTopologyRetry(mo.Status.Conditions, generation, false) { // actual > observed means update needed
@@ -328,11 +243,54 @@ func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Cont
 			return fmt.Errorf("failed to update resources: %w", err)
 		}
 		if wasReconcilePaused && status.GetCondition(ctx, &mo.Status.Conditions, v1.CondTypeChecked).Status == metav1.ConditionTrue {
-			clearReconcilePaused(&mo.Status.Conditions)
+			removeCondition(&mo.Status.Conditions, v1.CondTypeReconcilePaused)
 		}
 		r.Recorder.Event(mo, "Normal", "Updated", "MiddlewareOperator updated successfully")
 	}
 
+	return nil
+}
+
+func (r *MiddlewareOperatorReconciler) deleteMiddlewareOperator(ctx context.Context, mo *v1.MiddlewareOperator) error {
+	logger := log.FromContext(ctx).WithValues("name", mo.Name, "namespace", mo.Namespace)
+	if !controllerutil.ContainsFinalizer(mo, v1.FinalizerMiddlewareOperator) {
+		logger.Info("MiddlewareOperator has no finalizer on deletion, skipping cleanup", "warning", true,
+			"path", "mainline", "finalizer_action", "missing", "legacy_reason", "", "cleanup_result", "skipped")
+		return nil
+	}
+
+	resolved, usedLegacy, legacyReason, err := middlewareoperator.ResolveDeleteContext(ctx, r.Client, mo)
+	path := "mainline"
+	if usedLegacy {
+		path = "legacy"
+	}
+	logger = logger.WithValues("path", path, "legacy_reason", legacyReason)
+	if err != nil {
+		logger.Error(err, "MiddlewareOperator delete context resolution failed", "finalizer_action", "pending", "cleanup_result", "error")
+		return err
+	}
+	if err := middlewareoperator.HandleResource(ctx, r.Client, consts.HandleActionDelete, resolved); err != nil {
+		logger.Error(err, "MiddlewareOperator cleanup failed", "finalizer_action", "pending", "cleanup_result", "error")
+		return err
+	}
+
+	key := client.ObjectKeyFromObject(mo)
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &v1.MiddlewareOperator{}
+		if err := r.Get(ctx, key, latest); err != nil {
+			return err
+		}
+		if latest.UID != mo.UID {
+			return nil // The finalizer belonged to the previous owner.
+		}
+		controllerutil.RemoveFinalizer(latest, v1.FinalizerMiddlewareOperator)
+		return r.Update(ctx, latest)
+	}); err != nil {
+		return err
+	}
+	k8s.MiddlewareOperatorCache.Delete(key.String())
+	r.Recorder.Event(mo, "Normal", "Deleted", "MiddlewareOperator cleanup completed")
+	logger.Info("MiddlewareOperator deletion cleanup completed", "finalizer_action", "remove", "cleanup_result", "success")
 	return nil
 }
 

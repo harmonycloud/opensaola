@@ -177,26 +177,23 @@ func HandleResource(ctx context.Context, cli client.Client, action consts.Handle
 	}
 
 	conditionChecked := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeChecked)
-	if conditionChecked.Status == metav1.ConditionTrue {
-		// Parse and merge templates
-		if err := TemplateParseWithBaseline(ctx, cli, m); err != nil {
-			return err
-		}
+	if conditionChecked.Status != metav1.ConditionTrue {
+		return nil
+	}
+	if err := TemplateParseWithBaseline(ctx, cli, m); err != nil {
+		return err
+	}
 
-		// Handle preActions
-		if err := middlewareaction.HandlePreActions(ctx, cli, m); err != nil {
-			return fmt.Errorf("handle preActions error: %w", err)
-		}
+	if err := middlewareaction.HandlePreActions(ctx, cli, m); err != nil {
+		return fmt.Errorf("handle preActions error: %w", err)
+	}
 
-		// Publish extra resources
-		if err := handleExtraResource(ctx, cli, action, m); err != nil {
-			return fmt.Errorf("build extra resource error: %w", err)
-		}
+	if err := handleExtraResource(ctx, cli, action, m); err != nil {
+		return fmt.Errorf("build extra resource error: %w", err)
+	}
 
-		// Publish CR
-		if err := buildCustomResource(ctx, cli, action, m); err != nil {
-			return fmt.Errorf("build cr error: %w", err)
-		}
+	if err := buildCustomResource(ctx, cli, action, m); err != nil {
+		return fmt.Errorf("build cr error: %w", err)
 	}
 	return nil
 }

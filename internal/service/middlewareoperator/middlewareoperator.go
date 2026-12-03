@@ -388,35 +388,23 @@ func HandleResource(ctx context.Context, cli client.Client, action consts.Handle
 	}
 
 	conditionChecked := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeChecked)
-	if conditionChecked.Status == metav1.ConditionTrue {
-
-		// Parse and merge templates
-		err := TemplateParseWithBaseline(ctx, cli, m)
-		if err != nil {
-			log.FromContext(ctx).Error(err, "template parse with baseline error")
-			return err
-		}
-
-		// Publish extra resources
-		if err = handleExtraResource(ctx, cli, action, m); err != nil {
-			log.FromContext(ctx).Error(err, "publish extra resource error")
-			if action != consts.HandleActionDelete {
-				return err
-			}
-		}
-
-		// Generate RBAC
-		if err = handleRBAC(ctx, cli, action, m); err != nil {
-			log.FromContext(ctx).Error(err, "build rbac error")
-			if action != consts.HandleActionDelete {
-				return err
-			}
-		}
-
-		// Generate Deployment
-		if err = buildDeployment(ctx, cli, action, m); err != nil {
-			return fmt.Errorf("build deployment error: %w", err)
-		}
+	if conditionChecked.Status != metav1.ConditionTrue {
+		return nil
+	}
+	if err := TemplateParseWithBaseline(ctx, cli, m); err != nil {
+		log.FromContext(ctx).Error(err, "template parse with baseline error")
+		return err
+	}
+	if err := handleExtraResource(ctx, cli, action, m); err != nil {
+		log.FromContext(ctx).Error(err, "publish extra resource error")
+		return err
+	}
+	if err := handleRBAC(ctx, cli, action, m); err != nil {
+		log.FromContext(ctx).Error(err, "build rbac error")
+		return err
+	}
+	if err := buildDeployment(ctx, cli, action, m); err != nil {
+		return fmt.Errorf("build deployment error: %w", err)
 	}
 	return nil
 }

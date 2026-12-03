@@ -163,13 +163,27 @@ func DeleteDeployment(ctx context.Context, cli client.Client, name, namespace st
 	return nil
 }
 
-// CompareDeploymentSpec compares live fields with the published template.
-func CompareDeploymentSpec(ctx context.Context, live, desired *appsv1.Deployment) (bool, error) {
-	if live == nil || desired == nil {
-		return live == desired, nil
+// ReconcileDeploymentSpec compares and, if needed, restores the same observed
+// Deployment version. On conflict the controller starts with a fresh observation.
+func ReconcileDeploymentSpec(ctx context.Context, cli client.Client, live *appsv1.Deployment, desired appsv1.DeploymentSpec) error {
+	expected := deploymentDriftTarget(live.Spec, desired)
+	same, err := deploymentSpecMatches(ctx, live.Spec, expected)
+	if err != nil {
+		return fmt.Errorf("compare deployment error: %w", err)
 	}
-	expected := deploymentDriftTarget(live, desired)
-	actualPod, expectedPod := live.Spec.Template.Spec, expected.Template.Spec
+	if same {
+		return nil
+	}
+	target := live.DeepCopy()
+	target.Spec = expected
+	if err := cli.Update(ctx, target); err != nil {
+		return fmt.Errorf("update deployment error: %w", err)
+	}
+	return nil
+}
+
+func deploymentSpecMatches(ctx context.Context, live, expected appsv1.DeploymentSpec) (bool, error) {
+	actualPod, expectedPod := live.Template.Spec, expected.Template.Spec
 	if len(actualPod.InitContainers) != len(expectedPod.InitContainers) {
 		return false, nil
 	}
@@ -185,7 +199,7 @@ func CompareDeploymentSpec(ctx context.Context, live, desired *appsv1.Deployment
 			return false, nil
 		}
 	}
-	return tools.CompareJson(ctx, live.Spec, expected)
+	return tools.CompareJson(ctx, live, expected)
 }
 
 func containerStartupMatches(actual, desired corev1.Container) bool {
@@ -193,26 +207,18 @@ func containerStartupMatches(actual, desired corev1.Container) bool {
 		(desired.Args == nil || slices.Equal(actual.Args, desired.Args))
 }
 
-// RestoreDeploymentSpec updates the version that was compared. On conflict the
-// controller reconciles again with a fresh Deployment and published template.
-func RestoreDeploymentSpec(ctx context.Context, cli client.Client, live, desired *appsv1.Deployment) error {
-	target := live.DeepCopy()
-	target.Spec = deploymentDriftTarget(live, desired)
-	return cli.Update(ctx, target)
-}
-
 // Put declared init containers in template order, keeping injected steps in
 // their live slots. Missing declared steps are appended in template order.
-func deploymentDriftTarget(live, desired *appsv1.Deployment) appsv1.DeploymentSpec {
-	target := desired.Spec
-	declared := desired.Spec.Template.Spec.InitContainers
+func deploymentDriftTarget(live, desired appsv1.DeploymentSpec) appsv1.DeploymentSpec {
+	target := desired
+	declared := desired.Template.Spec.InitContainers
 	names := make(map[string]bool, len(declared))
 	for _, container := range declared {
 		names[container.Name] = true
 	}
 	var merged []corev1.Container
 	next := 0
-	for _, container := range live.Spec.Template.Spec.InitContainers {
+	for _, container := range live.Template.Spec.InitContainers {
 		if names[container.Name] {
 			container = declared[next]
 			next++

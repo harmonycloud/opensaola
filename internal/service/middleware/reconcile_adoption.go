@@ -112,13 +112,9 @@ func AdoptPausedPrimaryCustomResource(ctx context.Context, cli client.Client, m 
 	if snapshot.ResourceUID != string(live.GetUID()) || live.GetDeletionTimestamp() != nil {
 		return nil, ErrReconcilePauseResourceChanged
 	}
-	_, currentRaw, err := primarySpec(current)
+	_, mergedRaw, err := primarySpec(current)
 	if err != nil {
 		return nil, err
-	}
-	desired, err := decodeSpec(currentRaw)
-	if err != nil {
-		return nil, fmt.Errorf("decode current desired spec: %w", err)
 	}
 	actual, actualRaw, err := primarySpec(live)
 	if err != nil {
@@ -132,7 +128,6 @@ func AdoptPausedPrimaryCustomResource(ctx context.Context, cli client.Client, m 
 
 	// No observed change means no adoption, even if render and live differ.
 	// This also avoids requiring schema discovery for an unchanged pause.
-	merged := desired
 	if !reflect.DeepEqual(base, actual) {
 		before := current.DeepCopy()
 		before.Object["spec"] = base
@@ -142,7 +137,7 @@ func AdoptPausedPrimaryCustomResource(ctx context.Context, cli client.Client, m 
 		if err != nil {
 			return nil, err
 		}
-		merged, _, err = primarySpec(adopted)
+		_, mergedRaw, err = primarySpec(adopted)
 		if err != nil {
 			return nil, err
 		}
@@ -158,10 +153,6 @@ func AdoptPausedPrimaryCustomResource(ctx context.Context, cli client.Client, m 
 	_, renderRaw, err := primarySpec(withoutOverrides)
 	if err != nil {
 		return nil, err
-	}
-	mergedRaw, err := json.Marshal(merged)
-	if err != nil {
-		return nil, fmt.Errorf("marshal merged primary custom resource spec: %w", err)
 	}
 	patch, err := jsonpatch.CreateMergePatch(renderRaw, mergedRaw)
 	if err != nil {

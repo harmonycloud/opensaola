@@ -960,12 +960,14 @@ HandleResource(Publish/Update/Delete)
 
 **HandleResource 调用链**：
 ```
-HandleResource(Publish/Update/Delete)
+HandleResource(Publish/Update)
     -> TemplateParseWithBaseline  （获取 OperatorBaseline -> 深度合并 Spec -> 模板渲染整个 Spec）
     -> HandlePreActions           （执行前置操作）
     -> handleExtraResource        （发布额外资源 - 与 Middleware 相同）
     -> handleRBAC                 （生成 SA + Role/ClusterRole + RB/CRB）
-    -> buildDeployment            （创建/更新/删除 Deployment，设置 ControllerReference）
+    -> buildDeployment            （创建或更新 Deployment，设置 ControllerReference）
+HandleResource(Delete)
+    -> hydrateDeleteContext -> handleExtraResource -> handleRBAC -> k8s.DeleteDeployment
 ```
 
 ### 5.4 MiddlewareOperatorBaseline Controller
@@ -1085,7 +1087,7 @@ HandleResource(Publish)
 | `TemplateParseWithBaseline` | 获取 OperatorBaseline -> 合并整个 Spec -> 渲染 -> HandlePreActions |
 | `HandleResource` | 总控：模板解析 -> PreActions -> 额外资源 -> RBAC -> Deployment |
 | `handleRBAC` | 遍历 permissions -> 生成 SA + Role/ClusterRole + RoleBinding/ClusterRoleBinding |
-| `buildDeployment` | 反序列化 Deployment -> 设置 name/namespace/labels/ownerRef -> 创建/更新/删除 |
+| `buildDeployment` | 反序列化 Deployment -> 设置 name/namespace/labels/ownerRef -> 创建或更新 |
 | `CompareDeployment` | 比较实际 Deployment 与期望的差异，不一致则恢复 |
 
 #### middlewarepackage（pkg/service/middlewarepackage/）

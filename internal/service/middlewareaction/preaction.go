@@ -109,12 +109,6 @@ func getPreActionBaseline(ctx context.Context, cli client.Client, preAction v1.P
 }
 
 func applyPreAction(ctx context.Context, cli client.Client, m tools.Quoter, preAction v1.PreAction, mad *v1.MiddlewareActionBaseline, renderOnly bool, journal *upgradeActionJournal, actionIndex int) (err error) {
-	// err = TemplateParsePreAction(ctx, cli, mad, m)
-	// if err != nil {
-	// 	logger.Log.Errorf("handle pre action error: %v", err)
-	// 	return err
-	// }
-
 	mBytes, err := json.Marshal(m)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "marshal middleware error")
@@ -154,29 +148,6 @@ func validatePreActionRenderSafe(mad *v1.MiddlewareActionBaseline) error {
 			return fmt.Errorf("%w: pre-action %q step %q has a non-CUE execution path", ErrPreActionNotRenderSafe, mad.Name, step.Name)
 		}
 	}
-	return nil
-}
-
-func TemplateParsePreAction(ctx context.Context, cli client.Client, mad *v1.MiddlewareActionBaseline, m *v1.Middleware) (err error) {
-	templateValues, err := tools.GetTemplateValues(context.WithValue(ctx, tools.TemplateValuesPreActionNameKey, mad.Name), m)
-	if err != nil {
-		return fmt.Errorf("get template values error: %w", err)
-	}
-
-	mSpecBytes, err := json.Marshal(mad.Spec)
-	if err != nil {
-		return fmt.Errorf("marshal mad spec error: %w", err)
-	}
-	mSpecParse, err := tools.TemplateParse(ctx, string(mSpecBytes), templateValues)
-	if err != nil {
-		return err
-	}
-
-	err = json.Unmarshal([]byte(mSpecParse), &mad.Spec)
-	if err != nil {
-		return fmt.Errorf("unmarshal mSpecMap error: %w", err)
-	}
-
 	return nil
 }
 

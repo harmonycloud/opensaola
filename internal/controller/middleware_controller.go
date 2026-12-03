@@ -68,6 +68,17 @@ func currentFalseCondition(conditions []metav1.Condition, generation int64) (met
 	return metav1.Condition{}, false
 }
 
+// A package switch can change the published resources without changing the
+// owner's generation. Old controllers persisted these failures as plain text.
+func needsFieldTopologyRetry(conditions []metav1.Condition, generation int64, primary bool) bool {
+	for _, c := range conditions {
+		if (primary || c.Type == v1.CondTypeBuildExtraResource) && status.FieldTopologyRetry(c, generation) {
+			return true
+		}
+	}
+	return false
+}
+
 //+kubebuilder:rbac:groups=middleware.cn,resources=middlewares,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=middleware.cn,resources=middlewares/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=middleware.cn,resources=middlewares/finalizers,verbs=update
@@ -204,14 +215,16 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err := migrateConfigurationReferences(ctx, r.Client, r.Recorder, mid); err != nil {
 		defer retryConfigurationMigration(&result, &retErr)
 	}
+	if err := k8s.SyncMiddlewareReconcileOverrides(ctx, r.Client, mid); err != nil {
+		r.Recorder.Event(mid, "Warning", "ReconcileOverridesUnavailable", err.Error())
+		return ctrl.Result{}, err
+	}
 	if handled, pauseResult, pauseErr := r.handleMiddlewareReconcilePause(ctx, mid); handled {
 		return pauseResult, pauseErr
 	}
 
-	var (
-		generation         = mid.Generation
-		observedGeneration = mid.Status.ObservedGeneration
-	)
+	observedGeneration := mid.Status.ObservedGeneration
+	trackUpgrade := mid.Annotations[v1.LabelUpdate] != "" || mid.Annotations[v1.AnnotationPendingUpgrade] != ""
 	wasReconcilePaused := hasReconcilePaused(mid.Status.Conditions)
 
 	defer func() {
@@ -221,10 +234,10 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		state := v1.StateAvailable
 		reason := ""
 
-		// Remove stale Updating condition only when:
-		// 1. No upgrade is in progress (no update annotation), AND
-		// 2. All other conditions are True (the issue has been resolved)
-		if _, hasUpdate := mid.GetAnnotations()[v1.LabelUpdate]; !hasUpdate {
+		// Keep the upgrade condition until selection and publication both finish.
+		_, requested := mid.Annotations[v1.LabelUpdate]
+		upgrading := requested || mid.Annotations[v1.AnnotationPendingUpgrade] != ""
+		if !upgrading {
 			allOtherTrue := true
 			for _, c := range mid.Status.Conditions {
 				if c.Type != "Updating" && c.Status != metav1.ConditionTrue {
@@ -248,14 +261,13 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			reason = condition.Message
 		}
 
-		// If this reconcile failed but no condition is marked False yet, fall back to writing the error as reason.
-		if retErr != nil && state == v1.StateAvailable {
+		// For an active upgrade report the failing stage of this attempt.
+		if retErr != nil && (state == v1.StateAvailable || upgrading) {
 			state = v1.StateUnavailable
 			reason = retErr.Error()
 		}
 
-		// If the update annotation (middleware.cn/update) exists, prefer showing Updating (unless already Unavailable).
-		if _, ok := mid.GetAnnotations()[v1.LabelUpdate]; ok && state == v1.StateAvailable {
+		if upgrading && state == v1.StateAvailable {
 			state = v1.StateUpdating
 			reason = ""
 		}
@@ -275,7 +287,11 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			}
 		}
 
-		statusErr := k8s.UpdateMiddlewareStatus(ctx, r.Client, mid)
+		statusCtx := ctx
+		if trackUpgrade {
+			statusCtx = k8s.WithMiddlewareUpgrade(ctx, mid)
+		}
+		statusErr := k8s.UpdateMiddlewareStatus(statusCtx, r.Client, mid)
 		if statusErr != nil {
 			log.FromContext(ctx).Error(statusErr, "failed to update middleware status", "namespace", mid.Namespace, "name", mid.Name)
 			if retErr == nil {
@@ -289,7 +305,11 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}()
 
-	if err = middleware.Check(ctx, r.Client, mid); err != nil {
+	checkCtx := ctx
+	if trackUpgrade {
+		checkCtx = k8s.WithMiddlewareUpgrade(ctx, mid)
+	}
+	if err = middleware.Check(checkCtx, r.Client, mid); err != nil {
 		r.Recorder.Event(mid, "Warning", "ValidationFailed", err.Error())
 		log.FromContext(ctx).Error(err, "middleware check failed", "namespace", mid.Namespace, "name", mid.Name)
 		return ctrl.Result{}, err
@@ -309,33 +329,15 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, fmt.Errorf("upgrade failed: %w", err)
 	}
 
+	if err := middleware.RecoverLegacyUpgrade(ctx, r.Client, mid); err != nil {
+		return ctrl.Result{}, err
+	}
+	pendingUpgrade := mid.Annotations[v1.AnnotationPendingUpgrade] != ""
+	trackUpgrade = trackUpgrade || pendingUpgrade
 	ctx = k8s.WithResourceIntentEvents(ctx, r.Recorder)
-	// Compare generation with observedGeneration
-	// observedGeneration == 0 means initial publish
-	// generation > observedGeneration or State == Updating means update is needed
-	if observedGeneration == 0 {
-		if err = middleware.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, consts.HandleActionPublish, mid); err != nil {
-			log.FromContext(ctx).Error(err, "middleware build failed", "namespace", mid.Namespace, "name", mid.Name)
-			return ctrl.Result{}, err
-		}
-		if wasReconcilePaused {
-			if err = r.finalizeMiddlewareReconcileResume(ctx, mid); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		r.Recorder.Event(mid, "Normal", "Published", "Middleware published successfully")
-	} else if generation > observedGeneration || mid.Status.State == v1.StateUpdating || wasReconcilePaused || mid.Status.PendingConfigurationWrite != nil {
-		if err = middleware.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, consts.HandleActionUpdate, mid); err != nil {
-			log.FromContext(ctx).Error(err, "middleware update failed", "namespace", mid.Namespace, "name", mid.Name)
-			return ctrl.Result{}, err
-		}
-		if wasReconcilePaused {
-			if err = r.finalizeMiddlewareReconcileResume(ctx, mid); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		r.Recorder.Event(mid, "Normal", "Updated", "Middleware updated successfully")
-	} else {
+	needsPublication := observedGeneration == 0 || mid.Generation > observedGeneration || pendingUpgrade ||
+		wasReconcilePaused || mid.Status.PendingConfigurationWrite != nil || needsFieldTopologyRetry(mid.Status.Conditions, mid.Generation, true)
+	if !needsPublication {
 		recovered, rebuildErr := middleware.RebuildMissingPrimaryCustomResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, mid)
 		if rebuildErr != nil {
 			condition := status.GetCondition(ctx, &mid.Status.Conditions, v1.CondTypeApplyCluster)
@@ -349,6 +351,30 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		// delete events without replaying present resources or migrating legacy
 		// objects. Schedule it only after this generation has already converged.
 		return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+	}
+
+	action := consts.HandleActionUpdate
+	if observedGeneration == 0 {
+		action = consts.HandleActionPublish
+	}
+	if err := middleware.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, action, mid); err != nil {
+		log.FromContext(ctx).Error(err, "middleware publication failed", "action", action, "namespace", mid.Namespace, "name", mid.Name)
+		return ctrl.Result{}, err
+	}
+	if wasReconcilePaused {
+		if err := r.finalizeMiddlewareReconcileResume(ctx, mid); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if pendingUpgrade {
+		if err := middleware.CompleteUpgradePublication(ctx, r.Client, mid); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if action == consts.HandleActionPublish {
+		r.Recorder.Event(mid, "Normal", "Published", "Middleware published successfully")
+	} else {
+		r.Recorder.Event(mid, "Normal", "Updated", "Middleware updated successfully")
 	}
 
 	return ctrl.Result{}, nil

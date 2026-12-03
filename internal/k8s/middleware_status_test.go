@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -150,7 +151,7 @@ func TestUpdateMiddlewareStatusPreservesNewerRenderedConfigurationInventory(t *t
 	}
 }
 
-func TestUpdateMiddlewareStatusPreservesPauseSnapshotAndDedicatedPatchCanClearIt(t *testing.T) {
+func TestUpdateMiddlewareStatusPreservesCurrentPauseAndOverrideReferences(t *testing.T) {
 	t.Parallel()
 
 	scheme := runtime.NewScheme()
@@ -159,13 +160,17 @@ func TestUpdateMiddlewareStatusPreservesPauseSnapshotAndDedicatedPatchCanClearIt
 	}
 	live := &v1.Middleware{
 		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "middleware"},
-		Status: v1.MiddlewareStatus{ReconcilePause: &v1.ReconcilePauseStatus{
-			SnapshotSecret: "pause-snapshot-secret",
-			Hash:           "pause-snapshot",
-		}},
+		Status: v1.MiddlewareStatus{
+			ReconcilePause: &v1.ReconcilePauseStatus{
+				SnapshotSecret: "pause-snapshot-secret",
+				Hash:           "pause-snapshot",
+			},
+			ReconcileOverridesSecret: "adopted-overrides",
+		},
 	}
 	stale := live.DeepCopy()
 	stale.Status.ReconcilePause = nil
+	stale.Status.ReconcileOverridesSecret = ""
 	stale.Status.State = v1.StateAvailable
 	cli := fake.NewClientBuilder().
 		WithScheme(scheme).
@@ -183,20 +188,30 @@ func TestUpdateMiddlewareStatusPreservesPauseSnapshotAndDedicatedPatchCanClearIt
 	if stored.Status.ReconcilePause == nil || stored.Status.ReconcilePause.Hash != "pause-snapshot" {
 		t.Fatalf("pause snapshot was lost: %#v", stored.Status.ReconcilePause)
 	}
+	if stored.Status.ReconcileOverridesSecret != "adopted-overrides" {
+		t.Fatalf("override reference was lost: %q", stored.Status.ReconcileOverridesSecret)
+	}
 
 	if err := PatchMiddlewareStatusFields(context.Background(), cli, live.Name, live.Namespace, func(status *v1.MiddlewareStatus) {
 		status.ReconcilePause = nil
+		status.ReconcileOverridesSecret = ""
 	}); err != nil {
 		t.Fatalf("PatchMiddlewareStatusFields() clear error = %v", err)
 	}
+	stale.Status.ReconcilePause = stored.Status.ReconcilePause
+	stale.Status.ReconcileOverridesSecret = stored.Status.ReconcileOverridesSecret
 	if err := UpdateMiddlewareStatus(context.Background(), cli, stale); err != nil {
 		t.Fatalf("stale UpdateMiddlewareStatus() error = %v", err)
 	}
+	stored = v1.Middleware{}
 	if err := cli.Get(context.Background(), client.ObjectKey{Name: live.Name, Namespace: live.Namespace}, &stored); err != nil {
 		t.Fatalf("get cleared Middleware: %v", err)
 	}
 	if stored.Status.ReconcilePause != nil {
 		t.Fatalf("stale status write restored cleared pause snapshot: %#v", stored.Status.ReconcilePause)
+	}
+	if stored.Status.ReconcileOverridesSecret != "" {
+		t.Fatalf("stale status write restored cleared override reference: %q", stored.Status.ReconcileOverridesSecret)
 	}
 }
 
@@ -204,12 +219,16 @@ func TestCompleteAndFinalizeMiddlewareReconcileResume(t *testing.T) {
 	t.Parallel()
 
 	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	if err := v1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add scheme: %v", err)
 	}
 	live := &v1.Middleware{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "demo",
+			UID:       "demo-uid",
 			Namespace: "middleware",
 			Annotations: map[string]string{
 				v1.AnnotationSuspendReconcile: "true",
@@ -221,7 +240,7 @@ func TestCompleteAndFinalizeMiddlewareReconcileResume(t *testing.T) {
 	}
 	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1.Middleware{}).WithObjects(live).Build()
 	overrides := &v1.ReconcileOverrides{SpecPatch: runtime.RawExtension{Raw: []byte(`{"replicas":5}`)}}
-	if err := CompleteMiddlewareReconcileResume(context.Background(), cli, live.Name, live.Namespace, live.Generation, "pause-snapshot", v1.ReconcileResumePolicyMerge, overrides); err != nil {
+	if err := CompleteMiddlewareReconcileResume(context.Background(), cli, live, "pause-snapshot", v1.ReconcileResumePolicyMerge, overrides); err != nil {
 		t.Fatalf("CompleteMiddlewareReconcileResume() error = %v", err)
 	}
 	var stored v1.Middleware
@@ -274,9 +293,7 @@ func TestCompleteMiddlewareReconcileResumeRejectsPolicyChange(t *testing.T) {
 	err := CompleteMiddlewareReconcileResume(
 		context.Background(),
 		cli,
-		live.Name,
-		live.Namespace,
-		live.Generation,
+		live,
 		"pause-snapshot",
 		v1.ReconcileResumePolicyMerge,
 		&v1.ReconcileOverrides{SpecPatch: runtime.RawExtension{Raw: []byte(`{"replicas":5}`)}},

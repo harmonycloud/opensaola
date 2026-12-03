@@ -43,8 +43,11 @@ func (w *ManagedResourceWriter) RecreateMissing(ctx context.Context, owner clien
 	live.SetGroupVersionKind(desired.GroupVersionKind())
 	created := false
 	err = w.Reader.Get(ctx, client.ObjectKeyFromObject(desired), live)
+	if desired.GetUID() != "" && (apierrors.IsNotFound(err) || err == nil && live.GetUID() != desired.GetUID()) {
+		return managedWriteBlocked("rendered target UID changed before recovery")
+	}
 	if apierrors.IsNotFound(err) {
-		if err := verifyObservedSpecForWrite(fresh, nil, configuration); err != nil {
+		if err := w.verifyObservedSpecForWrite(ctx, fresh, nil, configuration); err != nil {
 			return err
 		}
 		intent := cleanApplyObject(desired)

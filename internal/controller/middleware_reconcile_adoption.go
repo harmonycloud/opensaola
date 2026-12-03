@@ -52,7 +52,7 @@ func (r *MiddlewareReconciler) handleMiddlewareReconcilePause(ctx context.Contex
 		case v1.ReconcileResumePolicyMerge:
 			return r.mergePausedMiddleware(ctx, mid)
 		case v1.ReconcileResumePolicyApply:
-			if err := k8s.CompleteMiddlewareReconcileResume(ctx, r.Client, mid.Name, mid.Namespace, mid.Generation, snapshotHash(mid), v1.ReconcileResumePolicyApply, mid.Spec.ReconcileOverrides); err != nil {
+			if err := k8s.CompleteMiddlewareReconcileResume(ctx, r.Client, mid, snapshotHash(mid), v1.ReconcileResumePolicyApply, mid.Spec.ReconcileOverrides); err != nil {
 				return true, ctrl.Result{}, err
 			}
 			log.FromContext(ctx).Info("Middleware reconcile resume approved with apply policy", "name", mid.Name, "namespace", mid.Namespace)
@@ -75,7 +75,7 @@ func (r *MiddlewareReconciler) handleMiddlewareReconcilePause(ctx context.Contex
 		return r.mergePausedMiddleware(ctx, mid)
 	}
 	if policy == v1.ReconcileResumePolicyMerge {
-		matches, verifyErr := middleware.PausedPrimaryCustomResourceSpecMatchesAdoption(ctx, r.Client, mid.Status.ReconcilePause)
+		matches, verifyErr := middleware.PausedPrimaryCustomResourceSpecMatchesAdoption(ctx, r.Client, mid)
 		if verifyErr != nil || !matches {
 			// A second actual-spec change must be adopted before any write.
 			// Recompare against the same durable pause-start observation.
@@ -131,7 +131,7 @@ func (r *MiddlewareReconciler) mergePausedMiddleware(ctx context.Context, mid *v
 		return true, ctrl.Result{}, r.recordMiddlewarePauseFailure(ctx, mid, v1.CondReasonReconcileAdoptionFailed,
 			fmt.Sprintf("adopt actual primary custom resource changes: %v", err))
 	}
-	if err := k8s.CompleteMiddlewareReconcileResume(ctx, r.Client, mid.Name, mid.Namespace, mid.Generation, snapshot.Hash, v1.ReconcileResumePolicyMerge, adoption.Overrides); err != nil {
+	if err := k8s.CompleteMiddlewareReconcileResume(ctx, r.Client, mid, snapshot.Hash, v1.ReconcileResumePolicyMerge, adoption.Overrides); err != nil {
 		return true, ctrl.Result{}, err
 	}
 	if err := r.patchMiddlewarePauseStatus(ctx, mid, func(status *v1.MiddlewareStatus) {

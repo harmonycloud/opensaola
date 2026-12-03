@@ -39,8 +39,12 @@ func effectiveResourceIntent(record *resourceIntent, secret *corev1.Secret) (*re
 		!supportedResourceIntentVersion(base.Version) || base.DeletionBase != nil || base.Pause != nil ||
 		record.Desired == nil || base.Desired == nil || base.SchemaHash == "" ||
 		base.OwnerUID != record.OwnerUID || base.ResourceUID != record.ResourceUID || base.Configuration != record.Configuration ||
-		base.Desired.GroupVersionKind() != record.Desired.GroupVersionKind() || client.ObjectKeyFromObject(base.Desired) != client.ObjectKeyFromObject(record.Desired) {
+		!sameIntentResource(base.Desired.GroupVersionKind(), record.Desired.GroupVersionKind()) || client.ObjectKeyFromObject(base.Desired) != client.ObjectKeyFromObject(record.Desired) {
 		return nil, managedWriteBlocked("invalid pending deletion history")
+	}
+	if base.Desired.GetAPIVersion() != record.Desired.GetAPIVersion() &&
+		record.PreviousSchemas[base.Desired.GetAPIVersion()] != base.schemaForAPI(base.Desired.GetAPIVersion()) {
+		return nil, managedWriteBlocked("previous API version is not bound to this pending deletion history")
 	}
 	selected := record
 	if secret == nil || secret.Annotations[annotationResourceIntentVerified] == "" {

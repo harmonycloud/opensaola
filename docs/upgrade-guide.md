@@ -34,6 +34,8 @@ kubectl get mp -o yaml > middlewarepackage-backup.yaml
 kubectl get mc -o yaml > middlewareconfiguration-backup.yaml
 ```
 
+For MIDs with an active pause or adopted overrides, include the Secrets named by `status.reconcilePause.snapshotSecret` and `status.reconcileOverridesSecret` in the protected backup for that namespace. Apply the bundled CRD before starting the new controller. See the [pause and recovery runbook](reconcile-suspension.md) for v1.4.0 adoption and recovery.
+
 ### 2. Check the current version
 
 ```bash
@@ -183,7 +185,9 @@ kubectl get mid <name> -n <namespace> -w
 kubectl get mid <name> -n <namespace> -o jsonpath='{.status.conditions}' | jq '.[] | select(.type == "Updating")'
 ```
 
-The resource will transition: `Available` -> `Updating` -> `Available` (on success) or `Unavailable` (on failure).
+After a MID selects its target package, the `middleware.cn/pending-upgrade` annotation records the package, baseline and publication progress. A transient primary-resource write failure leaves the MID `Unavailable` with its progress intact. The controller continues at the same generation when the write succeeds and clears the annotation after confirming publication.
+
+The controller saves command results and CUE output in a Secret in the MID namespace. Each MID keeps the most recent upgrade with recorded PreActions. If the controller stops between executing a command and recording its result, the MID reports an `unconfirmed` outcome. Check the command’s effect on the external system before requesting another upgrade.
 
 ---
 
@@ -256,13 +260,9 @@ kubectl get pods -l app.kubernetes.io/name=opensaola -n <operator-namespace>
 
 ### CRD rollback considerations
 
-CRDs are **not** automatically rolled back by `helm rollback` because they are applied via a pre-upgrade hook Job. If the new CRD version is backward-compatible (i.e., only added new optional fields), no CRD rollback is needed. If the new CRD version introduced breaking changes:
+The default chart enables `kubectl.installCRDs`. Its `pre-rollback` Job applies the CRDs bundled with the target revision. Installations with separately managed CRDs or a disabled hook must use their configured CRD deployment process.
 
-1. Manually apply the old CRD definitions:
-   ```bash
-   kubectl apply -f <old-crd-definitions-directory>/
-   ```
-2. Verify existing resources are still valid against the old CRD schema
+Before returning to v1.4.0, finish any in-flight resume and confirm the latest adoption or withdrawal has reached `spec.reconcileOverrides`. The old controller reads this compatibility field. Run one active writer version at a time. Ordinary managed-resource history has a separate rollback boundary. Starting with v1.5.0, a normal update can migrate that history to v2. The v1.4.0 controller then refuses writes to the affected resource. Rolling back the chart and CRDs does not convert its history. See the [v1.5.0 upgrade notes](../CHANGELOG.md#150---2026-11-18).
 
 ### Rolling back middleware packages
 

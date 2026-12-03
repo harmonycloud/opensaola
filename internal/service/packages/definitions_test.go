@@ -22,10 +22,14 @@ import (
 	"strings"
 	"testing"
 
+	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/service/consts"
 	corev1 "k8s.io/api/core/v1"
+	ext "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -145,5 +149,33 @@ func TestDefinitionGettersPreserveTypedContentAndMatchExactNames(t *testing.T) {
 	configs, err := GetConfigurations(ctx, cli, name)
 	if err != nil || len(configs) != 2 || configs["crd-nacos"] == nil || configs["crd-nacos"].Spec.Template != "wrapped" || configs["service"] == nil || configs["service"].Spec.Template != "hello" {
 		t.Fatalf("configs = %v, err %v", configs, err)
+	}
+}
+
+func TestHistoricalCRDFromRetiredPackageWithoutComponentLabel(t *testing.T) {
+	const name = "retired-schema-test"
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: DataNamespace, ResourceVersion: "12", Labels: map[string]string{v1.LabelProject: consts.ProjectZeusOperator, v1.LabelEnabled: "false"}}}
+	raw := `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: widgets.test.local}
+spec:
+  group: test.local
+  names: {kind: Widget, plural: widgets}
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema: {openAPIV3Schema: {type: object}}
+`
+	wrapped := definitionYAML("MiddlewareConfiguration", "crd-widgets") + "spec:\n  template: |\n    " + strings.ReplaceAll(raw, "\n", "\n    ")
+	pkg := &Package{Files: map[string][]byte{"crds/raw.yaml": []byte(raw), "configurations/wrapped.yaml": []byte(wrapped)}}
+	packageCache.Set(name, &cacheEntry{resourceVersion: secret.ResourceVersion, pkg: pkg})
+	t.Cleanup(func() { InvalidatePackageCache(name) })
+	cli := fake.NewClientBuilder().WithObjects(secret).Build()
+	var visits int
+	gvk := schema.GroupVersionKind{Group: "test.local", Version: "v1", Kind: "Widget"}
+	err := VisitHistoricalCRDs(t.Context(), cli, gvk, func(crd *ext.CustomResourceDefinition) (bool, error) { visits++; return false, nil })
+	if err != nil || visits != 2 {
+		t.Fatalf("visited %d concrete old CRDs: %v", visits, err)
 	}
 }

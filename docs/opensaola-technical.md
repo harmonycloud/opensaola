@@ -863,9 +863,9 @@ Condition 初始化时：Status=Unknown, Reason=Initing, Message="初始化中"
 
 > `middleware.cn/suspend-reconcile: "true"` 仅暂停该 MID/MO 向下层资源写入：MID 的实际 CR、Configuration 和 CR 删除自愈，以及 MO 的 Configuration、RBAC、Deployment 和 Deployment 漂移修复。finalizer 删除清理与运行状态同步继续执行。控制器升级时也会修正应保留的 Configuration 资源上的旧实例引用，暂停期间业务字段继续冻结。修改 MID 的实际 CR 前，除确认 `.status.conditions[type=ReconcilePaused]=True` 外，还必须确认 `.status.reconcilePause.snapshotSecret` 指向同命名空间的有效 Secret，且 `ReconcileAdoption` 不存在或不是 `False`；快照失败时不要开始修改主实际 CR。MO 没有主 CR 快照，只需确认 `ReconcilePaused=True`。灾备只是这一通用能力的典型使用场景之一。
 >
-> MID 恢复必须显式选择 `merge` 或 `apply`，不能直接删除暂停注解。`merge` 比较 `.status.reconcilePause.snapshotSecret` 引用的实际 CR 快照与恢复前实际 CR，仅将期间的增删改应用到当前渲染期望，并保存为 `.spec.reconcileOverrides`。未变化的默认字段、null 和已有漂移不被采纳；变更路径采纳当前 CR 值，其余路径保留 MID 期望。关联列表按 API schema 的键比较，atomic 值整体处理。写入前再次校验实际 spec；再次变化则重新计算，重试使用 `previousOverrides` 保留暂停前补丁并排除已撤回的中间采纳。成功写入后清理 status 引用、恢复注解并删除暂停 Secret；失败删除由后台回收器重试，MID 删除由 ownerReference 回收。status 不存完整 spec 或旧 overrides，不另设应用层大小上限。`apply` 明确放弃暂停期间改动。身份、schema 或快照异常时保持暂停；旧 `desiredSpec` 快照不会被当成实际基线，升级前应结束旧暂停会话。
+> MID 恢复必须显式选择 `merge` 或 `apply`，不能直接删除暂停注解。`merge` 比较 `.status.reconcilePause.snapshotSecret` 引用的实际 CR 快照与恢复前实际 CR，仅将期间的增删改应用到当前渲染期望，将采纳记录保存到 `.status.reconcileOverridesSecret` 指定的 Secret，并同步旧字段 `.spec.reconcileOverrides`。未变化的默认字段、null 和已有漂移不被采纳；变更路径采纳当前 CR 值，其余路径保留 MID 期望。关联列表按 API schema 的键比较，atomic 值整体处理。写入前再次校验实际 spec；再次变化则重新计算，重试使用 `previousOverrides` 保留暂停前补丁并排除已撤回的中间采纳。成功写入后清理单次暂停的 status 引用、恢复注解并删除暂停 Secret；失败删除由后台回收器重试，MID 删除由 ownerReference 回收。status 不存完整 spec 或旧 overrides，不另设应用层大小上限。`apply` 明确放弃暂停期间改动。身份、schema 或快照异常时保持暂停；旧 `desiredSpec` 快照不会被当成实际基线，升级前应结束旧暂停会话。
 >
-> 已采纳的实际状态差异会持续保护相同字段，但后续 MID/Baseline 对同一路径的显式期望变更优先，其他暂停期间差异仍保留。若升级后主 CR 的 GVK、名称或命名空间发生变化，旧 override 会被拒绝而不是套用到新对象；此时应确认后移除 `.spec.reconcileOverrides`，再让新期望态生效。
+> 已采纳的实际状态差异会持续保护相同字段，但后续 MID/Baseline 对同一路径的显式期望变更优先，其他暂停期间差异仍保留。若升级后主 CR 的 GVK、名称或命名空间发生变化，旧 override 会被拒绝而不是套用到新对象；计划更换目标时，先在原目标上暂停，将已采纳字段恢复到基线和 MID 声明的值，再以 `merge` 恢复。确认 `.status.reconcileOverridesSecret` 和旧字段均已清空后再切换目标。单独清除旧字段会触发兼容数据修复。
 >
 > 该自动采纳目前只覆盖 MID 的主实际 CR 的 `spec`；CUE-only PreAction 会仅作为渲染输入在内存中重放，但不会采纳对 PreAction 定义、Configuration、CR metadata 或 MiddlewareOperator 资源的直接修改，这些仍需分别确认并回写期望配置。`resume-policy` 仅适用于 MID；MO 恢复时移除 `suspend-reconcile`，随后按普通期望态 reconcile。关联 MID 必须单独暂停和恢复。
 >

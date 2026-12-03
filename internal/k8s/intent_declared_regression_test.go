@@ -384,7 +384,7 @@ func TestAtomicWithdrawalSurvivesRecovery(t *testing.T) {
 				}{
 					{"confirmed", fresh, raw}, {"unverified", stale, before},
 				} {
-					recovered, _, err := resolveLegacyPending(converter, hash, test.live, raw, base, secret)
+					recovered, _, err := new(ManagedResourceWriter).resolvePendingIntent(t.Context(), owner, test.live, raw, "", converter, hash, base, secret)
 					if err != nil {
 						t.Fatal(err)
 					}

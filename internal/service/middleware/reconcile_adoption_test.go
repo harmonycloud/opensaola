@@ -58,7 +58,7 @@ func TestApplyReconcileOverridesPreservesDeletionAcrossFutureRenders(t *testing.
 	cr.SetGroupVersionKind(gvk)
 	cr.SetNamespace("middleware")
 	cr.SetName("demo")
-	if err := ApplyReconcileOverrides(mid, cr); err != nil {
+	if err := ApplyReconcileOverrides(t.Context(), nil, mid, cr); err != nil {
 		t.Fatalf("ApplyReconcileOverrides() error = %v", err)
 	}
 	spec, found, err := unstructured.NestedMap(cr.Object, "spec")
@@ -95,7 +95,7 @@ func TestApplyReconcileOverridesLetsLaterDesiredPathWin(t *testing.T) {
 	cr.SetGroupVersionKind(gvk)
 	cr.SetNamespace("middleware")
 	cr.SetName("demo")
-	if err := ApplyReconcileOverrides(mid, cr); err != nil {
+	if err := ApplyReconcileOverrides(t.Context(), nil, mid, cr); err != nil {
 		t.Fatalf("ApplyReconcileOverrides() error = %v", err)
 	}
 	spec, _, err := primarySpec(cr)
@@ -127,7 +127,7 @@ func TestApplyReconcileOverridesRejectsDifferentTarget(t *testing.T) {
 	cr.SetGroupVersionKind(schema.GroupVersionKind{Group: "dr.test.io", Version: "v1", Kind: "OtherDatabase"})
 	cr.SetNamespace("middleware")
 	cr.SetName("demo")
-	if err := ApplyReconcileOverrides(mid, cr); !errors.Is(err, ErrReconcileOverrideTargetChanged) {
+	if err := ApplyReconcileOverrides(t.Context(), nil, mid, cr); !errors.Is(err, ErrReconcileOverrideTargetChanged) {
 		t.Fatalf("ApplyReconcileOverrides() error = %v, want ErrReconcileOverrideTargetChanged", err)
 	}
 }
@@ -159,7 +159,7 @@ func TestVerifyPausedPrimaryCustomResourceForApply(t *testing.T) {
 		Namespace:           "middleware",
 		Name:                "demo",
 		ResourceUID:         "dr-resource-uid",
-		AdoptedLiveSpecHash: specHash(raw),
+		AdoptedLiveSpecHash: k8s.ObservedSpecHash(gvk.Version, gvk, raw),
 	}
 	rendered := live.DeepCopy()
 	if err := VerifyPausedPrimaryCustomResourceForApply(context.Background(), cli, snapshot, rendered); err != nil {

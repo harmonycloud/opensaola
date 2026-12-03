@@ -82,6 +82,7 @@ const (
 	declaredUpdate declaredMergeMode = iota
 	actionOverlay
 	retryAfterAtomicRelease
+	replayReconcileOverride
 )
 
 func planDeclaredResourceIntent(converter managedfields.TypeConverter, before, live, effectiveDesired, rawDesired *unstructured.Unstructured, protected *fieldpath.Set, mode declaredMergeMode) (*DeclaredIntentMergeResult, error) {
@@ -192,6 +193,9 @@ func (m *intentDeclaredMerger) resolve(typ intentDeclaredType, path fieldpath.Pa
 }
 
 func (m *intentDeclaredMerger) merge(b, l, d, raw intentDeclaredValue, typ intentDeclaredType, path fieldpath.Path, member bool) (intentDeclaredValue, error) {
+	if m.mode == replayReconcileOverride {
+		return m.replayOverride(b, l, raw, typ, path, member)
+	}
 	if !raw.present {
 		if d.present || !b.present {
 			if !d.present && !b.present && l.present {
@@ -316,6 +320,9 @@ func (m *intentDeclaredMerger) remove(b, l intentDeclaredValue, typ intentDeclar
 		return intentDeclaredValue{}, err
 	}
 	if member {
+		if m.isNativeContainer(path) {
+			return m.withdrawContainer(b, l, typ, path), nil
+		}
 		if len(path) > 0 && path[len(path)-1].Key != nil && (opaque || atom.Map != nil && atom.Map.ElementRelationship != schema.Atomic) {
 			return m.removeMember(b, l, typ, atom, opaque, path)
 		}
@@ -699,6 +706,14 @@ func (m *intentDeclaredMerger) matchesDeclaredValue(wanted, observed any, typ in
 type declaredValueComparison struct {
 	*intentDeclaredMerger
 	projectDeclaration bool
+	withdrawalMismatch *fieldpath.Path
+}
+
+func (m declaredValueComparison) mismatch(path fieldpath.Path) bool {
+	if m.withdrawalMismatch != nil && len(path) > len(*m.withdrawalMismatch) {
+		*m.withdrawalMismatch = path
+	}
+	return false
 }
 
 func (m declaredValueComparison) equal(a, b any, typ intentDeclaredType, path fieldpath.Path) bool {
@@ -708,7 +723,11 @@ func (m declaredValueComparison) equal(a, b any, typ intentDeclaredType, path fi
 	if m.projectDeclaration && m.acceptsNullList(a, b, path) {
 		return true
 	}
-	if native := declaredNativePathType(m.nativeType, path); native != nil {
+	// Inspect every object key when withdrawing a complete container. Native
+	// marshaling alone can omit an independently supplied zero-valued field.
+	_, object := a.(map[string]any)
+	_, list := a.([]any)
+	if native := declaredNativePathType(m.nativeType, path); native != nil && (m.withdrawalMismatch == nil || !object && !list) {
 		left, leftOK := canonicalDeclaredNativeValue(a, native)
 		right, rightOK := canonicalDeclaredNativeValue(b, native)
 		if leftOK && rightOK && reflect.DeepEqual(left, right) {
@@ -741,12 +760,12 @@ func (m declaredValueComparison) equalMap(wanted, observed map[string]any, atom 
 				continue
 			}
 			if child.defaultValue == nil {
-				return false
+				return m.mismatch(childPath)
 			}
 			actual = child.defaultValue
 		}
 		if !m.equal(expected, actual, child, childPath) {
-			return false
+			return m.mismatch(childPath)
 		}
 	}
 	if m.projectDeclaration {
@@ -758,10 +777,16 @@ func (m declaredValueComparison) equalMap(wanted, observed map[string]any, atom 
 		}
 		child, _ := declaredMapChildType(atom, opaque, key)
 		childPath := appendDeclaredPath(path, fieldpath.PathElement{FieldName: &key})
-		if child.defaultValue != nil && m.equal(child.defaultValue, actual, child, childPath) {
+		if child.defaultValue != nil && m.equivalent(child.defaultValue, actual, child, childPath) {
 			continue
 		}
-		return false
+		if m.withdrawalMismatch != nil {
+			expected, known := nativeCaptureDefault(nativeDefaultParent(m.nativeType, childPath), key, observed)
+			if known && declaredEqual(expected, actual, child.ref) {
+				continue
+			}
+		}
+		return m.mismatch(childPath)
 	}
 	return true
 }

@@ -186,6 +186,10 @@ func TestDeclaredIntentWriterAPI(t *testing.T) {
 	if err := cli.Create(ctx, ns); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("init_container_withdrawal", func(t *testing.T) { testInitContainerWithdrawal(t, ctx, resolver) })
+	t.Run("native_container_withdrawal", func(t *testing.T) {
+		testContainerWithdrawal(t, ctx, cli, resolver, ns.Name)
+	})
 	t.Run("additional_atomic_defaults", func(t *testing.T) {
 		testVersionedAtomicDefaults(t, ctx, cli, resolver, ns.Name)
 	})

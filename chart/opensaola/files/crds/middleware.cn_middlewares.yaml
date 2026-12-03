@@ -145,7 +145,9 @@ spec:
                 type: array
               reconcileOverrides:
                 description: |-
-                  ReconcileOverrides is an OpenSaola-managed RFC 7396 JSON Merge Patch
+                  ReconcileOverrides is the v1.4-compatible mirror of the adopted primary
+                  resource override in Status.ReconcileOverridesSecret. Existing instances
+                  are imported on first reconcile. It is an OpenSaola-managed RFC 7396 JSON Merge Patch
                   applied to the rendered primary custom-resource spec after Baseline and
                   template rendering. It persists accepted changes to the live primary CR
                   made during a reconciliation pause when they cannot safely be represented
@@ -629,6 +631,11 @@ spec:
               reason:
                 description: Reason provides a human-readable explanation of the current
                   state.
+                type: string
+              reconcileOverridesSecret:
+                description: |-
+                  ReconcileOverridesSecret names the verified, immutable Secret containing
+                  the current adopted override in this namespace. It outlives a pause.
                 type: string
               reconcilePause:
                 description: |-

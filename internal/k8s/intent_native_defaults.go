@@ -43,6 +43,30 @@ func (l *declaredDeletionLookup) nativeDefaultAt(object map[string]any, root int
 	return found && reflect.DeepEqual(actual, v)
 }
 
+func (m *intentDeclaredMerger) isNativeContainer(path fieldpath.Path) bool {
+	return len(path) > 0 && path[len(path)-1].Key != nil && declaredNativePathType(m.nativeType, path) == reflect.TypeFor[corev1.Container]()
+}
+
+// A retired container must disappear as a unit. A residual container holding
+// API defaults would lack its required image. Both record versions use the
+// same evidence before retiring the member, including on a retried write.
+func (m *intentDeclaredMerger) withdrawContainer(before, live intentDeclaredValue, typ intentDeclaredType, path fieldpath.Path) intentDeclaredValue {
+	if live.present {
+		if m.deletionProtected(path) {
+			m.blockDeletion(path, "container is protected by another Apply manager")
+			return copyDeclaredValue(live)
+		}
+		mismatch := path
+		comparison := declaredValueComparison{intentDeclaredMerger: m, withdrawalMismatch: &mismatch}
+		if !comparison.equal(before.value, live.value, typ, path) {
+			m.blockDeletion(mismatch, "container contains an externally added or changed field")
+			return copyDeclaredValue(live)
+		}
+	}
+	m.checkDeletion(path)
+	return intentDeclaredValue{}
+}
+
 func nativeDefaultParent(root reflect.Type, path fieldpath.Path) reflect.Type {
 	parent := declaredNativePathType(root, path[:len(path)-1])
 	for parent != nil && parent.Kind() == reflect.Pointer {

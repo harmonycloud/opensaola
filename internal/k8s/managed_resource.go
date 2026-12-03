@@ -33,30 +33,44 @@ import (
 
 var managedResourceReader client.Reader
 var resourceIntentSchemas IntentSchemaResolver
+var schemaArchiveNamespace string
+var historicalCRDs HistoricalCRDs
 
 type ManagedResourceWriter struct {
-	Client        client.Client
-	Reader        client.Reader
-	IntentSchemas IntentSchemaResolver
+	Client                 client.Client
+	Reader                 client.Reader
+	IntentSchemas          IntentSchemaResolver
+	SchemaArchiveNamespace string
+	HistoricalCRDs         HistoricalCRDs
 	// BeforeConfigurationWrite persists the lifecycle checkpoint for the exact
 	// live object used by this attempt. A nil target denotes a create.
 	BeforeConfigurationWrite func(*unstructured.Unstructured) error
 }
 
-// ConfigureResourceIntents installs the required schema resolver for mutable resources.
-// It must be called before controllers start, like ConfigureManagedResources.
+// ConfigureIntentSchemaArchive selects the shared store and package recovery source at startup.
+func ConfigureIntentSchemaArchive(namespace string, source HistoricalCRDs) {
+	schemaArchiveNamespace, historicalCRDs = namespace, source
+}
+
+// ConfigureResourceIntents installs the required schema resolver before controllers start.
 func ConfigureResourceIntents(schemas IntentSchemaResolver) { resourceIntentSchemas = schemas }
 
 // ConfigureManagedResources installs the direct reader before starting controllers.
 func ConfigureManagedResources(reader client.Reader) {
 	managedResourceReader = reader
 }
-func NewManagedResourceWriter(cli client.Client) *ManagedResourceWriter {
-	reader := managedResourceReader
-	if reader == nil {
-		reader = cli
+
+// ManagedResourceReader reads publication receipts and owner state directly when
+// the manager has a separate API reader.
+func ManagedResourceReader(cli client.Client) client.Reader {
+	if managedResourceReader != nil {
+		return managedResourceReader
 	}
-	return &ManagedResourceWriter{Client: cli, Reader: reader, IntentSchemas: resourceIntentSchemas}
+	return cli
+}
+
+func NewManagedResourceWriter(cli client.Client) *ManagedResourceWriter {
+	return &ManagedResourceWriter{Client: cli, Reader: ManagedResourceReader(cli), IntentSchemas: resourceIntentSchemas, SchemaArchiveNamespace: schemaArchiveNamespace, HistoricalCRDs: historicalCRDs}
 }
 func managedWriteBlocked(format string, args ...any) error {
 	return fmt.Errorf("managed resource write blocked: "+format, args...)
@@ -127,6 +141,12 @@ func (w *ManagedResourceWriter) freshWriteOwner(ctx context.Context, owner clien
 	}
 	switch o := fresh.(type) {
 	case *v1.Middleware:
+		if rendered, ok := owner.(*v1.Middleware); !ok || o.Status.ReconcileOverridesSecret != rendered.Status.ReconcileOverridesSecret {
+			return nil, managedWriteBlocked("Middleware adopted override changed")
+		}
+		if err := CheckMiddlewareUpgradeOwner(ctx, o); err != nil {
+			return nil, err
+		}
 		if v1.IsMiddlewareReconcileWriteSuspended(o.Annotations, o.Status.Conditions) {
 			return nil, managedWriteBlocked("Middleware paused")
 		}
@@ -270,7 +290,10 @@ func (w *ManagedResourceWriter) ReconcileWithUID(ctx context.Context, owner clie
 			// Check the exact live object used to build the RV-guarded patch,
 			// including on conflict retries. An earlier service-layer GET alone
 			// cannot fence changes arriving between that GET and this read.
-			if verifyErr := verifyObservedSpecForWrite(fresh, observed, configuration); verifyErr != nil {
+			if configuration == "" && desired.GetUID() != "" && (observed == nil || observed.GetUID() != desired.GetUID()) {
+				return "", managedWriteBlocked("rendered target UID changed before write")
+			}
+			if verifyErr := w.verifyObservedSpecForWrite(ctx, fresh, observed, configuration); verifyErr != nil {
 				return "", verifyErr
 			}
 			if w.BeforeConfigurationWrite != nil {

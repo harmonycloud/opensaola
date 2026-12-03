@@ -37,6 +37,54 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
+func TestReconcileOverridePatch(t *testing.T) {
+	t.Parallel()
+	w := &ManagedResourceWriter{IntentSchemas: intentUnitSchemas{converter: intentTestConverter(t)}}
+	for _, tc := range []struct{ name, base, patch, current, wantPatch string }{
+		{"independent member and field changes, preserving current order",
+			`{"env":[{"id":"A","value":"old"},{"id":"B","extra":"keep"}]}`,
+			`{"env":[{"id":"A","value":"adopted"},{"id":"B","extra":"keep"}]}`,
+			`{"env":[{"id":"B","extra":"updated"},{"id":"C"},{"id":"A","value":"old","extra":"new"}]}`,
+			`{"env":[{"id":"B","extra":"updated"},{"id":"C"},{"id":"A","value":"adopted","extra":"new"}]}`},
+		{"preserve later changes to the same field",
+			`{"env":[{"id":"A","value":"old","extra":"old"}]}`, `{"env":[{"id":"A","value":"adopted","extra":"adopted"}]}`,
+			`{"env":[{"id":"A","value":"latest","extra":"old"}]}`, `{"env":[{"id":"A","value":"latest","extra":"adopted"}]}`},
+		{"adopted addition and deletion with an independent new item",
+			`{"env":[{"id":"drop"},{"id":"keep"}]}`, `{"env":[{"id":"keep"},{"id":"adopted"}]}`,
+			`{"env":[{"id":"keep"},{"id":"latest"},{"id":"drop"}]}`, `{"env":[{"id":"keep"},{"id":"latest"},{"id":"adopted"}]}`},
+		{"new render deletes an edited item and changes an item deleted during pause",
+			`{"env":[{"id":"A","value":"old"},{"id":"B","value":"old"}]}`, `{"env":[{"id":"A","value":"adopted"}]}`,
+			`{"env":[{"id":"B","value":"latest"}]}`, `{}`},
+		{"same identity concurrently added and independent new members",
+			`{}`, `{"env":[{"id":"A","value":"adopted"},{"id":"B"}]}`,
+			`{"env":[{"id":"A","value":"latest"},{"id":"C"}]}`, `{"env":[{"id":"A","value":"latest"},{"id":"C"},{"id":"B"}]}`},
+		{"nested list member field deletion with an unrelated field change",
+			`{"env":[{"id":"A","children":[{"id":"B","value":"old","extra":"old"}]}]}`,
+			`{"env":[{"id":"A","children":[{"id":"B","extra":"old"}]}]}`,
+			`{"env":[{"id":"A","children":[{"id":"C"},{"id":"B","value":"old","extra":"latest"}]}]}`,
+			`{"env":[{"id":"A","children":[{"id":"C"},{"id":"B","extra":"latest"}]}]}`},
+		{"removed list stays absent", `{"env":[{"id":"A"}]}`, `{"env":[{"id":"A","value":"adopted"}]}`, `{}`, `{}`},
+		{"clear previous members only", `{"env":[{"id":"A"}]}`, `{"env":[]}`, `{"env":[{"id":"A"},{"id":"B"}]}`, `{"env":[{"id":"B"}]}`},
+		{"compound identity with an omitted default",
+			`{"ports":[{"port":80,"target":"old"}]}`, `{"ports":[{"port":80,"target":"adopted"}]}`,
+			`{"ports":[{"port":80,"protocol":"UDP","target":"new"},{"port":80,"protocol":"TCP","target":"old"}]}`,
+			`{"ports":[{"port":80,"protocol":"UDP","target":"new"},{"port":80,"protocol":"TCP","target":"adopted"}]}`},
+		{"set membership", `{"tags":["keep","remove"]}`, `{"tags":["keep","add"]}`, `{"tags":["remove","new","keep"]}`, `{"tags":["new","keep","add"]}`},
+		{"atomic array", `{"atomicList":["base"]}`, `{"atomicList":["adopted"]}`, `{"atomicList":["base","new"]}`, `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, p, c := intentTestObject(t, tc.base), intentTestObject(t, tc.patch), intentTestObject(t, tc.current)
+			got, err := w.ReconcileOverridePatch(t.Context(), c.GroupVersionKind(), b.Object["spec"].(map[string]any), c.Object["spec"].(map[string]any), p.Object["spec"].(map[string]any))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, intentTestObject(t, tc.wantPatch).Object["spec"]) {
+				t.Fatalf("effective patch = %s, want %s", intentTestJSON(got), tc.wantPatch)
+			}
+		})
+	}
+}
+
 func TestApplyObservedSpecChanges(t *testing.T) {
 	t.Parallel()
 	cases := []struct{ name, before, after, desired, want string }{

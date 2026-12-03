@@ -34,6 +34,8 @@ kubectl get mp -o yaml > middlewarepackage-backup.yaml
 kubectl get mc -o yaml > middlewareconfiguration-backup.yaml
 ```
 
+对于已有暂停或采纳记录的 MID，将同命名空间中的 `status.reconcilePause.snapshotSecret` 和 `status.reconcileOverridesSecret` 引用的 Secret 一并纳入受保护的备份。部署新控制器前先应用随版本交付的 CRD。v1.4.0 实例的首次接管和恢复流程见[暂停与恢复手册](reconcile-suspension_zh.md)。
+
 ### 2. 检查当前版本
 
 ```bash
@@ -183,7 +185,9 @@ kubectl get mid <name> -n <namespace> -w
 kubectl get mid <name> -n <namespace> -o jsonpath='{.status.conditions}' | jq '.[] | select(.type == "Updating")'
 ```
 
-资源将经历以下状态转换：`Available` -> `Updating` -> `Available`（成功时）或 `Unavailable`（失败时）。
+MID 选定目标包后，`middleware.cn/pending-upgrade` 记录目标包、基线和发布进度。写入主资源遇到临时错误时，MID 显示 `Unavailable` 并保留这条记录。故障解除后，控制器会在同一 generation 继续发布。主资源写入得到确认后，控制器清除记录。
+
+升级期间，前置命令的执行结果和 CUE 输出保存在 MID 所在命名空间的专用 Secret 中。每个 MID 只保留最近一次有前置动作的升级记录。若控制器在命令执行与保存结果之间中断，MID 的原因会显示 `unconfirmed`。此时应先核对命令对外部系统的实际影响，再决定是否重新发起升级。
 
 ---
 
@@ -256,13 +260,9 @@ kubectl get pods -l app.kubernetes.io/name=opensaola -n <operator-namespace>
 
 ### CRD 回滚注意事项
 
-CRD **不会**被 `helm rollback` 自动回滚，因为它们是通过升级前的 hook Job 应用的。如果新版本的 CRD 是向后兼容的（即仅添加了新的可选字段），则不需要回滚 CRD。如果新版本的 CRD 引入了破坏性变更：
+默认 Chart 开启 `kubectl.installCRDs`，`pre-rollback` Job 会应用目标修订版随包交付的 CRD。自行管理 CRD 或禁用该钩子时，按实际安装方式处理。
 
-1. 手动应用旧版本的 CRD 定义：
-   ```bash
-   kubectl apply -f <old-crd-definitions-directory>/
-   ```
-2. 验证现有资源在旧版本 CRD schema 下仍然有效
+回退到 v1.4.0 前，先让在途恢复完成，确认已采纳的最新值或撤销结果已同步至 `spec.reconcileOverrides`。旧控制器通过这个兼容字段读取采纳结果。切换期间，同一时间只运行一个负责写入的控制器版本。还要核对普通受管资源的写入历史：v1.5.0 起生成的 v2 历史会阻止 v1.4.0 继续更新相应资源。回退 CRD 和镜像不会转换这些历史，详见[写入历史的回退限制](resource-intent_zh.md#回退)。
 
 ### 回滚中间件软件包
 

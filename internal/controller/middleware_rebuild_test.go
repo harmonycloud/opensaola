@@ -461,3 +461,50 @@ func TestMiddlewareFailedResumeRetainsApprovalAndRetriesSameGeneration(t *testin
 		t.Fatalf("resume did not finalize after successful retry: %#v", current)
 	}
 }
+
+func TestSameGenerationPrimarySchemaRecovery(t *testing.T) {
+	f := newRebuildFixture(t)
+	// Restore exactly the terminal status persisted by v1.5.2. The package
+	// already switched and no user edit should be required to publish it.
+	f.baseline.Spec.Parameters = runtime.RawExtension{Raw: []byte(`{"edition":"target"}`)}
+	if err := f.cli.Update(f.ctx, f.baseline); err != nil {
+		t.Fatal(err)
+	}
+	mid := f.current(t)
+	mid.Status.State = v1.StateUnavailable
+	meta.SetStatusCondition(&mid.Status.Conditions, metav1.Condition{Type: v1.CondTypeApplyCluster, Status: metav1.ConditionFalse, Reason: v1.CondReasonApplyClusterFailed, ObservedGeneration: mid.Generation, Message: "apply: managed resource write blocked: resource schema changed since recorded intent; refusing to infer deletions"})
+	if err := f.cli.Status().Update(f.ctx, mid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	target := f.primary.DeepCopy()
+	if err := f.cli.Get(f.ctx, client.ObjectKeyFromObject(target), target); err != nil {
+		t.Fatal(err)
+	}
+	edition, _, _ := unstructured.NestedString(target.Object, "spec", "edition")
+	mid = f.current(t)
+	if edition != "target" || mid.Status.State != v1.StateAvailable || mid.Generation != 7 || mid.Status.ObservedGeneration != 7 || f.patches == 0 {
+		t.Fatalf("edition=%q state=%s generation=%d observed=%d patches=%d", edition, mid.Status.State, mid.Generation, mid.Status.ObservedGeneration, f.patches)
+	}
+	attempts := f.patches
+	if _, err := f.reconcile(t); err != nil || f.patches != attempts {
+		t.Fatalf("healthy owner replayed: patches=%d err=%v", f.patches, err)
+	}
+}
+
+func TestTopologyRetryRequiresCurrentFailedWrite(t *testing.T) {
+	c := metav1.Condition{Type: v1.CondTypeBuildExtraResource, Status: metav1.ConditionFalse, ObservedGeneration: 7, Message: "build extra resource error: managed resource write blocked: legacy pending field topology changed"}
+	if !needsFieldTopologyRetry([]metav1.Condition{c}, 7, false) || needsFieldTopologyRetry([]metav1.Condition{c}, 8, false) {
+		t.Fatal("unexpected retry decision for MO Configuration")
+	}
+	c.Type = v1.CondTypeApplyCluster
+	if needsFieldTopologyRetry([]metav1.Condition{c}, 7, false) {
+		t.Fatal("MO retried unrelated condition")
+	}
+	c.Message = "injected primary write failure"
+	if needsFieldTopologyRetry([]metav1.Condition{c}, 7, true) {
+		t.Fatal("retried unrelated failure")
+	}
+}

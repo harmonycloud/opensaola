@@ -18,9 +18,11 @@ package middlewareaction
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 
 	"cuelang.org/go/cue"
@@ -29,6 +31,7 @@ import (
 	"github.com/harmonycloud/opensaola/internal/service/middlewareactionbaseline"
 	"github.com/harmonycloud/opensaola/internal/service/status"
 	"github.com/harmonycloud/opensaola/pkg/tools"
+	"github.com/harmonycloud/opensaola/pkg/tools/ctxkeys"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -42,7 +45,7 @@ import (
 var ErrPreActionNotRenderSafe = errors.New("pre-action is not render-safe")
 
 func HandlePreActions(ctx context.Context, cli client.Client, m tools.Quoter) (err error) {
-	return handlePreActions(ctx, cli, m, false)
+	return handlePreActions(ctx, cli, m, false, nil)
 }
 
 // RenderPreActions applies PreAction CUE patches to an in-memory object for
@@ -50,10 +53,10 @@ func HandlePreActions(ctx context.Context, cli client.Client, m tools.Quoter) (e
 // CUE patch, because rendering desired state for merge recovery or its retries
 // must not run commands, HTTP actions, or Kubernetes writes.
 func RenderPreActions(ctx context.Context, cli client.Client, m tools.Quoter) error {
-	return handlePreActions(ctx, cli, m, true)
+	return handlePreActions(ctx, cli, m, true, nil)
 }
 
-func handlePreActions(ctx context.Context, cli client.Client, m tools.Quoter, renderOnly bool) (err error) {
+func handlePreActions(ctx context.Context, cli client.Client, m tools.Quoter, renderOnly bool, journal *upgradeActionJournal) (err error) {
 	if renderOnly {
 		// Validate the entire chain before applying any patch. This prevents a
 		// later unsafe action from leaving earlier CUE patches on the render input.
@@ -69,19 +72,19 @@ func handlePreActions(ctx context.Context, cli client.Client, m tools.Quoter, re
 			resolved = append(resolved, resolvedPreAction{reference: preAction, baseline: mad})
 		}
 		for _, preAction := range resolved {
-			if err := applyPreAction(ctx, cli, m, preAction.reference, &preAction.baseline, true); err != nil {
+			if err := applyPreAction(ctx, cli, m, preAction.reference, &preAction.baseline, true, nil, 0); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
 
-	for _, preAction := range m.GetPreActions() {
+	for index, preAction := range m.GetPreActions() {
 		mad, err := getPreActionBaseline(ctx, cli, preAction, m)
 		if err != nil {
 			return err
 		}
-		if err := applyPreAction(ctx, cli, m, preAction, &mad, false); err != nil {
+		if err := applyPreAction(ctx, cli, m, preAction, &mad, false, journal, index); err != nil {
 			return err
 		}
 	}
@@ -105,7 +108,7 @@ func getPreActionBaseline(ctx context.Context, cli client.Client, preAction v1.P
 	return mad, nil
 }
 
-func applyPreAction(ctx context.Context, cli client.Client, m tools.Quoter, preAction v1.PreAction, mad *v1.MiddlewareActionBaseline, renderOnly bool) (err error) {
+func applyPreAction(ctx context.Context, cli client.Client, m tools.Quoter, preAction v1.PreAction, mad *v1.MiddlewareActionBaseline, renderOnly bool, journal *upgradeActionJournal, actionIndex int) (err error) {
 	// err = TemplateParsePreAction(ctx, cli, mad, m)
 	// if err != nil {
 	// 	logger.Log.Errorf("handle pre action error: %v", err)
@@ -128,7 +131,7 @@ func applyPreAction(ctx context.Context, cli client.Client, m tools.Quoter, preA
 	ma.Labels = m.GetLabels()
 	ma.Spec.Necessary = preAction.Parameters
 
-	if err = executePreAction(ctx, cli, temp, mad, ma, renderOnly); err != nil {
+	if err = executePreAction(ctx, cli, temp, mad, ma, renderOnly, journal, actionIndex); err != nil {
 		log.FromContext(ctx).Error(err, "execute pre action error", "name", mad.Name)
 		return err
 	}
@@ -179,10 +182,10 @@ func TemplateParsePreAction(ctx context.Context, cli client.Client, mad *v1.Midd
 
 // ExecutePreAction executes pre-actions
 func ExecutePreAction(ctx context.Context, cli client.Client, obj *unstructured.Unstructured, mad *v1.MiddlewareActionBaseline, m *v1.MiddlewareAction) (err error) {
-	return executePreAction(ctx, cli, obj, mad, m, false)
+	return executePreAction(ctx, cli, obj, mad, m, false, nil, 0)
 }
 
-func executePreAction(ctx context.Context, cli client.Client, obj *unstructured.Unstructured, mad *v1.MiddlewareActionBaseline, m *v1.MiddlewareAction, renderOnly bool) (err error) {
+func executePreAction(ctx context.Context, cli client.Client, obj *unstructured.Unstructured, mad *v1.MiddlewareActionBaseline, m *v1.MiddlewareAction, renderOnly bool, journal *upgradeActionJournal, actionIndex int) (err error) {
 	var (
 		quoter   tools.Quoter
 		objBytes []byte
@@ -234,31 +237,75 @@ func executePreAction(ctx context.Context, cli client.Client, obj *unstructured.
 		templateValues.Parameters = parameters
 	}
 
-	// Execute steps
-	for _, step := range mad.Spec.Steps {
-		err = TemplateParseWithBaseline(ctx, cli, &step, templateValues)
-		if err != nil {
+	// Share command outputs with subsequent step templates within this PreAction.
+	if journal != nil {
+		ctx = ctxkeys.WithStep(ctx, templateValues.Step)
+	}
+	for index, step := range mad.Spec.Steps {
+		var key string
+		if journal != nil {
+			names := sha256.Sum256([]byte(mad.Name + "\x00" + step.Name))
+			key = fmt.Sprintf("%d.%d.%x", actionIndex, index, names[:8])
+			if saved, ok := journal.secret.Data["cmd."+key]; ok {
+				if err := exposeCommandOutput(&ctx, step, saved); err != nil {
+					return err
+				}
+				continue
+			}
+			if journal.legacy && journal.primaryPending && step.CUE == "" && len(step.CMD.Command) != 0 && (!step.Output.Expose || !laterCueUsesTemplates(mad.Spec.Steps[index+1:])) {
+				continue
+			}
+			if saved, ok := journal.secret.Data["cue."+key]; ok {
+				if err := executePreActionCue(ctx, string(saved), obj, m); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if err := TemplateParseWithBaseline(ctx, cli, &step, templateValues); err != nil {
 			return err
 		}
-		// Execute CUE
 		if step.CUE != "" {
-			if err = mapCue(ctx, &step); err != nil {
+			if journal != nil && journal.primaryPending && !journal.legacy {
+				return fmt.Errorf("missing confirmed CUE result for pre-action %q step %q", mad.Name, step.Name)
+			}
+			if err := mapCue(ctx, &step); err != nil {
 				return fmt.Errorf("handle cue error: %s %w", mad.Name, err)
 			}
-			if err = executePreActionCue(ctx, step.CUE, obj, m); err != nil {
+			if err := executePreActionCue(ctx, step.CUE, obj, m); err != nil {
 				return fmt.Errorf("execute cue error: %w", err)
+			}
+			if journal != nil {
+				journal.secret.Data["cue."+key] = []byte(step.CUE)
+				if err := journal.save(ctx); err != nil {
+					return err
+				}
 			}
 		} else if renderOnly {
 			return fmt.Errorf("%w: pre-action %q step %q has a non-CUE execution path", ErrPreActionNotRenderSafe, mad.Name, step.Name)
 		} else if len(step.CMD.Command) != 0 {
-			err = executeCmd(&ctx, cli, step, m)
-			if err != nil {
+			run := (*exec.Cmd).CombinedOutput
+			if journal != nil {
+				run = func(cmd *exec.Cmd) ([]byte, error) { return journal.runCommand(ctx, key, step, cmd) }
+			}
+			if err := executeCmdWithRunner(&ctx, cli, step, m, run); err != nil {
 				return fmt.Errorf("execute cmd error: %w", err)
 			}
 		}
 	}
 
 	return nil
+}
+
+// Legacy command output can only affect the MID through a later templated
+// CUE step of the same action. Its other completed commands need no replay.
+func laterCueUsesTemplates(steps []v1.Step) bool {
+	for _, step := range steps {
+		if strings.Contains(step.CUE, "{{") {
+			return true
+		}
+	}
+	return false
 }
 
 // executePreActionCue executes CUE for pre-actions

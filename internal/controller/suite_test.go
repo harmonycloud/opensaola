@@ -30,6 +30,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/rs/zerolog"
 
+	ext "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -136,6 +137,7 @@ var _ = BeforeSuite(func() {
 	logger.Initialize(zerolog.DebugLevel)
 	ctx, cancel = context.WithCancel(context.TODO())
 	Expect(middlewarecnv1.AddToScheme(scheme.Scheme)).To(Succeed())
+	Expect(ext.AddToScheme(scheme.Scheme)).To(Succeed())
 	// +kubebuilder:scaffold:scheme
 
 	var err error

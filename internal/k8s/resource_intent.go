@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/managedfields"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -67,6 +68,9 @@ type resourceIntent struct {
 	Desired             *unstructured.Unstructured `json:"desired"`
 	Effective           *unstructured.Unstructured `json:"effective,omitempty"`
 	Preserved           []string                   `json:"preserved,omitempty"`
+	// Retain the verified topology for older API versions still referenced by field managers or adopted patches.
+	PreviousSchemas map[string]string `json:"previousSchemas,omitempty"`
+	versionSource   *resourceIntent   // original confirmed history until the cross-version write has a receipt
 	// DeletionBase keeps the previous successful declaration until the candidate
 	// is verified. Legacy immutable records used an annotation for confirmation.
 	DeletionBase *resourceIntent `json:"deletionBase,omitempty"`
@@ -136,6 +140,9 @@ func (w *ManagedResourceWriter) preflightResourceIntent(ctx context.Context, own
 	_, err = converter.ObjectToTyped(intentObject(desired))
 	if err != nil {
 		return fmt.Errorf("rendered intent does not match the resource schema")
+	}
+	if err := w.archiveCurrentSchema(ctx, owner, converter); err != nil {
+		return err
 	}
 	// Validate both the resource and its compressed record with the API server.
 	// Defaults may require Desired and Effective; the record has no application
@@ -259,7 +266,7 @@ func (w *ManagedResourceWriter) loadResourceHistory(ctx context.Context, owner c
 	if err != nil || !supportedResourceIntentVersion(record.Version) || record.Desired == nil || record.Pause != nil {
 		return nil, nil, managedWriteBlocked("invalid resource intent record data")
 	}
-	if record.OwnerUID != owner.GetUID() || record.ResourceUID != live.GetUID() || record.Configuration != configuration || record.Desired.GroupVersionKind() != live.GroupVersionKind() || client.ObjectKeyFromObject(record.Desired) != client.ObjectKeyFromObject(live) {
+	if record.OwnerUID != owner.GetUID() || record.ResourceUID != live.GetUID() || record.Configuration != configuration || !sameIntentResource(record.Desired.GroupVersionKind(), live.GroupVersionKind()) || client.ObjectKeyFromObject(record.Desired) != client.ObjectKeyFromObject(live) {
 		return nil, nil, managedWriteBlocked("resource intent record identity mismatch")
 	}
 	effective, err := effectiveResourceIntent(record, secret)
@@ -288,7 +295,7 @@ func (w *ManagedResourceWriter) checkIntentWriteOwner(ctx context.Context, owner
 	if err != nil {
 		return err
 	}
-	return verifyObservedSpecForWrite(fresh, live, configuration)
+	return w.verifyObservedSpecForWrite(ctx, fresh, live, configuration)
 }
 
 func buildResourceIntentSecret(owner client.Object, record resourceIntent) (*corev1.Secret, error) {
@@ -323,6 +330,9 @@ func (w *ManagedResourceWriter) initializeResourceIntent(ctx context.Context, ow
 	}
 	converter, hash, err := w.IntentSchemas.Resolve(ctx, desired.GroupVersionKind())
 	if err != nil {
+		return err
+	}
+	if err := w.archiveCurrentSchema(ctx, owner, converter); err != nil {
 		return err
 	}
 	input := intentObject(desired)
@@ -370,25 +380,30 @@ func (w *ManagedResourceWriter) initializeResourceIntent(ctx context.Context, ow
 	return managedWriteBlocked("resource changed during history initialization")
 }
 
-func foreignApplyFields(live *unstructured.Unstructured) (*fieldpath.Set, error) {
+func (w *ManagedResourceWriter) foreignApplyFields(ctx context.Context, owner client.Object, live *unstructured.Unstructured, record *resourceIntent, converter managedfields.TypeConverter) (*fieldpath.Set, error) {
 	protected := fieldpath.NewSet()
 	for _, entry := range live.GetManagedFields() {
 		if entry.Operation != metav1.ManagedFieldsOperationApply || entry.Manager == v1.FieldOwner || entry.Subresource != "" {
 			continue
 		}
-		if entry.APIVersion != live.GetAPIVersion() || entry.FieldsType != "FieldsV1" || entry.FieldsV1 == nil {
+		if entry.FieldsType != "FieldsV1" || entry.FieldsV1 == nil {
 			return nil, managedWriteBlocked("cannot interpret external Apply field ownership in current API version")
 		}
 		fields := fieldpath.NewSet()
 		if err := fields.FromJSON(bytes.NewReader(entry.FieldsV1.Raw)); err != nil {
 			return nil, managedWriteBlocked("invalid external Apply fields")
 		}
+		if entry.APIVersion != live.GetAPIVersion() {
+			if err := w.verifyForeignVersion(ctx, owner, live, record, entry.APIVersion, converter, fields); err != nil {
+				return nil, err
+			}
+		}
 		protected = protected.Union(fields)
 	}
 	return protected, nil
 }
 
-func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, owner client.Object, live, desired *unstructured.Unstructured, configuration string, adopting bool) error {
+func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, owner client.Object, live, desired *unstructured.Unstructured, configuration string, adopting bool) (retErr error) {
 	if !adopting {
 		if err := verifyIntentIdentity(owner, live, desired, configuration); err != nil {
 			return err
@@ -402,12 +417,22 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 	if err != nil {
 		return err
 	}
+	migrating := record != nil && (record.Desired.GroupVersionKind() != live.GroupVersionKind() || !record.matchesSchema(schemaHash))
+	defer func() {
+		if migrating && retErr != nil {
+			retErr = fmt.Errorf("field topology migration: %w", retErr)
+		}
+	}()
 	record, previous, err = w.resolvePendingIntent(ctx, owner, live, desired, configuration, converter, schemaHash, record, previous)
 	if err != nil {
 		return err
 	}
-	if record != nil && !record.matchesSchema(schemaHash) {
-		return managedWriteBlocked("resource schema changed since recorded intent; refusing to infer deletions")
+	migrating = migrating || record != nil && !record.matchesSchema(schemaHash)
+	if err := w.verifyIntentSchema(ctx, owner, converter, schemaHash, record, live, desired); err != nil {
+		return err
+	}
+	if err := w.archiveCurrentSchema(ctx, owner, converter); err != nil {
+		return err
 	}
 	input := intentObject(desired)
 	if _, err := converter.ObjectToTyped(input); err != nil {
@@ -417,7 +442,7 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 	effectiveInput := input
 	protected := fieldpath.NewSet()
 	if record != nil {
-		protected, err = foreignApplyFields(live)
+		protected, err = w.foreignApplyFields(ctx, owner, live, record, converter)
 		if err != nil {
 			return err
 		}
@@ -514,7 +539,7 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 			return err
 		}
 	}
-	if !adopting && isIntentLedger(previous) && !ledgerPending(previous) && live.GetAnnotations()[AnnotationResourceIntent] == previous.Name && record != nil && record.Version == currentResourceIntentVersion &&
+	if !adopting && isIntentLedger(previous) && !ledgerPending(previous) && live.GetAnnotations()[AnnotationResourceIntent] == previous.Name && record != nil && record.versionSource == nil && record.Version == currentResourceIntentVersion && record.matchesSchema(schemaHash) &&
 		value.Equals(value.NewValueInterface(record.Desired.Object), value.NewValueInterface(input.Object)) &&
 		(value.Equals(value.NewValueInterface(live.Object), value.NewValueInterface(after.Object)) || declaredNativeObjectEquivalent(live, after)) {
 		return nil

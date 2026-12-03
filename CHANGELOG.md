@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Keep adopted MID overrides in an owned Secret referenced by `status.reconcileOverridesSecret`. Existing v1.4.0 records migrate on reconcile. The controller maintains the compatibility field and repairs it after a MID spec replacement.
+
+### Fixed
+- Remove a withdrawn native container as a unit when only Kubernetes defaults extend its recorded declaration, including the first write after a v1 history upgrade. Protect externally configured containers.
+- Restore a missing MiddlewareOperator Deployment when its namespace-scoped Role and RoleBinding already match the declared permissions.
+
 ## [1.5.2] - 2026-11-20
 
 ### Fixed

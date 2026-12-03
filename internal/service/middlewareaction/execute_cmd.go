@@ -38,6 +38,10 @@ import (
 
 // executeCmd executes a CMD step
 func executeCmd(ctx *context.Context, cli client.Client, step v1.Step, m *v1.MiddlewareAction) (err error) {
+	return executeCmdWithRunner(ctx, cli, step, m, (*exec.Cmd).CombinedOutput)
+}
+
+func executeCmdWithRunner(ctx *context.Context, cli client.Client, step v1.Step, m *v1.MiddlewareAction, run func(*exec.Cmd) ([]byte, error)) (err error) {
 	conditionExecuteCmd := status.GetCondition(*ctx, &m.Status.Conditions, fmt.Sprintf("STEP-%s", step.Name))
 	var msg string
 	defer func() {
@@ -81,20 +85,25 @@ func executeCmd(ctx *context.Context, cli client.Client, step v1.Step, m *v1.Mid
 
 		// Use CombinedOutput to capture both stdout and stderr
 		var output []byte
-		output, err = cmd.CombinedOutput()
+		output, err = run(cmd)
 		if err != nil {
 			return commandStepError(err, output)
 		}
 		msg = commandStepSuccessMessage(output)
 
-		if step.Output.Expose {
-			if step.Output.Type == "string" {
-				output = bytes.ReplaceAll(output, []byte("\n"), nil)
-			}
-			return exposeStepOutput(ctx, step, output)
-		}
+		return exposeCommandOutput(ctx, step, output)
 	}
 	return nil
+}
+
+func exposeCommandOutput(ctx *context.Context, step v1.Step, output []byte) error {
+	if !step.Output.Expose {
+		return nil
+	}
+	if step.Output.Type == "string" {
+		output = bytes.ReplaceAll(output, []byte("\n"), nil)
+	}
+	return exposeStepOutput(ctx, step, output)
 }
 
 // exposeStepOutput decodes a command or HTTP response for subsequent step templates.

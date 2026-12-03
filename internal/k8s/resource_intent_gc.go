@@ -78,39 +78,41 @@ type IntentGCResult struct{ Scanned, Deleted, Kept, Failed int }
 func (c *ResourceIntentCollector) Sweep(ctx context.Context) (IntentGCResult, error) {
 	var result IntentGCResult
 	var failures []error
-	continuation := ""
-	for {
-		var records corev1.SecretList
-		readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := c.Reader.List(readCtx, &records, client.HasLabels{intentRecordLabel}, client.Limit(50), client.Continue(continuation))
-		cancel()
-		if err != nil {
-			return result, fmt.Errorf("list resource intent records: %w", err)
-		}
-		for i := range records.Items {
-			if err := ctx.Err(); err != nil {
-				return result, err
-			}
-			result.Scanned++
-			recordCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			deleted, err := c.collect(recordCtx, &records.Items[i], time.Now())
+	for _, label := range []string{intentRecordLabel, overrideRecordLabel} {
+		continuation := ""
+		for {
+			var records corev1.SecretList
+			readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			err := c.Reader.List(readCtx, &records, client.HasLabels{label}, client.Limit(50), client.Continue(continuation))
 			cancel()
 			if err != nil {
-				result.Failed++
-				// Neither errors nor logs contain intent.json or rendered values.
-				log.FromContext(ctx).Error(err, "resource intent record retained", "namespace", records.Items[i].Namespace, "record", records.Items[i].Name)
-				if len(failures) < 3 {
-					failures = append(failures, err)
-				}
-			} else if deleted {
-				result.Deleted++
-			} else {
-				result.Kept++
+				return result, fmt.Errorf("list resource intent records: %w", err)
 			}
-		}
-		continuation = records.Continue
-		if continuation == "" {
-			break
+			for i := range records.Items {
+				if err := ctx.Err(); err != nil {
+					return result, err
+				}
+				result.Scanned++
+				recordCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				deleted, err := c.collect(recordCtx, &records.Items[i], time.Now())
+				cancel()
+				if err != nil {
+					result.Failed++
+					// Neither errors nor logs contain intent.json or rendered values.
+					log.FromContext(ctx).Error(err, "resource intent record retained", "namespace", records.Items[i].Namespace, "record", records.Items[i].Name)
+					if len(failures) < 3 {
+						failures = append(failures, err)
+					}
+				} else if deleted {
+					result.Deleted++
+				} else {
+					result.Kept++
+				}
+			}
+			continuation = records.Continue
+			if continuation == "" {
+				break
+			}
 		}
 	}
 	log.FromContext(ctx).Info("resource intent collection completed", "scanned", result.Scanned, "deleted", result.Deleted, "kept", result.Kept, "failed", result.Failed)
@@ -120,6 +122,9 @@ func (c *ResourceIntentCollector) Sweep(ctx context.Context) (IntentGCResult, er
 func (c *ResourceIntentCollector) collect(ctx context.Context, secret *corev1.Secret, now time.Time) (bool, error) {
 	if secret.DeletionTimestamp != nil || secret.CreationTimestamp.IsZero() || now.Sub(secret.CreationTimestamp.Time) < c.MinAge {
 		return false, nil
+	}
+	if _, ok := secret.Labels[overrideRecordLabel]; ok {
+		return c.collectMiddlewareOverrides(ctx, secret)
 	}
 	if secret.UID == "" || secret.ResourceVersion == "" || (!isIntentLedger(secret) && (secret.Immutable == nil || !*secret.Immutable)) || secret.Type != corev1.SecretTypeOpaque {
 		return false, managedWriteBlocked("invalid intent collection identity")

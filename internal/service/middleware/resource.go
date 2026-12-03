@@ -172,6 +172,10 @@ func HandleResource(ctx context.Context, cli client.Client, action consts.Handle
 		return nil
 	}
 
+	if m.Annotations[v1.AnnotationPendingUpgrade] != "" {
+		return publishUpgrade(ctx, cli, action, m)
+	}
+
 	conditionChecked := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeChecked)
 	if conditionChecked.Status == metav1.ConditionTrue {
 		// Parse and merge templates
@@ -228,7 +232,7 @@ func renderPrimaryCustomResource(ctx context.Context, cli client.Client, m *v1.M
 		return nil, err
 	}
 	if applyOverrides {
-		if err := ApplyReconcileOverrides(rendered, cr); err != nil {
+		if err := ApplyReconcileOverrides(ctx, cli, m, cr); err != nil {
 			return nil, err
 		}
 	}
@@ -332,7 +336,7 @@ func buildCustomResource(ctx context.Context, cli client.Client, action consts.H
 		if err != nil {
 			return fmt.Errorf("parse cr error: %w", err)
 		}
-		if err = ApplyReconcileOverrides(m, cr); err != nil {
+		if err = ApplyReconcileOverrides(ctx, cli, m, cr); err != nil {
 			return fmt.Errorf("apply reconcile overrides: %w", err)
 		}
 	}
@@ -364,7 +368,7 @@ func buildCustomResource(ctx context.Context, cli client.Client, action consts.H
 			return err
 		}
 		err = k8s.NewManagedResourceWriter(cli).Reconcile(ctx, m, cr, "")
-		if err != nil && !apiErrors.IsAlreadyExists(err) {
+		if err != nil {
 			// Stop watching
 			err = status.WrapDiagnostic(err, status.Diagnostic{
 				Phase:              status.PhaseRuntimeReconcile,

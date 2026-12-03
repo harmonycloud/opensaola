@@ -323,7 +323,7 @@ func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Cont
 			clearReconcilePaused(&mo.Status.Conditions)
 		}
 		r.Recorder.Event(mo, "Normal", "Published", "MiddlewareOperator published successfully")
-	} else if generation > observedGeneration || mo.Status.State == v1.StateUpdating || wasReconcilePaused || mo.Status.PendingConfigurationWrite != nil { // actual > observed means update needed
+	} else if generation > observedGeneration || mo.Status.State == v1.StateUpdating || wasReconcilePaused || mo.Status.PendingConfigurationWrite != nil || needsFieldTopologyRetry(mo.Status.Conditions, generation, false) { // actual > observed means update needed
 		if err = middlewareoperator.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, consts.HandleActionUpdate, mo); err != nil {
 			return fmt.Errorf("failed to update resources: %w", err)
 		}

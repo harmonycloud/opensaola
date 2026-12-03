@@ -215,6 +215,10 @@ func changedAtomicPositions(old, next []any) ([]int, error) {
 // historical field merely because the previous attempt already removed it.
 // Granular parents are traversed so unrelated future children remain allowed.
 func (m *intentDeclaredMerger) checkAbsentDeletion(before intentDeclaredValue, typ intentDeclaredType, path fieldpath.Path, member bool) error {
+	if member && m.isNativeContainer(path) {
+		m.checkDeletion(path)
+		return nil
+	}
 	atom, opaque, err := m.resolve(typ, path)
 	if err != nil {
 		return err
@@ -584,6 +588,26 @@ func planLegacyResourceIntentDeletions(converter managedfields.TypeConverter, be
 		return nil, lookupErr
 	}
 	externalChanges := drift.Added.Union(drift.Modified).Union(drift.Removed)
+	remove := fieldpath.NewSet()
+	containers := fieldpath.NewSet()
+	containerLists := fieldpath.NewSet()
+	for _, target := range targets {
+		if !merger.isNativeContainer(target.path) {
+			continue
+		}
+		if remaining := merger.withdrawContainer(target.before, target.live, target.typ, target.path); !remaining.present && target.live.present {
+			remove.Insert(target.path)
+		}
+		containers.Insert(target.path)
+		containerLists.Insert(target.path[:len(target.path)-1])
+	}
+	// The member decision already accounts for every child, including native
+	// defaults which may be absent from a v1 receipt. SMD may also report
+	// removal of the list itself. Removing its marker would drop injected
+	// siblings when the final declared init container is withdrawn.
+	targets = slices.DeleteFunc(targets, func(target removedTarget) bool {
+		return containerLists.Has(target.path) || declaredProtectedAncestor(containers, target.path)
+	})
 	blockedItems := fieldpath.NewSet()
 	for _, target := range targets {
 		path := target.path
@@ -594,7 +618,6 @@ func planLegacyResourceIntentDeletions(converter managedfields.TypeConverter, be
 			blockedItems.Insert(path)
 		}
 	}
-	remove := fieldpath.NewSet()
 	for _, target := range targets {
 		path := target.path
 		blocked := target.live.present && (intentPathsOverlap(blockedItems, path) || merger.deletionProtected(path) ||

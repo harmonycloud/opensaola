@@ -26,6 +26,7 @@ import (
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/managedfields"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/structured-merge-diff/v6/typed"
@@ -35,7 +36,7 @@ import (
 // desired state computed from an earlier actual spec.
 var ErrObservedSpecChanged = errors.New("paused primary custom resource spec changed after adoption")
 
-func verifyObservedSpecForWrite(owner client.Object, live *unstructured.Unstructured, configuration string) error {
+func (w *ManagedResourceWriter) verifyObservedSpecForWrite(ctx context.Context, owner client.Object, live *unstructured.Unstructured, configuration string) error {
 	mid, ok := owner.(*v1.Middleware)
 	if !ok || configuration != "" || mid.Status.ReconcilePause == nil {
 		return nil
@@ -47,18 +48,40 @@ func verifyObservedSpecForWrite(owner client.Object, live *unstructured.Unstruct
 	snapshot := mid.Status.ReconcilePause
 	if live == nil || snapshot.ResourceUID == "" || string(live.GetUID()) != snapshot.ResourceUID || live.GetDeletionTimestamp() != nil ||
 		live.GetName() != snapshot.Name || live.GetNamespace() != snapshot.Namespace ||
-		live.GroupVersionKind().Group != snapshot.GVK.Group || live.GroupVersionKind().Version != snapshot.GVK.Version || live.GroupVersionKind().Kind != snapshot.GVK.Kind {
+		live.GroupVersionKind().Group != snapshot.GVK.Group || live.GroupVersionKind().Kind != snapshot.GVK.Kind {
 		return fmt.Errorf("%w: primary resource is missing or replaced", ErrObservedSpecChanged)
 	}
-	raw, err := json.Marshal(live.Object["spec"])
+	if live.GroupVersionKind().Version != snapshot.GVK.Version {
+		from := schema.GroupVersionKind{Group: snapshot.GVK.Group, Version: snapshot.GVK.Version, Kind: snapshot.GVK.Kind}
+		crd, err := w.versionCRD(ctx, from, live)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrObservedSpecChanged, err)
+		}
+		if err := verifyVersionConversion(crd, ".spec"); err != nil {
+			return fmt.Errorf("%w: %w", ErrObservedSpecChanged, err)
+		}
+	}
+	spec, ok := live.Object["spec"]
+	if !ok {
+		spec = map[string]any{}
+	}
+	raw, err := json.Marshal(spec)
 	if err != nil {
 		return fmt.Errorf("%w: cannot read live spec", ErrObservedSpecChanged)
 	}
-	hash := sha256.Sum256(raw)
-	if snapshot.AdoptedLiveSpecHash == "" || snapshot.AdoptedLiveSpecHash != hex.EncodeToString(hash[:]) {
+	if snapshot.AdoptedLiveSpecHash == "" || snapshot.AdoptedLiveSpecHash != ObservedSpecHash(snapshot.GVK.Version, live.GroupVersionKind(), raw) {
 		return ErrObservedSpecChanged
 	}
 	return nil
+}
+
+// Bind a cross-version observation to the API used for adoption; keep existing same-version receipts readable.
+func ObservedSpecHash(snapshotVersion string, observed schema.GroupVersionKind, raw []byte) string {
+	if observed.Version != snapshotVersion {
+		raw = append([]byte(observed.GroupVersion().String()+"\x00"), raw...)
+	}
+	hash := sha256.Sum256(raw)
+	return hex.EncodeToString(hash[:])
 }
 
 // AdoptObservedSpecChanges overlays only the changes observed between two

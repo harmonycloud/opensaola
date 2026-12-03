@@ -64,7 +64,7 @@ type intentSchemaCacheEntry struct {
 	converter managedfields.TypeConverter
 	topology  *smdschema.Schema
 	roots     map[schema.GroupVersionKind][]string
-	hashes    map[schema.GroupVersionKind]string
+	models    map[schema.GroupVersionKind]*resolvedIntentModel
 }
 
 type intentSchemaGroup struct {
@@ -256,19 +256,20 @@ func (g *intentSchemaGroup) resolve(ctx context.Context, gvk schema.GroupVersion
 }
 
 func (e *intentSchemaCacheEntry) lookup(gvk schema.GroupVersionKind) (managedfields.TypeConverter, string, error) {
-	if hash, ok := e.hashes[gvk]; ok {
-		return e.converter, hash, nil
+	if model := e.models[gvk]; model != nil {
+		return model, model.hash, nil
 	}
 	roots := e.roots[gvk]
 	if len(roots) != 1 {
 		return nil, "", fmt.Errorf("expected exactly one OpenAPI model for %s, found %d", gvk, len(roots))
 	}
-	hash, err := intentMergeTopologyHash(e.topology, roots[0])
+	raw, err := intentMergeTopology(e.topology, roots[0])
 	if err != nil {
 		return nil, "", err
 	}
-	e.hashes[gvk] = hash
-	return e.converter, hash, nil
+	model := &resolvedIntentModel{TypeConverter: e.converter, topology: e.topology, root: roots[0], gvk: gvk, raw: raw, hash: topologyDigest(raw)}
+	e.models[gvk] = model
+	return model, model.hash, nil
 }
 
 func parseIntentSchema(raw []byte, version string, v2 bool) (*intentSchemaCacheEntry, error) {
@@ -306,7 +307,7 @@ func parseIntentSchema(raw []byte, version string, v2 bool) (*intentSchemaCacheE
 	for i := range topology.Types {
 		sortIntentSchemaFields(&topology.Types[i].Atom)
 	}
-	return &intentSchemaCacheEntry{version: version, converter: converter, topology: topology, roots: roots, hashes: make(map[schema.GroupVersionKind]string)}, nil
+	return &intentSchemaCacheEntry{version: version, converter: converter, topology: topology, roots: roots, models: make(map[schema.GroupVersionKind]*resolvedIntentModel)}, nil
 }
 
 // The converter's named untyped reference is the provenance marker used by the
@@ -372,6 +373,18 @@ func sortIntentSchemaFields(atom *smdschema.Atom) {
 // reachable types. Documentation and unrelated Kinds cannot invalidate an intent.
 // Validation-only changes remain enforced by the API server's dry-run validation.
 func intentMergeTopologyHash(topology *smdschema.Schema, root string) (string, error) {
+	raw, err := intentMergeTopology(topology, root)
+	if err != nil {
+		return "", err
+	}
+	return topologyDigest(raw), nil
+}
+
+func topologyDigest(raw []byte) string {
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(raw))
+}
+
+func intentMergeTopology(topology *smdschema.Schema, root string) ([]byte, error) {
 	closure := make(map[string]smdschema.TypeDef)
 	var visitNamed func(string) error
 	var visitAtom func(smdschema.Atom) error
@@ -409,22 +422,22 @@ func intentMergeTopologyHash(topology *smdschema.Schema, root string) (string, e
 		return visitAtom(definition.Atom)
 	}
 	if err := visitNamed(root); err != nil {
-		return "", err
+		return nil, err
 	}
 	// SMD's model has YAML inline tags and anonymous Map/List members whose
 	// promoted JSON field names collide. JSON-marshaling it directly silently
 	// loses merge relationships. Round-trip its supported YAML shape first.
 	model, err := yaml.Marshal(closure)
 	if err != nil {
-		return "", fmt.Errorf("encode intent merge topology: %w", err)
+		return nil, fmt.Errorf("encode intent merge topology: %w", err)
 	}
 	var normalized any
 	if err := yaml.Unmarshal(model, &normalized); err != nil {
-		return "", fmt.Errorf("normalize intent merge topology: %w", err)
+		return nil, fmt.Errorf("normalize intent merge topology: %w", err)
 	}
 	raw, err := json.Marshal(normalized)
 	if err != nil {
-		return "", fmt.Errorf("hash intent merge topology: %w", err)
+		return nil, fmt.Errorf("hash intent merge topology: %w", err)
 	}
-	return fmt.Sprintf("sha256:%x", sha256.Sum256(raw)), nil
+	return raw, nil
 }

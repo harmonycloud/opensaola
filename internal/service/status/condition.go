@@ -47,8 +47,39 @@ type Condition struct {
 	*metav1.Condition
 }
 
+// FieldTopologyRetry recognizes both the v1.5.2 failure persisted before a
+// controller upgrade and the migration failure reported by the current writer.
+func FieldTopologyRetry(c metav1.Condition, generation int64) bool {
+	if c.Status != metav1.ConditionFalse || c.ObservedGeneration != generation ||
+		(c.Type != middlewarecnv1.CondTypeBuildExtraResource && c.Type != middlewarecnv1.CondTypeApplyCluster) {
+		return false
+	}
+	return topologyFailureMessage(c.Message)
+}
+
+func topologyFailureMessage(message string) bool {
+	for _, marker := range []string{
+		"managed resource write blocked: resource schema changed since recorded intent",
+		"managed resource write blocked: pending field topology changed",
+		"managed resource write blocked: legacy pending field topology changed",
+		"managed resource write blocked: invalid field history",
+		"managed resource write blocked: resource intent record identity mismatch",
+		"field topology migration:",
+	} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // Failed marks the condition as failed
 func (c *Condition) Failed(ctx context.Context, message string, og int64) {
+	// A temporary API error during recovery must not send a same-generation
+	// owner back to existence-only reconciliation. Success clears this marker.
+	if FieldTopologyRetry(*c.Condition, og) && !topologyFailureMessage(message) {
+		message = "field topology migration: " + message
+	}
 	c.Status = metav1.ConditionFalse
 	c.LastTransitionTime = metav1.Now()
 	c.ObservedGeneration = og

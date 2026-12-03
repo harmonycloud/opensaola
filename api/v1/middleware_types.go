@@ -41,7 +41,9 @@ type MiddlewareSpec struct {
 	// The schema varies by middleware type; common fields include port, password, and tuning knobs.
 	// Example: {"port": 6379, "maxmemory": "256mb", "databases": 16}
 	Parameters runtime.RawExtension `json:"parameters,omitempty"`
-	// ReconcileOverrides is an OpenSaola-managed RFC 7396 JSON Merge Patch
+	// ReconcileOverrides is the v1.4-compatible mirror of the adopted primary
+	// resource override in Status.ReconcileOverridesSecret. Existing instances
+	// are imported on first reconcile. It is an OpenSaola-managed RFC 7396 JSON Merge Patch
 	// applied to the rendered primary custom-resource spec after Baseline and
 	// template rendering. It persists accepted changes to the live primary CR
 	// made during a reconciliation pause when they cannot safely be represented
@@ -134,6 +136,10 @@ type MiddlewareStatus struct {
 	// ReconcilePause stores the durable baseline used to safely merge primary
 	// custom-resource changes made during a suspend-reconcile window.
 	ReconcilePause *ReconcilePauseStatus `json:"reconcilePause,omitempty"`
+
+	// ReconcileOverridesSecret names the verified, immutable Secret containing
+	// the current adopted override in this namespace. It outlives a pause.
+	ReconcileOverridesSecret string `json:"reconcileOverridesSecret,omitempty"`
 }
 
 // CustomResources holds the status of custom sub-resources created by the middleware operator.

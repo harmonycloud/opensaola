@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 var ErrReconcilePauseSnapshotInvalid = errors.New("reconcile pause snapshot is invalid")
@@ -42,12 +43,14 @@ var ErrReconcilePauseSnapshotInvalid = errors.New("reconcile pause snapshot is i
 const exactPauseHashVersion = 2
 
 type reconcilePauseData struct {
+	SchemaHash        string                 `json:"schemaHash,omitempty"`
 	HashVersion       int                    `json:"hashVersion,omitempty"`
 	Generation        int64                  `json:"generation"`
 	PreviousOverrides *v1.ReconcileOverrides `json:"previousOverrides,omitempty"`
 }
 
 type ReconcilePauseSnapshotData struct {
+	SchemaHash        string
 	ActualSpec        map[string]any
 	PreviousOverrides *v1.ReconcileOverrides
 }
@@ -81,10 +84,23 @@ func (w *ManagedResourceWriter) PrepareReconcilePauseSnapshot(ctx context.Contex
 	actual.SetGroupVersionKind(gvk)
 	actual.SetName(live.GetName())
 	actual.SetNamespace(live.GetNamespace())
+	previous, err := MiddlewareReconcileOverrides(ctx, w.Client, mid)
+	if err != nil {
+		return nil, err
+	}
 	record := resourceIntent{
 		Version: 1, PublicationProtocol: intentPublicationProtocol,
 		BaseResourceVersion: mid.ResourceVersion, OwnerUID: mid.UID, ResourceUID: live.GetUID(),
-		Desired: actual, Pause: &reconcilePauseData{HashVersion: exactPauseHashVersion, Generation: mid.Generation, PreviousOverrides: mid.Spec.ReconcileOverrides.DeepCopy()},
+		Desired: actual, Pause: &reconcilePauseData{HashVersion: exactPauseHashVersion, Generation: mid.Generation, PreviousOverrides: previous.DeepCopy()},
+	}
+	// Same-version pauses work without discovery. Capture a topology witness when available for a later version switch.
+	if w.IntentSchemas != nil {
+		if model, hash, err := w.IntentSchemas.Resolve(ctx, gvk); err == nil {
+			record.Pause.SchemaHash = DeclaredResourceIntentSchemaHash(hash)
+			if err := w.archiveCurrentSchema(ctx, mid, model); err != nil {
+				log.FromContext(ctx).Error(err, "pause captured with a topology fingerprint but its archive is unavailable", "gvk", gvk)
+			}
+		}
 	}
 	hash, err := pauseRecordHash(&record)
 	if err != nil {
@@ -123,7 +139,7 @@ func (w *ManagedResourceWriter) LoadReconcilePauseSnapshot(ctx context.Context, 
 	if err != nil || !found {
 		return nil, invalidPauseSnapshot("actual spec must be an object")
 	}
-	return &ReconcilePauseSnapshotData{ActualSpec: spec, PreviousOverrides: record.Pause.PreviousOverrides.DeepCopy()}, nil
+	return &ReconcilePauseSnapshotData{SchemaHash: record.Pause.SchemaHash, ActualSpec: spec, PreviousOverrides: record.Pause.PreviousOverrides.DeepCopy()}, nil
 }
 
 func (w *ManagedResourceWriter) loadReconcilePauseSnapshot(ctx context.Context, mid *v1.Middleware, snapshot *v1.ReconcilePauseStatus) (*resourceIntent, *corev1.Secret, error) {

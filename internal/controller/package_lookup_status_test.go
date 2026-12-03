@@ -52,13 +52,22 @@ func packageLookupClient(t *testing.T, objects ...client.Object) client.Client {
 
 func lookupPackageSecret(t *testing.T, name string) *corev1.Secret {
 	t.Helper()
-	var buf bytes.Buffer
-	w := tar.NewWriter(&buf)
-	for path, data := range map[string]string{
+	return testPackageSecret(t, name, map[string]string{
 		"metadata.yaml":           "name: Redis\nversion: '2'\n",
 		"actions/noop.yaml":       "apiVersion: middleware.cn/v1\nkind: MiddlewareActionBaseline\nmetadata: {name: noop}\nspec: {steps: []}\n",
 		"baselines/standard.yaml": "apiVersion: middleware.cn/v1\nkind: MiddlewareBaseline\nmetadata: {name: standard}\n",
-	} {
+	})
+}
+
+func testPackageSecret(t interface {
+	Helper()
+	Fatal(...any)
+	Cleanup(func())
+}, name string, files map[string]string) *corev1.Secret {
+	t.Helper()
+	var buf bytes.Buffer
+	w := tar.NewWriter(&buf)
+	for path, data := range files {
 		if err := w.WriteHeader(&tar.Header{Name: name + "/" + path, Size: int64(len(data)), Mode: 0644}); err != nil {
 			t.Fatal(err)
 		}
@@ -151,7 +160,7 @@ func TestMiddlewareUpgradeConditionWaitsForPackage(t *testing.T) {
 	if err := middleware.ReplacePackage(ctx, cli, mid); err != nil {
 		t.Fatal(err)
 	}
-	if c := readStatus(); c.Status != metav1.ConditionTrue || c.Reason != v1.CondReasonUpdatingSuccess || mid.Labels[v1.LabelPackageVersion] != "2" || mid.Annotations[v1.LabelUpdate] != "" {
+	if c := readStatus(); c.Status != metav1.ConditionUnknown || c.Reason != "PublishingResources" || mid.Labels[v1.LabelPackageVersion] != "2" || mid.Annotations[v1.LabelUpdate] != "" || mid.Annotations[v1.AnnotationPendingUpgrade] == "" {
 		t.Fatalf("switched: %+v labels=%v annotations=%v", c, mid.Labels, mid.Annotations)
 	}
 }

@@ -831,3 +831,182 @@ func runNativeIntentDeletionCases(t *testing.T, ctx context.Context, cli client.
 		f.assertUnchanged(actual)
 	})
 }
+
+func testContainerWithdrawal(t *testing.T, ctx context.Context, cli client.Client, resolver IntentSchemaResolver, namespace string) {
+	gvk := schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}
+	path := []string{"spec", "template", "spec", "containers"}
+	for _, version := range []string{"v1", "v2"} {
+		for _, scenario := range []string{"defaults", "extra-env", "changed-image", "nondefault-pull-policy", "apply-owned-default", "readmitted"} {
+			t.Run(version+"/"+scenario, func(t *testing.T) {
+				f := newDeletionAPIFixture(t, ctx, cli, resolver, gvk, namespace)
+				labels := map[string]any{"app": f.owner.Name}
+				main := map[string]any{"name": "redis", "image": "redis:7.2.7"}
+				exporter := map[string]any{"name": "exporter", "image": "example.com/exporter:1",
+					"ports":          []any{map[string]any{"containerPort": int64(9121)}},
+					"readinessProbe": map[string]any{"httpGet": map[string]any{"port": int64(9121)}}}
+				external := map[string]any{"name": "injected", "image": "example.com/agent:3"}
+				f.set(f.desired, map[string]any{"selector": map[string]any{"matchLabels": labels},
+					"template": map[string]any{"metadata": map[string]any{"labels": labels}, "spec": map[string]any{"containers": []any{main, exporter}}}}, "spec")
+				live := f.desired.DeepCopy()
+				f.set(live, []any{main, exporter, external}, path...)
+				if err := cli.Create(ctx, live); err != nil {
+					t.Fatal(err)
+				}
+				if version == "v2" {
+					f.publish() // Adopt without an initial defaulting receipt.
+				} else {
+					_, hash, err := resolver.Resolve(ctx, gvk)
+					if err != nil {
+						t.Fatal(err)
+					}
+					record := resourceIntent{Version: 1, PublicationProtocol: intentPublicationProtocol, BaseResourceVersion: live.GetResourceVersion(), OwnerUID: f.owner.UID, ResourceUID: live.GetUID(), SchemaHash: hash, Desired: intentObject(f.desired)}
+					secret, err := buildResourceIntentSecret(f.owner, record)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := cli.Create(ctx, secret); err != nil {
+						t.Fatal(err)
+					}
+					setIntentPointer(live, secret.Name)
+					f.update(live)
+				}
+				live = f.get()
+				containers := func(obj *unstructured.Unstructured) []any {
+					t.Helper()
+					items, found, err := unstructured.NestedSlice(obj.Object, path...)
+					if !found || err != nil {
+						t.Fatalf("read containers: %v", err)
+					}
+					return items
+				}
+				items := containers(live)
+				original := runtime.DeepCopyJSON(items[1].(map[string]any))
+				switch scenario {
+				case "extra-env", "changed-image", "nondefault-pull-policy":
+					member := items[1].(map[string]any)
+					switch scenario {
+					case "extra-env":
+						member["env"] = []any{map[string]any{"name": "PRIVATE", "value": "sensitive-outside"}}
+					case "changed-image":
+						member["image"] = "example.com/updated:5"
+					case "nondefault-pull-policy":
+						member["imagePullPolicy"] = "Never"
+					}
+					f.set(live, items, path...)
+					f.update(live)
+				case "apply-owned-default":
+					claim := &unstructured.Unstructured{}
+					claim.SetGroupVersionKind(gvk)
+					claim.SetName(live.GetName())
+					claim.SetNamespace(namespace)
+					f.set(claim, []any{map[string]any{"name": "exporter", "imagePullPolicy": "IfNotPresent"}}, path...)
+					if err := cli.Patch(ctx, claim, client.Apply, client.FieldOwner("external-container"), client.ForceOwnership); err != nil {
+						t.Fatal(err)
+					}
+				case "readmitted":
+					f.writer.Client = &intentPolicyFaultClient{Client: cli, targetKind: "Deployment", preview: func(obj *unstructured.Unstructured) {
+						f.set(obj, append(containers(obj), map[string]any{"name": "exporter", "image": "example.com/injected:2"}), path...)
+					}}
+				}
+				before := f.get()
+				f.set(f.desired, []any{main}, path...)
+				if scenario != "defaults" {
+					if err := f.apply(); err == nil || !strings.Contains(err.Error(), "containers") || strings.Contains(err.Error(), "sensitive-outside") {
+						t.Fatalf("expected a path-scoped conflict, got %v", err)
+					}
+					f.assertUnchanged(before)
+					if scenario == "apply-owned-default" {
+						return
+					}
+					live = f.get()
+					items = containers(live)
+					items[1] = original
+					f.set(live, items, path...)
+					f.update(live)
+					f.writer.Client = cli
+				}
+				f.publish()
+				after := f.get()
+				prev := containers(before)
+				if !reflect.DeepEqual(containers(after), []any{prev[0], prev[2]}) || after.GetUID() != before.GetUID() {
+					t.Fatal("withdrawing the exporter changed an unrelated container or the Deployment UID")
+				}
+				f.publish()
+				if f.get().GetResourceVersion() != after.GetResourceVersion() {
+					t.Fatal("repeat reconcile rewrote the Deployment")
+				}
+			})
+		}
+	}
+}
+
+func testInitContainerWithdrawal(t *testing.T, ctx context.Context, resolver IntentSchemaResolver) {
+	gvk := schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}
+	converter, _, err := resolver.Resolve(ctx, gvk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	init := map[string]any{"name": "prepare", "image": "example.com/tools:1"}
+	path := []string{"spec", "template", "spec", "initContainers"}
+	before := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": "init-test"}, "spec": map[string]any{"template": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "redis", "image": "redis:7.2.7"}}, "initContainers": []any{init}}}}}}
+	desired := before.DeepCopy()
+	unstructured.RemoveNestedField(desired.Object, path...)
+	for _, version := range []string{"v1", "v2"} {
+		for _, scenario := range []string{"last-init", "injected-sibling", "already-absent"} {
+			t.Run(version+"/"+scenario, func(t *testing.T) {
+				live := before.DeepCopy()
+				previous := runtime.DeepCopyJSON(init)
+				previous["imagePullPolicy"] = "IfNotPresent"
+				items := []any{previous}
+				injected := map[string]any{"name": "external", "image": "example.com/agent:1"}
+				if scenario == "injected-sibling" {
+					items = append(items, injected)
+				}
+				if scenario == "already-absent" {
+					items = nil
+				}
+				if len(items) > 0 {
+					if err := unstructured.SetNestedSlice(live.Object, items, path...); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					unstructured.RemoveNestedField(live.Object, path...)
+				}
+				var plan *DeclaredIntentMergeResult
+				var err error
+				if version == "v1" {
+					plan, err = planLegacyResourceIntentDeletions(converter, before, live, desired, nil, declaredUpdate)
+				} else {
+					plan, err = PlanDeclaredResourceIntent(converter, before, live, desired, desired, nil)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = plan.DeletionConflictError(); err != nil {
+					t.Fatal(err)
+				}
+				actual, _, err := unstructured.NestedSlice(plan.Object.Object, path...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "injected-sibling" {
+					if !reflect.DeepEqual(actual, []any{injected}) {
+						t.Fatalf("lost injected sibling or retained withdrawn init: %v", actual)
+					}
+				} else if len(actual) != 0 {
+					t.Fatalf("withdrawn init survived: %v", actual)
+				}
+				if err = ValidateResourceIntentDeletions(converter, plan, plan.Object); err != nil {
+					t.Fatal(err)
+				}
+				refilled := plan.Object.DeepCopy()
+				if err = unstructured.SetNestedSlice(refilled.Object, append(actual, map[string]any{"name": "prepare", "image": "example.com/new:2"}), path...); err != nil {
+					t.Fatal(err)
+				}
+				if err = ValidateResourceIntentDeletions(converter, plan, refilled); err == nil {
+					t.Fatal("accepted a readmitted init container")
+				}
+			})
+		}
+	}
+}

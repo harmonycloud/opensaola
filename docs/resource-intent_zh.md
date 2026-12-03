@@ -31,6 +31,8 @@
 | `resume-policy=merge` 已获暂停状态机允许 | 仍比较暂停前后实际值；先应用有效 override，再按最终 D 写入 |
 | `resume-policy=apply` 已获暂停状态机允许 | 使用当前 D，保持显式放弃暂停期间改动的原有语义 |
 
+对原生 Pod 模板的 `containers` 和 `initContainers`，如果最终声明撤销了历史中按名称管理的整个容器，控制器会核对该容器内的字段。现场与历史一致且额外字段均为可识别的 Kubernetes 默认值时，整项删除，并在预检和提交回执中确认该名称已消失。外部新增环境变量、改写镜像或通过 Apply 持有容器字段时，本轮写入报告冲突并保留现场与历史。此规则也用于首次接续旧版写入记录。
+
 写入预演、实际回执和故障恢复都以同一份声明验收。对对象只核对明确写出的键，API Server 或 webhook 可以补入其他键，包括原子列表各元素中的对象字段。写出的标量值必须生效。原子列表核对长度、位置以及每个位置明确写出的内容。原子值内部遇到缺少列表身份定义的子数组，也按位置核对。关联列表依照 schema 按键匹配；原生容器环境变量另核对显式成员的相对顺序。
 
 例如，LimitRange 只声明 `max.cpu: "2"` 时，API Server 可以补上 `default.cpu` 和 `defaultRequest.cpu`。如果同时声明 `defaultRequest.cpu: 500m`，回执中的 750m 会导致发布失败。StatefulSet 日志 PVC 模板可以补上 `apiVersion`、`kind`、`volumeMode` 和 `status`。声明 5Gi 时，5120Mi 与其相等，1Gi 会被拒绝。自定义资源使用相同的对象比较规则。
@@ -69,11 +71,33 @@ containers:
 - 历史 Configuration 缺少 owner UID，或标记中的旧 owner 已不存在时，只有 `middleware.cn/app` 与当前 owner 名称相同、`middleware.cn/configurations` 与当前 Configuration 名称相同，且没有冲突归属，才允许接管。其他 controller、仅有 Helm 标记、其他来源仍拒绝写入。旧 controller 引用仅允许接续同命名空间、同名同类型的已删除 OpenSaola owner。
 - 接管前通过直接 API 读取检查 MID/MO：旧 owner UID 仍存在、其他 owner 的清单指向同一资源，或其他同名 owner（含跨命名空间、不同 MID/MO 类型）直接或经 baseline 引用该来源，都视为冲突；暂停和删除中的 owner 也计入检查。不同名称实例复用同一模板本身不构成冲突。业务 dry-run 和新记录准备完成后再次检查 owner 状态与冲突归属，再以一次 JSON Patch 同时提交字段、归属标记、controller 引用及新记录指针；资源 UID/RV 变化会触发重新读取和校验。
 - 写入器返回实际发布的目标 UID。登记清理清单前再次回读，UID 一致才可登记。期间发生同名替换时，本次发布返回可重试错误。清理继续要求 UID 与归属标记匹配。CRD 始终保留为 `orphan`，不通过删除重建完成接管，已有 CR 不受接管本身影响。
-- Secret 缺失/损坏、资源被同名替换、真实合并拓扑变化、API schema 无法获取时，停止推断删除并返回可重试错误，不退回全量 Update。修复记录或 API 可用性后正常重试。固定名称的历史可独立于目标指针找到。记录损坏应恢复受信备份并核对 owner 与目标 UID。
+- Secret 缺失/损坏、资源被同名替换、已使用字段的合并语义不兼容、API schema 无法获取时，停止推断删除并返回可重试错误，不退回全量 Update。修复记录或 API 可用性后正常重试。固定名称的历史可独立于目标指针找到。记录损坏应恢复受信备份并核对 owner 与目标 UID。
 - 一次性 Action 按目标的 Kubernetes schema 定位关联列表成员。例如同一卷分别挂在 `/logs` 和 `/audit`，只设置 `/audit` 的 `readOnly` 时，按 `mountPath` 定位这一个挂载点，再通过带 UID/RV 的 JSON Patch 提交差异。省略项保留；不会以 Action 身份提交整个对象，也不允许编辑历史指针、操作编号或 GC 标记。
-- schema 的描述、validation-only 变化及无关 Kind 变化不会使记录失效；真正的字段类型/list-key/atomic 变化会。真实集群从 v2 发现切换到 v3 时，暴露的默认值也可能不同并触发保护，不能承诺跨 Kubernetes 版本永不失效。支持 OpenAPI v3；只有旧集群 `/openapi/v3` 根端点也为 404 时才使用真实 OpenAPI v2；新 CRD 的单个 GV 端点尚未发布时返回可重试错误，403/超时不降级猜测。
+- schema 的描述、validation-only 变化及无关 Kind 变化不会使记录失效；控制器逐项核对历史声明、有效默认值及待确认删除用到的字段和列表身份。已使用路径的类型、列表主键或 atomic 语义变化会阻止该目标写入，并在错误中给出路径。真实集群从 v2 发现切换到 v3 时，暴露的默认值也可能不同并触发保护，不能承诺跨 Kubernetes 版本永不失效。支持 OpenAPI v3；只有旧集群 `/openapi/v3` 根端点也为 404 时才使用真实 OpenAPI v2；新 CRD 的单个 GV 端点尚未发布时返回可重试错误，403/超时不降级猜测。
 - 记录采用 zstd 快速压缩，复用单并发编码器/解码器；压缩确实变小时保存为 `intent.json.zst`，否则保存原始 `intent.json`。业务写入和后台清理使用同一解码逻辑，校验压缩帧 checksum，缺失、损坏或同时存在两种编码时失败关闭。
 - 不设置应用层记录大小或解压后 JSON 大小上限，不截断记录。新建前先对业务资源做 server dry-run，计算包含 API 默认值的记录，再对真正编码后的 Secret 做 server dry-run；最终写入由 Kubernetes 校验 Secret、请求体和存储限制。Secret 被拒绝时返回 API 错误，已有业务字段和记录指针不变。MCF 是模板，实例参数、渲染展开、原始/有效期望以及待确认删除内嵌的上一份历史可能使记录更大，因此 MCF 可发布不等于记录一定能写入；压缩可以减少这种差异，但不绕过 Kubernetes 的限制。非确定性 admission 在 dry-run 与实际请求间仍可能返回不同内容，不能把 dry-run 当成跨请求事务。Secret.stringData 会规范化成 data 后记录。
+
+### 同一 GVK 的 CRD 升级与回退
+
+控制器按 GVK 和历史指纹，在平台数据命名空间内共享一份不可变的 `opensaola-schema-*` ConfigMap。它保存字段类型、列表主键、合并方式等结构信息。实例声明仍保存在各自的历史 Secret 中。请将这些 ConfigMap 纳入平台备份，已停用包的实例和升级前留下的待确认操作都可能继续引用旧结构。
+
+只新增未使用的字段或状态字段时，存量实例可原地更新。举例说，上次声明了 `a=1,b=2`，新声明要求 `a=3,c=4`，现场还有外部字段 `x=9`。如果 `b` 仍为 2 且没有其他 Apply 管理者保护，成功后的结果为 `a=3,c=4,x=9`。如果 `b` 已被改成 8，整次更新会返回 `b` 的路径，资源和已确认历史都保留原值。若曾使用的列表从按 `name` 定位改成按 `name,zone` 定位，原记录缺少新主键的依据，控制器在该列表处停止。回退 CRD 时执行同样的检查。
+
+v1.5.2 存量记录只有指纹。首次遇到不同指纹时，控制器可以从平台保留的包中提取具体的 CRD 定义，验证重建出的旧拓扑。若找不到匹配证据，错误消息会给出 GVK、旧指纹以及用于补录的 ConfigMap 名称和命名空间。也可以从原版本集群或备份提供 OpenAPI 文档。下面以有 API group 的资源为例，`NS` 和 `SOURCE` 取自报错，`OLD_CONTEXT` 应指向仍保有原模型的集群。
+
+```sh
+kubectl --context "$OLD_CONTEXT" get --raw "/openapi/v3/apis/$GROUP/$VERSION" > openapi.json
+gzip -c openapi.json > openapi.json.gz
+kubectl --context "$TARGET_CONTEXT" -n "$NS" create configmap "$SOURCE" --from-file=openapi.json.gz
+```
+
+核心 `v1` 资源的发现路径为 `/openapi/v3/api/v1`。控制器只接纳能复算出记录指纹的模型。已因这一问题失败的 MID 或 MO Configuration 会在下次调和时重试，无需修改实例 spec。发生实际字段冲突时，按错误里给出的路径处理现场值或字段归属。
+
+### 同一 CR 切换 API 版本
+
+同一个 CR 从 `v1beta1` 切到 `v1` 时，控制器核对 API 组、资源复数名、作用域、对象名称与 UID、管理者 UID 和 Configuration 来源。对采用 `None` 转换的 CRD，控制器用旧模型核对已声明字段、历史默认值、待确认删除及外部 Apply 的字段路径，然后通过新版本写入。旧接口已经下线时，可以用归档的旧模型接续。旧模型缺失时，按报错补回与旧指纹匹配的模型。
+
+例如，实例之前声明 `spec.setting=old`，另一个控制器写入 `spec.extra=keep`。两个版本都能表达这些字段时，新声明把 `setting` 改为 `new`，`extra` 保留。使用过的字段消失、对象被同名重建、或 CRD 采用无法证明历史字段映射的 `Webhook` 转换时，控制器停止接续。写入回执丢失后，控制器先核对操作标识和现场字段，再推进已确认历史。若旧控制器已为当前 generation 记录 `invalid field history`，下一轮调和会重新核对并尝试写入。
 
 ## API 默认值与剩余边界
 

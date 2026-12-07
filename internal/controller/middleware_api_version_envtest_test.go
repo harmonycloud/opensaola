@@ -22,7 +22,7 @@ import (
 	"time"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/service/middleware"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -56,7 +56,7 @@ var _ = Describe("Primary CR API version", func() {
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, crd) })
 		for _, gvk := range []schema.GroupVersionKind{old, stable} {
 			Eventually(func() error {
-				_, _, err := k8s.NewManagedResourceWriter(k8sClient).IntentSchemas.Resolve(ctx, gvk)
+				_, _, err := apply.NewManagedResourceWriter(k8sClient).IntentSchemas.Resolve(ctx, gvk)
 				return err
 			}, 30*time.Second, 100*time.Millisecond).Should(Succeed())
 		}

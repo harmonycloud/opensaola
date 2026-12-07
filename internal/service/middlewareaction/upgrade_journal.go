@@ -25,7 +25,7 @@ import (
 	"strings"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -53,7 +53,7 @@ func HandleUpgradePreActions(ctx context.Context, cli client.Client, mid *v1.Mid
 	key := client.ObjectKey{Namespace: mid.Namespace, Name: fmt.Sprintf("opensaola-upgrade-%x", sum[:16])}
 	scope := fmt.Sprintf("%s/%d/%s/%s/%s", id, mid.Generation, mid.Labels[v1.LabelPackageName], mid.Labels[v1.LabelPackageVersion], mid.Spec.Baseline)
 	secret := new(corev1.Secret)
-	err := k8s.ManagedResourceReader(cli).Get(ctx, key, secret)
+	err := apply.ManagedResourceReader(cli).Get(ctx, key, secret)
 	switch {
 	case apierrors.IsNotFound(err):
 		secret = &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace,
@@ -75,10 +75,10 @@ func HandleUpgradePreActions(ctx context.Context, cli client.Client, mid *v1.Mid
 
 func (j *upgradeActionJournal) save(ctx context.Context) error {
 	live := new(v1.Middleware)
-	if err := k8s.ManagedResourceReader(j.cli).Get(ctx, j.owner, live); err != nil {
+	if err := apply.ManagedResourceReader(j.cli).Get(ctx, j.owner, live); err != nil {
 		return err
 	}
-	if err := k8s.CheckMiddlewareUpgradeOwner(ctx, live); err != nil {
+	if err := apply.CheckMiddlewareUpgradeOwner(ctx, live); err != nil {
 		return err
 	}
 	// resourceVersion prevents a stale worker from claiming a command or

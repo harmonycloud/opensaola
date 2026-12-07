@@ -23,7 +23,7 @@ import (
 	"slices"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/service/middlewarebaseline"
 	"github.com/harmonycloud/opensaola/internal/service/middlewareoperatorbaseline"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -158,7 +158,7 @@ func legacyConfigurationSources(ctx context.Context, cli client.Client, owner cl
 func migrateConfigurationReference(ctx context.Context, cli client.Client, owner client.Object, entry v1.RenderedConfigurationResource) (*bool, error) {
 	live := &unstructured.Unstructured{}
 	live.SetGroupVersionKind(schema.GroupVersionKind{Group: entry.Group, Version: entry.Version, Kind: entry.Kind})
-	if err := k8s.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Namespace: entry.Namespace, Name: entry.Name}, live); err != nil {
+	if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Namespace: entry.Namespace, Name: entry.Name}, live); err != nil {
 		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 			return nil, nil
 		}

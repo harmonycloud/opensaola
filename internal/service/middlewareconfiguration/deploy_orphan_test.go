@@ -22,7 +22,7 @@ import (
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -63,8 +63,8 @@ func (orphanWriteSchemas) Resolve(context.Context, schema.GroupVersionKind) (man
 
 func orphanWriteClient(t *testing.T, objects ...client.Object) client.Client {
 	t.Helper()
-	k8s.ConfigureResourceIntents(orphanWriteSchemas{})
-	t.Cleanup(func() { k8s.ConfigureResourceIntents(nil) })
+	apply.ConfigureResourceIntents(orphanWriteSchemas{})
+	t.Cleanup(func() { apply.ConfigureResourceIntents(nil) })
 	cli := orphanTestClient(t, objects...)
 	return interceptor.NewClient(cli, interceptor.Funcs{
 		Create: func(ctx context.Context, next client.WithWatch, obj client.Object, opts ...client.CreateOption) error {

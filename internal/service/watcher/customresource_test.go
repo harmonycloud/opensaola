@@ -25,7 +25,7 @@ import (
 	"time"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -380,8 +380,8 @@ func TestCustomResourceDeleteSkipsRebuildWhenMiddlewareSuspended(t *testing.T) {
 }
 
 func TestCustomResourceDeleteEnqueuesOnlyCurrentWritableOwner(t *testing.T) {
-	k8s.ConfigureManagedResources(nil)
-	t.Cleanup(func() { k8s.ConfigureManagedResources(nil) })
+	apply.ConfigureManagedResources(nil)
+	t.Cleanup(func() { apply.ConfigureManagedResources(nil) })
 	for _, tc := range []struct {
 		name      string
 		suspended bool

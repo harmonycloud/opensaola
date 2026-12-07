@@ -28,6 +28,7 @@ import (
 	"cuelang.org/go/cue/build"
 	"cuelang.org/go/cue/cuecontext"
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/k8s/kubeclient"
 	"github.com/harmonycloud/opensaola/internal/service/status"
@@ -330,7 +331,7 @@ func editActionResource(ctx context.Context, cli client.Client, target *unstruct
 	if create {
 		after.Object = tools.MergeMap(after.Object, output)
 	} else {
-		merged, err := mergeActionOutput(ctx, k8s.NewManagedResourceWriter(cli).IntentSchemas, after, output)
+		merged, err := mergeActionOutput(ctx, apply.NewManagedResourceWriter(cli).IntentSchemas, after, output)
 		if err != nil {
 			return err
 		}
@@ -340,7 +341,7 @@ func editActionResource(ctx context.Context, cli client.Client, target *unstruct
 		return fmt.Errorf("action output changed the target identity")
 	}
 	if create {
-		if err := k8s.ValidateActionMetadata(nil, after); err != nil {
+		if err := apply.ValidateActionMetadata(nil, after); err != nil {
 			return err
 		}
 		for key := range output {
@@ -354,7 +355,7 @@ func editActionResource(ctx context.Context, cli client.Client, target *unstruct
 		}
 		return getErr
 	}
-	return k8s.PatchActionResource(ctx, cli, live, after)
+	return apply.PatchActionResource(ctx, cli, live, after)
 }
 
 // Resource fields include spec, data, stringData and custom root fields.
@@ -370,7 +371,7 @@ func isActionResourceField(key string) bool {
 // A one-off edit has no deletion history. Use the same list keys as the
 // shared writer for business fields. Explicit status and metadata edits keep
 // their existing semantics and are checked against the original target below.
-func mergeActionOutput(ctx context.Context, schemas k8s.IntentSchemaResolver, after *unstructured.Unstructured, output map[string]any) (*unstructured.Unstructured, error) {
+func mergeActionOutput(ctx context.Context, schemas apply.IntentSchemaResolver, after *unstructured.Unstructured, output map[string]any) (*unstructured.Unstructured, error) {
 	envelope := make(map[string]any)
 	fields := make(map[string]any)
 	for key, value := range output {
@@ -400,7 +401,7 @@ func mergeActionOutput(ctx context.Context, schemas k8s.IntentSchemaResolver, af
 	declaration.SetGroupVersionKind(targetGVK)
 	declaration.SetName(targetKey.Name)
 	declaration.SetNamespace(targetKey.Namespace)
-	return k8s.OverlayActionFields(converter, after, declaration)
+	return apply.OverlayActionFields(converter, after, declaration)
 }
 
 // mapCue maps CUE to JSON

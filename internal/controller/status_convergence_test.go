@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/middlewarebaseline"
 	"github.com/harmonycloud/opensaola/internal/service/middlewareoperatorbaseline"
@@ -68,12 +69,12 @@ func registerInertCRWatcher(t *testing.T, gvk schema.GroupVersionKind, namespace
 }
 
 func TestMiddlewareReconcile_ConvergesStatusInSingleUpdate(t *testing.T) {
-	k8s.ConfigureManagedResources(nil)
-	k8s.ConfigureResourceIntents(controllerPauseTestSchemas{})
+	apply.ConfigureManagedResources(nil)
+	apply.ConfigureResourceIntents(controllerPauseTestSchemas{})
 	middlewarebaseline.BaselineCache.Clear()
 	t.Cleanup(func() {
-		k8s.ConfigureManagedResources(nil)
-		k8s.ConfigureResourceIntents(nil)
+		apply.ConfigureManagedResources(nil)
+		apply.ConfigureResourceIntents(nil)
 		middlewarebaseline.BaselineCache.Clear()
 	})
 
@@ -206,12 +207,12 @@ func TestMiddlewareOperatorReconcile_ConvergesStatusInSingleUpdateAndRetriesErro
 
 	newOperatorFixture := func(t *testing.T, name string, injectFuncs interceptor.Funcs) (*MiddlewareOperatorReconciler, client.Client, *v1.MiddlewareOperator) {
 		t.Helper()
-		k8s.ConfigureManagedResources(nil)
-		k8s.ConfigureResourceIntents(controllerPauseTestSchemas{})
+		apply.ConfigureManagedResources(nil)
+		apply.ConfigureResourceIntents(controllerPauseTestSchemas{})
 		middlewareoperatorbaseline.OperatorBaselineCache.Clear()
 		t.Cleanup(func() {
-			k8s.ConfigureManagedResources(nil)
-			k8s.ConfigureResourceIntents(nil)
+			apply.ConfigureManagedResources(nil)
+			apply.ConfigureResourceIntents(nil)
 			middlewareoperatorbaseline.OperatorBaselineCache.Clear()
 		})
 

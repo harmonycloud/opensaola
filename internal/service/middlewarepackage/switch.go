@@ -25,7 +25,7 @@ import (
 	"sync"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/packages"
 	corev1 "k8s.io/api/core/v1"
@@ -65,7 +65,7 @@ func hasPackageRequest(s *corev1.Secret) bool {
 // for both ends of the switch so a replaced archive cannot be enabled/retired.
 func patchSwitchSecret(ctx context.Context, cli client.Client, name string, uid types.UID, mutate func(*corev1.Secret)) error {
 	s := new(corev1.Secret)
-	if err := k8s.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Namespace: packages.DataNamespace, Name: name}, s); err != nil {
+	if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Namespace: packages.DataNamespace, Name: name}, s); err != nil {
 		return err
 	}
 	if s.UID != uid {
@@ -86,7 +86,7 @@ func patchSwitchSecret(ctx context.Context, cli client.Client, name string, uid 
 }
 
 func activeSources(ctx context.Context, cli client.Client, target *corev1.Secret) ([]switchSource, error) {
-	reader := k8s.NewManagedResourceWriter(cli).Reader
+	reader := apply.NewManagedResourceWriter(cli).Reader
 	var enabled corev1.SecretList
 	err := reader.List(ctx, &enabled, client.InNamespace(packages.DataNamespace),
 		client.MatchingLabelsSelector{Selector: consts.OpenSaolaProjectSelector(v1.LabelProject)},
@@ -181,7 +181,7 @@ func advanceSwitch(ctx context.Context, cli client.Client, target, record *corev
 
 func startSwitch(ctx context.Context, cli client.Client, target, record *corev1.Secret, j *switchJournal) error {
 	mp := new(v1.MiddlewarePackage)
-	if err := k8s.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Name: target.Name}, mp); err != nil {
+	if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Name: target.Name}, mp); err != nil {
 		return err
 	}
 	if packageReleaseDigest(target) != j.Digest {
@@ -238,7 +238,7 @@ func startSwitch(ctx context.Context, cli client.Client, target, record *corev1.
 		}
 	}
 	current := new(corev1.Secret)
-	if err := k8s.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKeyFromObject(target), current); err != nil {
+	if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKeyFromObject(target), current); err != nil {
 		return failSwitch(ctx, cli, target, record, j, err)
 	}
 	_, requested := current.Annotations[v1.LabelInstall]

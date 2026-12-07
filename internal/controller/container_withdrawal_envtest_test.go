@@ -22,7 +22,7 @@ import (
 	"encoding/json"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
@@ -69,7 +69,7 @@ var _ = Describe("Optional Redis exporter removal", func() {
 				}}
 				Expect(ctrl.SetControllerReference(mid, preexisting, k8sClient.Scheme())).To(Succeed())
 				Expect(k8sClient.Create(ctx, preexisting, client.FieldOwner("manager"))).To(Succeed())
-				Expect(preexisting.GetAnnotations()).NotTo(HaveKey(k8s.AnnotationResourceIntent))
+				Expect(preexisting.GetAnnotations()).NotTo(HaveKey(apply.AnnotationResourceIntent))
 			}
 			_, err := reconcileMiddleware(name, key.Namespace)
 			Expect(err).NotTo(HaveOccurred())
@@ -79,7 +79,7 @@ var _ = Describe("Optional Redis exporter removal", func() {
 				return d
 			}
 			before := readDeployment()
-			Expect(before.Annotations).To(HaveKey(k8s.AnnotationResourceIntent))
+			Expect(before.Annotations).To(HaveKey(apply.AnnotationResourceIntent))
 			Expect(before.Spec.Template.Spec.Containers).To(HaveLen(2))
 			Expect(k8sClient.Get(ctx, key, mid)).To(Succeed())
 			mid.Spec.Baseline = newBase.Name

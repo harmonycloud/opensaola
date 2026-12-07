@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/middleware"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -52,7 +53,7 @@ func (r *MiddlewareReconciler) handleMiddlewareReconcilePause(ctx context.Contex
 		case v1.ReconcileResumePolicyMerge:
 			return r.mergePausedMiddleware(ctx, mid)
 		case v1.ReconcileResumePolicyApply:
-			if err := k8s.CompleteMiddlewareReconcileResume(ctx, r.Client, mid, snapshotHash(mid), v1.ReconcileResumePolicyApply, mid.Spec.ReconcileOverrides); err != nil {
+			if err := apply.CompleteMiddlewareReconcileResume(ctx, r.Client, mid, snapshotHash(mid), v1.ReconcileResumePolicyApply, mid.Spec.ReconcileOverrides); err != nil {
 				return true, ctrl.Result{}, err
 			}
 			log.FromContext(ctx).Info("Middleware reconcile resume approved with apply policy", "name", mid.Name, "namespace", mid.Namespace)
@@ -105,7 +106,7 @@ func (r *MiddlewareReconciler) captureMiddlewarePause(ctx context.Context, mid *
 	if err != nil {
 		return true, ctrl.Result{}, r.recordMiddlewarePauseFailure(ctx, mid, v1.CondReasonReconcileSnapshotFailed, fmt.Sprintf("capture reconcile pause snapshot: %v", err))
 	}
-	if err := k8s.NewManagedResourceWriter(r.Client).PublishReconcilePauseSnapshot(ctx, mid, snapshot, func(status *v1.MiddlewareStatus) {
+	if err := apply.NewManagedResourceWriter(r.Client).PublishReconcilePauseSnapshot(ctx, mid, snapshot, func(status *v1.MiddlewareStatus) {
 		markReconcilePaused(ctx, &status.Conditions, mid.Generation)
 		removeCondition(&status.Conditions, v1.CondTypeReconcileAdoption)
 	}); err != nil {
@@ -131,7 +132,7 @@ func (r *MiddlewareReconciler) mergePausedMiddleware(ctx context.Context, mid *v
 		return true, ctrl.Result{}, r.recordMiddlewarePauseFailure(ctx, mid, v1.CondReasonReconcileAdoptionFailed,
 			fmt.Sprintf("adopt actual primary custom resource changes: %v", err))
 	}
-	if err := k8s.CompleteMiddlewareReconcileResume(ctx, r.Client, mid, snapshot.Hash, v1.ReconcileResumePolicyMerge, adoption.Overrides); err != nil {
+	if err := apply.CompleteMiddlewareReconcileResume(ctx, r.Client, mid, snapshot.Hash, v1.ReconcileResumePolicyMerge, adoption.Overrides); err != nil {
 		return true, ctrl.Result{}, err
 	}
 	if err := r.patchMiddlewarePauseStatus(ctx, mid, func(status *v1.MiddlewareStatus) {
@@ -169,7 +170,7 @@ func (r *MiddlewareReconciler) finalizeMiddlewareReconcileResume(ctx context.Con
 		return fmt.Errorf("middleware reconcile resume policy missing before finalization")
 	}
 	expectedSnapshotHash := snapshotHash(mid)
-	if err := k8s.FinalizeMiddlewareReconcileResume(ctx, r.Client, mid.Name, mid.Namespace, expectedSnapshotHash, policy); err != nil {
+	if err := apply.FinalizeMiddlewareReconcileResume(ctx, r.Client, mid.Name, mid.Namespace, expectedSnapshotHash, policy); err != nil {
 		return err
 	}
 	cleared := false
@@ -194,7 +195,7 @@ func (r *MiddlewareReconciler) finalizeMiddlewareReconcileResume(ctx context.Con
 	if !cleared {
 		return fmt.Errorf("middleware reconcile pause snapshot changed before status finalization")
 	}
-	if err := k8s.NewManagedResourceWriter(r.Client).CleanupReconcilePauseSnapshot(ctx, mid, mid.Status.ReconcilePause); err != nil {
+	if err := apply.NewManagedResourceWriter(r.Client).CleanupReconcilePauseSnapshot(ctx, mid, mid.Status.ReconcilePause); err != nil {
 		log.FromContext(ctx).Error(err, "pause Secret cleanup deferred to background collection", "name", mid.Name, "namespace", mid.Namespace)
 	}
 	removeCondition(&mid.Status.Conditions, v1.CondTypeReconcilePaused)

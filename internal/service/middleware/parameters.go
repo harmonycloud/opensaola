@@ -23,7 +23,7 @@ import (
 	"fmt"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/service/customresource"
 	"github.com/harmonycloud/opensaola/pkg/tools"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -92,7 +92,7 @@ func mergeMiddlewareParameters(ctx context.Context, cli client.Client, baseline 
 		}
 		init, _ := pod["initContainers"].([]any)
 		env := declaredContainerEnvOrders(pod)
-		if len(init) < 2 && len(env) == 0 && !k8s.HasPodMountEdits(pod) {
+		if len(init) < 2 && len(env) == 0 && !apply.HasPodMountEdits(pod) {
 			continue
 		}
 		var gvk schema.GroupVersionKind
@@ -106,12 +106,12 @@ func mergeMiddlewareParameters(ctx context.Context, cli client.Client, baseline 
 			gvk = *resolved
 		}
 		checkPath := append([]string{"spec"}, path...)
-		if !k8s.NativePodSpecAt(gvk, checkPath...) {
+		if !apply.NativePodSpecAt(gvk, checkPath...) {
 			continue
 		}
 		source, _, _ := unstructured.NestedFieldNoCopy(inherited, path...)
 		basePod, _ := source.(map[string]any)
-		if err := k8s.PreparePackagePodMounts(basePod, pod); err != nil {
+		if err := apply.PreparePackagePodMounts(basePod, pod); err != nil {
 			return err
 		}
 		declaredInit = init
@@ -124,7 +124,7 @@ func mergeMiddlewareParameters(ctx context.Context, cli client.Client, baseline 
 		value, _, _ := unstructured.NestedFieldNoCopy(merged, podPath...)
 		pod, _ := value.(map[string]any)
 		orderedInit, _ := pod["initContainers"].([]any)
-		if err := k8s.OrderDeclaredNamedMembers(orderedInit, declaredInit); err != nil {
+		if err := apply.OrderDeclaredNamedMembers(orderedInit, declaredInit); err != nil {
 			return fmt.Errorf("initContainers: %w", err)
 		}
 		for _, order := range envOrder {
@@ -168,7 +168,7 @@ func (o containerEnvOrder) apply(pod map[string]any) error {
 		container, _ := item.(map[string]any)
 		if container["name"] == o.name && o.name != "" {
 			env, _ := container["env"].([]any)
-			if err := k8s.OrderDeclaredNamedMembers(env, o.env); err != nil {
+			if err := apply.OrderDeclaredNamedMembers(env, o.env); err != nil {
 				return fmt.Errorf("%s[%q].env: %w", o.list, o.name, err)
 			}
 			return nil

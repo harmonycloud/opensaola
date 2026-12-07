@@ -21,7 +21,7 @@ import (
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -33,8 +33,8 @@ import (
 )
 
 func TestMiddlewarePauseMergeStateMachine(t *testing.T) {
-	k8s.ConfigureResourceIntents(controllerPauseTestSchemas{})
-	t.Cleanup(func() { k8s.ConfigureResourceIntents(nil) })
+	apply.ConfigureResourceIntents(controllerPauseTestSchemas{})
+	t.Cleanup(func() { apply.ConfigureResourceIntents(nil) })
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {

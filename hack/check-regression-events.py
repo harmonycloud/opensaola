@@ -22,7 +22,7 @@ REQUIRED = {
         "TestDeleteConfigurationWithNoRecordedTarget/enabled_but_only_empty_documents",
         "TestDeleteConfigurationWithNoRecordedTarget/empty_mapping_is_content",
     ]),
-    "RBAC list defaulting": ("internal/k8s", [
+    "RBAC list defaulting": ("internal/apply", [
         "TestDeclaredNativeOmitEmptyProjection/empty_associative_list_accepts_present_null",
         "TestDeclaredNativeOmitEmptyProjection/present_null_cannot_supply_a_declared_list_member",
     ]),

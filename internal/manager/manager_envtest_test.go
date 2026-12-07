@@ -26,6 +26,7 @@ import (
 	"time"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/k8s/kubeclient"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
@@ -69,9 +70,9 @@ func TestManagerRuntimeWiringAndSecretTransformEnvtest(t *testing.T) {
 		packages.SetDataNamespace(prevDataNs)
 		packages.SetAPIReader(nil)
 		k8s.SetStatusAPIReader(nil)
-		k8s.ConfigureManagedResources(nil)
-		k8s.ConfigureIntentSchemaArchive("", nil)
-		k8s.ConfigureResourceIntents(nil)
+		apply.ConfigureManagedResources(nil)
+		apply.ConfigureIntentSchemaArchive("", nil)
+		apply.ConfigureResourceIntents(nil)
 		kubeclient.SetRestConfig(nil)
 		tools.ResetCapabilitiesCache()
 		watcher.StopAllCRWatchers()

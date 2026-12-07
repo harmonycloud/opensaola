@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -212,104 +211,6 @@ func TestUpdateMiddlewareStatusPreservesCurrentPauseAndOverrideReferences(t *tes
 	}
 	if stored.Status.ReconcileOverridesSecret != "" {
 		t.Fatalf("stale status write restored cleared override reference: %q", stored.Status.ReconcileOverridesSecret)
-	}
-}
-
-func TestCompleteAndFinalizeMiddlewareReconcileResume(t *testing.T) {
-	t.Parallel()
-
-	scheme := runtime.NewScheme()
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	if err := v1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add scheme: %v", err)
-	}
-	live := &v1.Middleware{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "demo",
-			UID:       "demo-uid",
-			Namespace: "middleware",
-			Annotations: map[string]string{
-				v1.AnnotationSuspendReconcile: "true",
-				v1.AnnotationResumePolicy:     string(v1.ReconcileResumePolicyMerge),
-				"example.com/keep":            "value",
-			},
-		},
-		Status: v1.MiddlewareStatus{ReconcilePause: &v1.ReconcilePauseStatus{Hash: "pause-snapshot"}},
-	}
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1.Middleware{}).WithObjects(live).Build()
-	overrides := &v1.ReconcileOverrides{SpecPatch: runtime.RawExtension{Raw: []byte(`{"replicas":5}`)}}
-	if err := CompleteMiddlewareReconcileResume(context.Background(), cli, live, "pause-snapshot", v1.ReconcileResumePolicyMerge, overrides); err != nil {
-		t.Fatalf("CompleteMiddlewareReconcileResume() error = %v", err)
-	}
-	var stored v1.Middleware
-	if err := cli.Get(context.Background(), client.ObjectKey{Name: live.Name, Namespace: live.Namespace}, &stored); err != nil {
-		t.Fatalf("get stored Middleware: %v", err)
-	}
-	if _, exists := stored.Annotations[v1.AnnotationSuspendReconcile]; exists {
-		t.Fatalf("suspend annotation was not removed: %#v", stored.Annotations)
-	}
-	if got := stored.Annotations[v1.AnnotationResumePolicy]; got != string(v1.ReconcileResumePolicyMerge) {
-		t.Fatalf("resume policy = %q, want merge", got)
-	}
-	if got := stored.Annotations["example.com/keep"]; got != "value" {
-		t.Fatalf("unrelated annotation changed: %#v", stored.Annotations)
-	}
-	if stored.Spec.ReconcileOverrides == nil || string(stored.Spec.ReconcileOverrides.SpecPatch.Raw) != `{"replicas":5}` {
-		t.Fatalf("reconcile overrides = %#v", stored.Spec.ReconcileOverrides)
-	}
-
-	if err := FinalizeMiddlewareReconcileResume(context.Background(), cli, live.Name, live.Namespace, "pause-snapshot", v1.ReconcileResumePolicyMerge); err != nil {
-		t.Fatalf("FinalizeMiddlewareReconcileResume() error = %v", err)
-	}
-	if err := cli.Get(context.Background(), client.ObjectKey{Name: live.Name, Namespace: live.Namespace}, &stored); err != nil {
-		t.Fatalf("get finalized Middleware: %v", err)
-	}
-	if _, exists := stored.Annotations[v1.AnnotationResumePolicy]; exists {
-		t.Fatalf("resume policy was not removed: %#v", stored.Annotations)
-	}
-}
-
-func TestCompleteMiddlewareReconcileResumeRejectsPolicyChange(t *testing.T) {
-	t.Parallel()
-
-	scheme := runtime.NewScheme()
-	if err := v1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add scheme: %v", err)
-	}
-	live := &v1.Middleware{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "demo-policy-change",
-			Namespace: "middleware",
-			Annotations: map[string]string{
-				v1.AnnotationSuspendReconcile: "true",
-				v1.AnnotationResumePolicy:     string(v1.ReconcileResumePolicyApply),
-			},
-		},
-		Status: v1.MiddlewareStatus{ReconcilePause: &v1.ReconcilePauseStatus{Hash: "pause-snapshot"}},
-	}
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1.Middleware{}).WithObjects(live).Build()
-	err := CompleteMiddlewareReconcileResume(
-		context.Background(),
-		cli,
-		live,
-		"pause-snapshot",
-		v1.ReconcileResumePolicyMerge,
-		&v1.ReconcileOverrides{SpecPatch: runtime.RawExtension{Raw: []byte(`{"replicas":5}`)}},
-	)
-	if err == nil {
-		t.Fatal("CompleteMiddlewareReconcileResume() succeeded after policy changed")
-	}
-	var stored v1.Middleware
-	if getErr := cli.Get(context.Background(), client.ObjectKey{Name: live.Name, Namespace: live.Namespace}, &stored); getErr != nil {
-		t.Fatalf("get stored Middleware: %v", getErr)
-	}
-	if _, exists := stored.Annotations[v1.AnnotationSuspendReconcile]; !exists {
-		t.Fatalf("suspend annotation was consumed despite policy mismatch: %#v", stored.Annotations)
-	}
-	if stored.Spec.ReconcileOverrides != nil {
-		t.Fatalf("override was persisted despite policy mismatch: %#v", stored.Spec.ReconcileOverrides)
 	}
 }
 

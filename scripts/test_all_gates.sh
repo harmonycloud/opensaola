@@ -79,7 +79,7 @@ if [[ "$profile" == release || "$profile" == full ]]; then
   run helm-upgrade bash hack/test-helm-upgrade.sh
   run original-packages matrix
   for fuzz in FuzzDeclaredPlanFieldIdentity FuzzDeclaredEditLifecycle; do
-    run "$fuzz" go test ./internal/k8s -run '^$' -fuzz "^$fuzz$" -fuzztime "${FUZZ_TIME:-45s}"
+    run "$fuzz" go test ./internal/apply -run '^$' -fuzz "^$fuzz$" -fuzztime "${FUZZ_TIME:-45s}"
   done
 fi
 if [[ "$profile" == performance || "$profile" == full ]]; then

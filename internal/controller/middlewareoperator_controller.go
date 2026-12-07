@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/concurrency"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
@@ -226,7 +227,7 @@ func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Cont
 	if middlewareoperator.IsNoOperatorResource(mo) {
 		return consts.NoOperator
 	}
-	ctx = k8s.WithResourceIntentEvents(ctx, r.Recorder)
+	ctx = apply.WithResourceIntentEvents(ctx, r.Recorder)
 	// Compare generation
 	// observedGeneration == 0 means initial publish
 	// generation > observedGeneration or State == Updating means update is needed

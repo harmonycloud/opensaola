@@ -36,7 +36,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -134,7 +134,7 @@ var _ = Describe("Suspend reconcile", func() {
 				Expect(k8sClient.Get(ctx, key, primary)).To(Succeed())
 				DeferCleanup(func() { _ = k8sClient.Delete(ctx, primary) })
 				if legacy {
-					Expect(primary.GetAnnotations()).NotTo(HaveKey(k8s.AnnotationResourceIntent))
+					Expect(primary.GetAnnotations()).NotTo(HaveKey(apply.AnnotationResourceIntent))
 				}
 				// Default fields must really exist before the pause, not just be
 				// introduced by the test fixture.
@@ -151,7 +151,7 @@ var _ = Describe("Suspend reconcile", func() {
 				_, err = reconcileMiddleware(name, "default")
 				Expect(err).NotTo(HaveOccurred())
 				Expect(k8sClient.Get(ctx, key, mid)).To(Succeed())
-				data, err := k8s.NewManagedResourceWriter(k8sClient).LoadReconcilePauseSnapshot(ctx, mid, mid.Status.ReconcilePause)
+				data, err := apply.NewManagedResourceWriter(k8sClient).LoadReconcilePauseSnapshot(ctx, mid, mid.Status.ReconcilePause)
 				Expect(err).NotTo(HaveOccurred())
 				snapshotRaw, err := json.Marshal(data.ActualSpec)
 				Expect(err).NotTo(HaveOccurred())
@@ -405,7 +405,7 @@ var _ = Describe("Suspend reconcile", func() {
 		got := &v1.Middleware{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, got)).To(Succeed())
 		Expect(got.Status.ReconcilePause).NotTo(BeNil())
-		data, err := k8s.NewManagedResourceWriter(k8sClient).LoadReconcilePauseSnapshot(ctx, got, got.Status.ReconcilePause)
+		data, err := apply.NewManagedResourceWriter(k8sClient).LoadReconcilePauseSnapshot(ctx, got, got.Status.ReconcilePause)
 		Expect(err).NotTo(HaveOccurred())
 		snapshotRaw, err := json.Marshal(data.ActualSpec)
 		Expect(err).NotTo(HaveOccurred())

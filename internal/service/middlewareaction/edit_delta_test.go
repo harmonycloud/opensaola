@@ -22,7 +22,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -56,13 +56,13 @@ func TestActionEditWritesOnlyExplicitDelta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	k8s.ConfigureResourceIntents(actionTestSchema{converter})
-	t.Cleanup(func() { k8s.ConfigureResourceIntents(nil) })
+	apply.ConfigureResourceIntents(actionTestSchema{converter})
+	t.Cleanup(func() { apply.ConfigureResourceIntents(nil) })
 	target := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "example.org/v1", "kind": "Fixture", "metadata": map[string]any{"name": "test", "namespace": "default"}}}
 	live := target.DeepCopy()
 	live.SetUID("uid")
 	live.SetResourceVersion("7")
-	live.SetAnnotations(map[string]string{k8s.AnnotationResourceIntent: "current"})
+	live.SetAnnotations(map[string]string{apply.AnnotationResourceIntent: "current"})
 	live.Object["status"] = map[string]any{"observed": "keep"}
 	live.Object["spec"] = map[string]any{"counter": int64(9007199254740993), "containers": []any{map[string]any{"name": "broker", "image": "old", "external": "keep"}}}
 	var got map[string]string
@@ -130,7 +130,7 @@ func TestActionEditWritesOnlyExplicitDelta(t *testing.T) {
 	if err := editActionResource(context.Background(), cli, target, nil, nil, map[string]any{"spec": map[string]any{"containers": []any{}}}); err != nil || got != nil {
 		t.Fatalf("empty overlay unexpectedly wrote: %v, %v", got, err)
 	}
-	for _, bad := range []map[string]any{{"metadata": map[string]any{"annotations": map[string]any{k8s.AnnotationResourceIntent: "other"}}}, {"metadata": map[string]any{"annotations": map[string]any{k8s.AnnotationResourceIntentOperation: "forged"}}}, {"metadata": map[string]any{"resourceVersion": "9"}}, {"kind": "Service"}} {
+	for _, bad := range []map[string]any{{"metadata": map[string]any{"annotations": map[string]any{apply.AnnotationResourceIntent: "other"}}}, {"metadata": map[string]any{"annotations": map[string]any{apply.AnnotationResourceIntentOperation: "forged"}}}, {"metadata": map[string]any{"resourceVersion": "9"}}, {"kind": "Service"}} {
 		if err := editActionResource(context.Background(), cli, target, nil, nil, bad); err == nil || got != nil {
 			t.Fatalf("unsafe edit reached API: %v", bad)
 		}
@@ -150,16 +150,16 @@ func TestActionProtectsHistorySecretAndAllowsBusinessSecret(t *testing.T) {
 			wrote = true
 			return nil
 		}}).Build()
-		err := k8s.PatchActionResource(context.Background(), cli, secret, changed)
+		err := apply.PatchActionResource(context.Background(), cli, secret, changed)
 		if (err == nil) != (labels == nil) || wrote != (labels == nil) {
 			t.Fatalf("action edit of Secret with labels %v: wrote=%t, err=%v", labels, wrote, err)
 		}
-		if err := k8s.ValidateActionMetadata(nil, changed); (err == nil) != (labels == nil) {
+		if err := apply.ValidateActionMetadata(nil, changed); (err == nil) != (labels == nil) {
 			t.Fatalf("reserved labels on create: %v, err=%v", labels, err)
 		}
 		if labels != nil {
 			changed.SetLabels(nil)
-			if err := k8s.ValidateActionMetadata(secret, changed); err == nil {
+			if err := apply.ValidateActionMetadata(secret, changed); err == nil {
 				t.Fatal("action stripped history labels")
 			}
 		}

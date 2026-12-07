@@ -27,7 +27,7 @@ import (
 	"time"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -42,7 +42,7 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-func testAtomicDefaults(t *testing.T, ctx context.Context, cli client.Client, resolver k8s.IntentSchemaResolver, writes *atomic.Int64) {
+func testAtomicDefaults(t *testing.T, ctx context.Context, cli client.Client, resolver apply.IntentSchemaResolver, writes *atomic.Int64) {
 	t.Helper()
 	const crd = `apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition

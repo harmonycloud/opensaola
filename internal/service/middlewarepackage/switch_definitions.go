@@ -27,7 +27,7 @@ import (
 	"slices"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/service/packages"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -69,7 +69,7 @@ type switchChange struct {
 
 func readDefinition(ctx context.Context, cli client.Client, key definitionKey) (*unstructured.Unstructured, error) {
 	o := key.object()
-	err := k8s.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Name: key.Name}, o)
+	err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Name: key.Name}, o)
 	if apierrors.IsNotFound(err) {
 		return nil, nil
 	}

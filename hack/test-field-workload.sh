@@ -49,7 +49,7 @@ run_field_workload() {
         local img=redis:7.2.7-alpine
         docker image inspect "$img" >/dev/null 2>&1 || docker pull "$img"
         bash hack/load-test-kind-image.sh "$KIND_CLUSTER" "$img"
-        OPENSAOLA_LOCAL_INTENT_KUBECONFIG="$KUBECONFIG" go test -tags integration ./internal/k8s -run '^TestLocalIntentReconcile$' -v -count=1 -timeout 20m
+        OPENSAOLA_LOCAL_INTENT_KUBECONFIG="$KUBECONFIG" go test -tags integration ./internal/apply -run '^TestLocalIntentReconcile$' -v -count=1 -timeout 20m
     else
         # Optional preloaded OCI/docker archives, one platform per tar. Otherwise
         # kubelet pulls the exact images selected by the package and its manifests.

@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	"github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/cache"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -117,8 +118,8 @@ func UpdateMiddlewareStatus(ctx context.Context, cli client.Client, m *v1.Middle
 		// Upgrade receipts may have changed in this reconcile before the
 		// informer saw them. Otherwise use the ordinary cached first read.
 		var reader client.Reader
-		if _, upgrading := ctx.Value(middlewareUpgradeKey{}).(middlewareUpgradeOwner); upgrading {
-			reader = ManagedResourceReader(cli)
+		if apply.IsMiddlewareUpgradeContext(ctx) {
+			reader = apply.ManagedResourceReader(cli)
 		} else if attempt > 0 {
 			reader = statusAPIReader
 		}
@@ -136,7 +137,7 @@ func UpdateMiddlewareStatus(ctx context.Context, cli client.Client, m *v1.Middle
 			return fmt.Errorf("Middleware %s/%s was replaced before its status update", m.Namespace, m.Name)
 		}
 
-		if err := CheckMiddlewareUpgradeOwner(ctx, now); err != nil {
+		if err := apply.CheckMiddlewareUpgradeOwner(ctx, now); err != nil {
 			return err
 		}
 
@@ -171,68 +172,6 @@ func UpdateMiddlewareStatus(ctx context.Context, cli client.Client, m *v1.Middle
 			return fmt.Errorf("update middleware status error: %w", err)
 		}
 		return nil
-	})
-}
-
-// CompleteMiddlewareReconcileResume publishes the accepted record before
-// acknowledging resume. A conflict returns to the pause state machine so it
-// recalculates from the original snapshot and the latest approvals.
-func CompleteMiddlewareReconcileResume(ctx context.Context, cli client.Client, mid *v1.Middleware, snapshotHash string, expectedPolicy v1.ReconcileResumePolicy, overrides *v1.ReconcileOverrides) error {
-	now := &v1.Middleware{}
-	err := ManagedResourceReader(cli).Get(ctx, client.ObjectKeyFromObject(mid), now)
-	if err != nil {
-		return err
-	}
-	if now.UID != mid.UID || now.DeletionTimestamp != nil || now.Generation != mid.Generation || now.Status.ReconcileOverridesSecret != mid.Status.ReconcileOverridesSecret {
-		return fmt.Errorf("middleware changed during reconcile resume")
-	}
-	currentHash := ""
-	if now.Status.ReconcilePause != nil {
-		currentHash = now.Status.ReconcilePause.Hash
-	}
-	if currentHash != snapshotHash {
-		return fmt.Errorf("middleware reconcile pause snapshot changed during resume")
-	}
-	policy, ok := v1.ReconcileResumePolicyFor(now.GetAnnotations())
-	if !ok || policy != expectedPolicy {
-		return fmt.Errorf("middleware reconcile resume policy changed during resume: got %q, want %q", policy, expectedPolicy)
-	}
-
-	if err := publishMiddlewareOverrides(ctx, cli, now, overrides); err != nil {
-		return err
-	}
-	now.Spec.ReconcileOverrides = overrides
-	if now.Annotations == nil {
-		now.Annotations = map[string]string{}
-	}
-	// Keep the policy until the following desired-state apply succeeds. It
-	// is the durable approval that prevents a direct annotation removal from
-	// accidentally replaying stale desired state.
-	delete(now.Annotations, v1.AnnotationSuspendReconcile)
-	return updateOverrideMirror(ctx, cli, now)
-}
-
-// FinalizeMiddlewareReconcileResume consumes a resume policy only after the
-// desired primary CR apply has succeeded. It preserves every other concurrent
-// metadata change.
-func FinalizeMiddlewareReconcileResume(ctx context.Context, cli client.Client, name, namespace, snapshotHash string, expectedPolicy v1.ReconcileResumePolicy) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		now, err := GetMiddleware(ctx, cli, name, namespace)
-		if err != nil {
-			return err
-		}
-		if snapshotHash != "" && (now.Status.ReconcilePause == nil || now.Status.ReconcilePause.Hash != snapshotHash) {
-			return fmt.Errorf("middleware reconcile pause snapshot changed before resume finalization")
-		}
-		policy, ok := v1.ReconcileResumePolicyFor(now.GetAnnotations())
-		if !ok {
-			return fmt.Errorf("middleware reconcile resume policy missing before finalization")
-		}
-		if policy != expectedPolicy {
-			return fmt.Errorf("middleware reconcile resume policy changed before finalization: got %q, want %q", policy, expectedPolicy)
-		}
-		delete(now.Annotations, v1.AnnotationResumePolicy)
-		return cli.Update(ctx, now)
 	})
 }
 

@@ -32,6 +32,7 @@ import (
 	"github.com/harmonycloud/opensaola/pkg/tools"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/status"
@@ -158,7 +159,7 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.Middleware) (r
 			})
 		}
 		m.Status.State = v1.StateUpdating
-		err = k8s.UpdateMiddlewareStatus(k8s.WithMiddlewareUpgrade(ctx, m), cli, m)
+		err = k8s.UpdateMiddlewareStatus(apply.WithMiddlewareUpgrade(ctx, m), cli, m)
 		if err != nil {
 			return err
 		}
@@ -174,7 +175,7 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.Middleware) (r
 				log.FromContext(ctx).Error(retErr, "failed to upgrade Middleware")
 				conditionUpdating.Failed(ctx, retErr.Error(), m.Generation)
 			}
-			if updateErr := k8s.UpdateMiddlewareStatus(k8s.WithMiddlewareUpgrade(ctx, m), cli, m); updateErr != nil {
+			if updateErr := k8s.UpdateMiddlewareStatus(apply.WithMiddlewareUpgrade(ctx, m), cli, m); updateErr != nil {
 				log.FromContext(ctx).Error(updateErr, "failed to update Middleware status during upgrade")
 				if retErr == nil {
 					retErr = updateErr

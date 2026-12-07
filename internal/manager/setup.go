@@ -19,6 +19,7 @@ package manager
 import (
 	"fmt"
 
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/controller"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/k8s/kubeclient"
@@ -39,13 +40,13 @@ func WireRuntimeDependencies(cfg *rest.Config, mgr ctrl.Manager) error {
 	// Set APIReader for status update retries to bypass the informer cache,
 	// preventing stale-cache 409 loops under high concurrency.
 	k8s.SetStatusAPIReader(mgr.GetAPIReader())
-	k8s.ConfigureManagedResources(mgr.GetAPIReader())
-	intentSchemas, err := k8s.NewIntentSchemaResolver(cfg)
+	apply.ConfigureManagedResources(mgr.GetAPIReader())
+	intentSchemas, err := apply.NewIntentSchemaResolver(cfg)
 	if err != nil {
 		return fmt.Errorf("unable to configure resource intent schemas: %w", err)
 	}
-	k8s.ConfigureIntentSchemaArchive(packages.DataNamespace, packages.VisitHistoricalCRDs)
-	k8s.ConfigureResourceIntents(intentSchemas)
+	apply.ConfigureIntentSchemaArchive(packages.DataNamespace, packages.VisitHistoricalCRDs)
+	apply.ConfigureResourceIntents(intentSchemas)
 	if err := mgr.Add(intentSchemas); err != nil {
 		return fmt.Errorf("unable to register OpenAPI schema preload: %w", err)
 	}
@@ -170,7 +171,7 @@ func AddHealthAndBackgroundRunnables(cfg *rest.Config, mgr ctrl.Manager, certWat
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		return fmt.Errorf("unable to set up ready check: %w", err)
 	}
-	if err := mgr.Add(k8s.NewResourceIntentCollector(mgr.GetClient(), mgr.GetAPIReader())); err != nil {
+	if err := mgr.Add(apply.NewResourceIntentCollector(mgr.GetClient(), mgr.GetAPIReader())); err != nil {
 		return fmt.Errorf("unable to add resource intent collector: %w", err)
 	}
 	if err := mgr.Add(NewLeaderBackgroundTasks(mgr.GetClient(), mgr.GetScheme(), cfg)); err != nil {

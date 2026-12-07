@@ -21,7 +21,7 @@ import (
 	"fmt"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/service/customresource"
 	"github.com/harmonycloud/opensaola/internal/service/status"
 	"github.com/harmonycloud/opensaola/internal/service/synchronizer"
@@ -79,7 +79,7 @@ func RebuildMissingPrimaryCustomResource(ctx context.Context, cli client.Client,
 	if err != nil {
 		return false, fmt.Errorf("resolve primary resource for missing-resource recovery: %w", err)
 	}
-	writer := k8s.NewManagedResourceWriter(cli)
+	writer := apply.NewManagedResourceWriter(cli)
 	live := &unstructured.Unstructured{}
 	live.SetGroupVersionKind(*gvk)
 	err = writer.Reader.Get(ctx, client.ObjectKeyFromObject(m), live)

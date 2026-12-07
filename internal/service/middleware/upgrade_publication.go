@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/middlewareaction"
@@ -53,13 +54,13 @@ func selectedUpgradeTarget(mid *v1.Middleware) upgradeTarget {
 }
 
 func patchUpgradeOwner(ctx context.Context, cli client.Client, mid *v1.Middleware, change func(*v1.Middleware)) error {
-	ctx = k8s.WithMiddlewareUpgrade(ctx, mid)
+	ctx = apply.WithMiddlewareUpgrade(ctx, mid)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		live := new(v1.Middleware)
-		if err := k8s.ManagedResourceReader(cli).Get(ctx, client.ObjectKeyFromObject(mid), live); err != nil {
+		if err := apply.ManagedResourceReader(cli).Get(ctx, client.ObjectKeyFromObject(mid), live); err != nil {
 			return err
 		}
-		if err := k8s.CheckMiddlewareUpgradeOwner(ctx, live); err != nil {
+		if err := apply.CheckMiddlewareUpgradeOwner(ctx, live); err != nil {
 			return err
 		}
 		before := live.DeepCopy()
@@ -127,7 +128,7 @@ func publishUpgrade(ctx context.Context, cli client.Client, action consts.Handle
 	if !meta.IsStatusConditionTrue(mid.Status.Conditions, v1.CondTypeChecked) {
 		return fmt.Errorf("Middleware is awaiting validation before publishing the upgrade")
 	}
-	ctx = k8s.WithMiddlewareUpgrade(ctx, mid)
+	ctx = apply.WithMiddlewareUpgrade(ctx, mid)
 	rendered := mid.DeepCopy()
 	// Typed client reads can omit TypeMeta. PreActions validate their input GVK.
 	rendered.SetGroupVersionKind(v1.GroupVersion.WithKind("Middleware"))
@@ -160,7 +161,7 @@ func publishUpgrade(ctx context.Context, cli client.Client, action consts.Handle
 		}); err != nil {
 			return err
 		}
-		ctx = k8s.WithMiddlewareUpgrade(ctx, mid)
+		ctx = apply.WithMiddlewareUpgrade(ctx, mid)
 	}
 	if err := buildCustomResource(ctx, cli, action, rendered); err != nil {
 		return fmt.Errorf("build cr: %w", err)
@@ -175,7 +176,7 @@ func CompleteUpgradePublication(ctx context.Context, cli client.Client, mid *v1.
 	if applied == nil || applied.ObservedGeneration != mid.Generation || applied.Status != metav1.ConditionTrue {
 		return fmt.Errorf("primary resource has not been confirmed for Middleware generation %d", mid.Generation)
 	}
-	ctx = k8s.WithMiddlewareUpgrade(ctx, mid)
+	ctx = apply.WithMiddlewareUpgrade(ctx, mid)
 	// A restart between the status write and acknowledgement still sees the
 	// pending receipt; the managed writer confirms the same desired object.
 	status.GetCondition(ctx, &mid.Status.Conditions, v1.CondTypeUpdating).Success(ctx, mid.Generation)

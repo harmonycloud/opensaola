@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/customresource"
 	"github.com/harmonycloud/opensaola/internal/service/synchronizer"
@@ -445,7 +446,7 @@ func newResourceEventHandlerFuncs(ctx context.Context, cli client.Client, notify
 				return
 			}
 			mid := &v1.Middleware{}
-			err = k8s.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Namespace: cr.GetNamespace(), Name: ref.Name}, mid)
+			err = apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Namespace: cr.GetNamespace(), Name: ref.Name}, mid)
 			if apiErrors.IsNotFound(err) {
 				ReleaseCRWatcher(ctx, cr)
 				synchronizer.StopSyncCustomResource(fmt.Sprintf(synchronizer.SyncCustomResourceStopChanMapKey, cr.GroupVersionKind().String(), cr.GetNamespace(), cr.GetName()))

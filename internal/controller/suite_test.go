@@ -41,7 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	middlewarecnv1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/resource/logger"
 	"github.com/harmonycloud/opensaola/internal/service/watcher"
 	// +kubebuilder:scaffold:imports
@@ -144,20 +144,20 @@ var _ = BeforeSuite(func() {
 	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme.Scheme})
 	Expect(err).NotTo(HaveOccurred())
 	Expect(k8sClient).NotTo(BeNil())
-	resolver, err := k8s.NewIntentSchemaResolver(cfg)
+	resolver, err := apply.NewIntentSchemaResolver(cfg)
 	Expect(err).NotTo(HaveOccurred())
 	// Dynamic watchers outlive individual specs. Install a single direct reader
 	// and schema resolver before they start, as the production manager does.
-	k8s.ConfigureManagedResources(k8sClient)
-	k8s.ConfigureResourceIntents(resolver)
+	apply.ConfigureManagedResources(k8sClient)
+	apply.ConfigureResourceIntents(resolver)
 })
 
 var _ = AfterSuite(func() {
 	By("stopping controller suite observers")
 	stopSuiteWatchers()
 	cancel()
-	k8s.ConfigureManagedResources(nil)
-	k8s.ConfigureResourceIntents(nil)
+	apply.ConfigureManagedResources(nil)
+	apply.ConfigureResourceIntents(nil)
 })
 
 // Stop and join the informer callbacks before resetting the shared clients

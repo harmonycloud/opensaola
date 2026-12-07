@@ -20,33 +20,7 @@ import (
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 )
-
-var testGVK = schema.GroupVersionKind{Group: "test.io", Version: "v1", Kind: "TestResource"}
-
-func newTestCR(name, namespace string, labels, annotations map[string]string) *unstructured.Unstructured {
-	cr := &unstructured.Unstructured{}
-	cr.SetGroupVersionKind(testGVK)
-	cr.SetName(name)
-	cr.SetNamespace(namespace)
-	if labels != nil {
-		cr.SetLabels(labels)
-	}
-	if annotations != nil {
-		cr.SetAnnotations(annotations)
-	}
-	return cr
-}
-
-// TestIsImmutableResource verifies immutable resource detection.
-func TestIsImmutableResource(t *testing.T) {
-	cr := newTestCR("obj1", "ns1", nil, nil)
-	if isImmutableResource(cr) {
-		t.Error("test resource should not be immutable")
-	}
-}
 
 // TestFieldOwnerConstant verifies the FieldOwner constant is set.
 func TestFieldOwnerConstant(t *testing.T) {

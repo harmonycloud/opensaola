@@ -33,6 +33,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/middlewareconfiguration"
@@ -356,7 +357,7 @@ func buildCustomResource(ctx context.Context, cli client.Client, action consts.H
 			log.FromContext(ctx).Error(err, "CustomResource set controller reference error", status.DiagnosticLogValues(err)...)
 			return err
 		}
-		err = k8s.NewManagedResourceWriter(cli).Reconcile(ctx, m, cr, "")
+		err = apply.NewManagedResourceWriter(cli).Reconcile(ctx, m, cr, "")
 		if err != nil {
 			// Stop watching
 			err = status.WrapDiagnostic(err, status.Diagnostic{

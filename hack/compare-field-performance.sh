@@ -30,9 +30,15 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/baseline"
 git archive -o "$tmp/baseline.tar" "$base_sha"
 tar xf "$tmp/baseline.tar" -C "$tmp/baseline"
-probe=internal/k8s/managed_resource_perf_test.go
-cp "$probe" "$tmp/baseline/$probe"
-build() { (cd "$1" && go test -c -tags performance -o "$2" ./internal/k8s); }
+probe_pkg() { [[ -d "$1/internal/apply" ]] && echo internal/apply || echo internal/k8s; }
+base_pkg=$(probe_pkg "$tmp/baseline")
+probe_src=internal/apply/managed_resource_perf_test.go
+if [[ "$base_pkg" == "internal/k8s" ]]; then
+  sed 's/^package apply$/package k8s/' "$probe_src" > "$tmp/baseline/$base_pkg/managed_resource_perf_test.go"
+else
+  cp "$probe_src" "$tmp/baseline/$base_pkg/managed_resource_perf_test.go"
+fi
+build() { (cd "$1" && go test -c -tags performance -o "$2" "./$(probe_pkg "$1")"); }
 build "$tmp/baseline" "$tmp/before"
 build "$repo" "$tmp/after"
 echo "Baseline $base_sha; candidate working tree at $(git rev-parse HEAD); GOMAXPROCS=$GOMAXPROCS"
@@ -43,6 +49,6 @@ for ((pair=1; pair<=pairs; pair++)); do
     source_dir="$repo"
     if [[ "$version" == before ]]; then source_dir="$tmp/baseline"; fi
     echo "Pair $pair/$pairs $version"
-    (cd "$source_dir/internal/k8s" && "$tmp/$version" -test.v -test.run '^TestManagedResourcePerformance$' -test.timeout 8m)
+    (cd "$source_dir/$(probe_pkg "$source_dir")" && "$tmp/$version" -test.v -test.run '^TestManagedResourcePerformance$' -test.timeout 8m)
   done
 done

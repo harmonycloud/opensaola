@@ -1,5 +1,3 @@
-//go:build !envtest && !integration
-
 /*
 Copyright 2026 The OpenSaola Authors.
 

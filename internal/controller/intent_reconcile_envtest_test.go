@@ -22,7 +22,7 @@ import (
 	"encoding/json"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -63,7 +63,7 @@ var _ = Describe("Recorded resource intent controller integration", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(primary), primary)).To(Succeed())
 				Expect(primary.GetResourceVersion()).To(Equal(oldRV))
-				Expect(primary.GetAnnotations()).NotTo(HaveKey(k8s.AnnotationResourceIntent))
+				Expect(primary.GetAnnotations()).NotTo(HaveKey(apply.AnnotationResourceIntent))
 				// A genuine spec change, not an upgrade-time bulk migration, bootstraps B.
 				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(mid), mid)).To(Succeed())
 				mid.Spec.Necessary = runtime.RawExtension{Raw: []byte(`{"intentTest":"bootstrap"}`)}
@@ -72,7 +72,7 @@ var _ = Describe("Recorded resource intent controller integration", func() {
 			_, err = reconcileMiddleware(name, "default")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(primary), primary)).To(Succeed())
-			Expect(primary.GetAnnotations()[k8s.AnnotationResourceIntent]).NotTo(BeEmpty())
+			Expect(primary.GetAnnotations()[apply.AnnotationResourceIntent]).NotTo(BeEmpty())
 			Expect(k8sClient.Patch(ctx, primary, client.RawPatch(types.JSONPatchType, []byte(`[{"op":"add","path":"/spec/template/spec/containers/0/env/-","value":{"name":"EXTERNAL","value":"preserve"}}]`)), client.FieldOwner("manager"))).To(Succeed())
 			containers, _, err := unstructured.NestedSlice(spec, "template", "spec", "containers")
 			Expect(err).NotTo(HaveOccurred())

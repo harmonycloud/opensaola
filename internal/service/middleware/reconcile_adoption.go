@@ -25,7 +25,7 @@ import (
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/service/customresource"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -36,11 +36,11 @@ import (
 )
 
 var (
-	ErrReconcilePauseSnapshotInvalid  = k8s.ErrReconcilePauseSnapshotInvalid
+	ErrReconcilePauseSnapshotInvalid  = apply.ErrReconcilePauseSnapshotInvalid
 	ErrReconcilePauseResourceMissing  = errors.New("paused primary custom resource is missing")
 	ErrReconcilePauseResourceChanged  = errors.New("paused primary custom resource identity changed")
 	ErrReconcileOverrideTargetChanged = errors.New("reconcile override target changed")
-	ErrReconcilePauseLiveSpecChanged  = k8s.ErrObservedSpecChanged
+	ErrReconcilePauseLiveSpecChanged  = apply.ErrObservedSpecChanged
 )
 
 // PausedPrimaryCustomResourceAdoption holds changes observed during a pause.
@@ -68,14 +68,14 @@ func BuildReconcilePauseSnapshot(ctx context.Context, cli client.Client, m *v1.M
 		}
 		return nil, fmt.Errorf("get primary custom resource: %w", err)
 	}
-	return k8s.NewManagedResourceWriter(cli).PrepareReconcilePauseSnapshot(ctx, m, live)
+	return apply.NewManagedResourceWriter(cli).PrepareReconcilePauseSnapshot(ctx, m, live)
 }
 
 // AdoptPausedPrimaryCustomResource compares actual specs before and after the
 // pause, then applies only that delta to current desired state. The complete
 // patch relative to the base render retains previous effective overrides.
 func AdoptPausedPrimaryCustomResource(ctx context.Context, cli client.Client, m *v1.Middleware, snapshot *v1.ReconcilePauseStatus) (*PausedPrimaryCustomResourceAdoption, error) {
-	data, err := k8s.NewManagedResourceWriter(cli).LoadReconcilePauseSnapshot(ctx, m, snapshot)
+	data, err := apply.NewManagedResourceWriter(cli).LoadReconcilePauseSnapshot(ctx, m, snapshot)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +122,7 @@ func AdoptPausedPrimaryCustomResource(ctx context.Context, cli client.Client, m 
 	}
 
 	from := schema.GroupVersionKind{Group: snapshot.GVK.Group, Version: snapshot.GVK.Version, Kind: snapshot.GVK.Kind}
-	if err := k8s.NewManagedResourceWriter(cli).VerifyVersionedSpecs(ctx, m, live, from, data.SchemaHash, base, actual); err != nil {
+	if err := apply.NewManagedResourceWriter(cli).VerifyVersionedSpecs(ctx, m, live, from, data.SchemaHash, base, actual); err != nil {
 		return nil, err
 	}
 
@@ -133,7 +133,7 @@ func AdoptPausedPrimaryCustomResource(ctx context.Context, cli client.Client, m 
 		before.Object["spec"] = base
 		after := current.DeepCopy()
 		after.Object["spec"] = actual
-		adopted, err := k8s.NewManagedResourceWriter(cli).AdoptObservedSpecChanges(ctx, before, after, current)
+		adopted, err := apply.NewManagedResourceWriter(cli).AdoptObservedSpecChanges(ctx, before, after, current)
 		if err != nil {
 			return nil, err
 		}
@@ -158,7 +158,7 @@ func AdoptPausedPrimaryCustomResource(ctx context.Context, cli client.Client, m 
 	if err != nil {
 		return nil, fmt.Errorf("create reconcile override patch: %w", err)
 	}
-	observedHash := k8s.ObservedSpecHash(snapshot.GVK.Version, live.GroupVersionKind(), actualRaw)
+	observedHash := apply.ObservedSpecHash(snapshot.GVK.Version, live.GroupVersionKind(), actualRaw)
 	if string(patch) == "{}" {
 		return &PausedPrimaryCustomResourceAdoption{LiveSpecHash: observedHash}, nil
 	}
@@ -197,7 +197,7 @@ func ApplyReconcileOverrides(ctx context.Context, cli client.Client, m *v1.Middl
 	if m == nil {
 		return nil
 	}
-	overrides, err := k8s.MiddlewareReconcileOverrides(ctx, cli, m)
+	overrides, err := apply.MiddlewareReconcileOverrides(ctx, cli, m)
 	if err != nil || overrides == nil || len(overrides.SpecPatch.Raw) == 0 {
 		return err
 	}
@@ -218,7 +218,7 @@ func ApplyReconcileOverrides(ctx context.Context, cli client.Client, m *v1.Middl
 		if err != nil {
 			return fmt.Errorf("read override target: %w", err)
 		}
-		if err := k8s.NewManagedResourceWriter(cli).VerifyVersionedSpecs(ctx, m, live, from, "", base, patch); err != nil {
+		if err := apply.NewManagedResourceWriter(cli).VerifyVersionedSpecs(ctx, m, live, from, "", base, patch); err != nil {
 			return fmt.Errorf("%w: %w", ErrReconcileOverrideTargetChanged, err)
 		}
 		cr.SetUID(live.GetUID()) // fence the identity checked here on subsequent writer retries
@@ -227,7 +227,7 @@ func ApplyReconcileOverrides(ctx context.Context, cli client.Client, m *v1.Middl
 	if err != nil {
 		return err
 	}
-	effective, err := k8s.NewManagedResourceWriter(cli).ReconcileOverridePatch(ctx, cr.GroupVersionKind(), base, currentSpec, patch)
+	effective, err := apply.NewManagedResourceWriter(cli).ReconcileOverridePatch(ctx, cr.GroupVersionKind(), base, currentSpec, patch)
 	if err != nil {
 		return fmt.Errorf("resolve reconcile override patch: %w", err)
 	}
@@ -319,7 +319,7 @@ func decodeSpec(raw []byte) (map[string]any, error) {
 // ValidateReconcilePauseSnapshot checks the immutable Secret through the direct
 // reader. Missing or legacy inline baselines never cause a new capture at resume.
 func ValidateReconcilePauseSnapshot(ctx context.Context, cli client.Client, m *v1.Middleware, snapshot *v1.ReconcilePauseStatus) error {
-	_, err := k8s.NewManagedResourceWriter(cli).LoadReconcilePauseSnapshot(ctx, m, snapshot)
+	_, err := apply.NewManagedResourceWriter(cli).LoadReconcilePauseSnapshot(ctx, m, snapshot)
 	return err
 }
 
@@ -387,13 +387,13 @@ func pausedPrimarySpecMatches(ctx context.Context, cli client.Client, snapshot *
 	if err != nil {
 		return false, fmt.Errorf("read primary custom resource before resume apply: %w", err)
 	}
-	return k8s.ObservedSpecHash(snapshot.GVK.Version, gvk, raw) == snapshot.AdoptedLiveSpecHash, nil
+	return apply.ObservedSpecHash(snapshot.GVK.Version, gvk, raw) == snapshot.AdoptedLiveSpecHash, nil
 }
 
 func readPausePrimary(ctx context.Context, cli client.Client, name, namespace string, gvk schema.GroupVersionKind) (*unstructured.Unstructured, error) {
 	live := &unstructured.Unstructured{}
 	live.SetGroupVersionKind(gvk)
-	err := k8s.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, live)
+	err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, live)
 	return live, err
 }
 

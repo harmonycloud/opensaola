@@ -25,7 +25,7 @@ import (
 	"time"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/service/middleware"
 	"github.com/harmonycloud/opensaola/internal/service/middlewareaction"
 	"github.com/harmonycloud/opensaola/internal/service/watcher"
@@ -61,9 +61,9 @@ type rebuildFixture struct {
 
 func newRebuildFixture(t *testing.T) *rebuildFixture {
 	t.Helper()
-	k8s.ConfigureManagedResources(nil)
-	k8s.ConfigureResourceIntents(controllerPauseTestSchemas{})
-	t.Cleanup(func() { k8s.ConfigureManagedResources(nil); k8s.ConfigureResourceIntents(nil) })
+	apply.ConfigureManagedResources(nil)
+	apply.ConfigureResourceIntents(controllerPauseTestSchemas{})
+	t.Cleanup(func() { apply.ConfigureManagedResources(nil); apply.ConfigureResourceIntents(nil) })
 	scheme := runtime.NewScheme()
 	if err := v1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
@@ -373,7 +373,7 @@ func TestHealthyPrimaryReadRetrySkipsUnsafePreActions(t *testing.T) {
 	if err := f.cli.Create(f.ctx, action); err != nil {
 		t.Fatal(err)
 	}
-	k8s.ConfigureManagedResources(&transientPrimaryReader{Reader: f.cli})
+	apply.ConfigureManagedResources(&transientPrimaryReader{Reader: f.cli})
 	if _, err := f.reconcile(t); err == nil || !strings.Contains(err.Error(), "temporary primary read failure") {
 		t.Fatalf("observation error = %v", err)
 	}

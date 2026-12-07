@@ -26,6 +26,7 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/concurrency"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
@@ -128,7 +129,7 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err := migrateConfigurationReferences(ctx, r.Client, r.Recorder, mid); err != nil {
 		defer retryConfigurationMigration(&result, &retErr)
 	}
-	if err := k8s.SyncMiddlewareReconcileOverrides(ctx, r.Client, mid); err != nil {
+	if err := apply.SyncMiddlewareReconcileOverrides(ctx, r.Client, mid); err != nil {
 		r.Recorder.Event(mid, "Warning", "ReconcileOverridesUnavailable", err.Error())
 		return ctrl.Result{}, err
 	}
@@ -187,7 +188,7 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 		statusCtx := ctx
 		if trackUpgrade {
-			statusCtx = k8s.WithMiddlewareUpgrade(ctx, mid)
+			statusCtx = apply.WithMiddlewareUpgrade(ctx, mid)
 		}
 		statusErr := k8s.UpdateMiddlewareStatus(statusCtx, r.Client, mid)
 		if statusErr != nil {
@@ -205,7 +206,7 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	checkCtx := ctx
 	if trackUpgrade {
-		checkCtx = k8s.WithMiddlewareUpgrade(ctx, mid)
+		checkCtx = apply.WithMiddlewareUpgrade(ctx, mid)
 	}
 	if err = middleware.Check(checkCtx, r.Client, mid); err != nil {
 		r.Recorder.Event(mid, "Warning", "ValidationFailed", err.Error())
@@ -232,7 +233,7 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	pendingUpgrade := mid.Annotations[v1.AnnotationPendingUpgrade] != ""
 	trackUpgrade = trackUpgrade || pendingUpgrade
-	ctx = k8s.WithResourceIntentEvents(ctx, r.Recorder)
+	ctx = apply.WithResourceIntentEvents(ctx, r.Recorder)
 	needsPublication := observedGeneration == 0 || mid.Generation > observedGeneration || pendingUpgrade ||
 		wasReconcilePaused || mid.Status.PendingConfigurationWrite != nil || needsFieldTopologyRetry(mid.Status.Conditions, mid.Generation, true)
 	if !needsPublication {

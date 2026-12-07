@@ -25,7 +25,7 @@ import (
 	"fmt"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
@@ -62,12 +62,12 @@ var _ = Describe("Persistent MID overrides", func() {
 			}}}
 		Expect(k8sClient.Create(ctx, mid)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, mid) })
-		Expect(k8s.SyncMiddlewareReconcileOverrides(ctx, k8sClient, mid)).To(Succeed())
+		Expect(apply.SyncMiddlewareReconcileOverrides(ctx, k8sClient, mid)).To(Succeed())
 		ref := mid.Status.ReconcileOverridesSecret
 		Expect(ref).NotTo(BeEmpty())
 		mid.Spec.ReconcileOverrides = nil
 		Expect(k8sClient.Update(ctx, mid)).To(Succeed())
-		Expect(k8s.SyncMiddlewareReconcileOverrides(ctx, k8sClient, mid)).To(Succeed())
+		Expect(apply.SyncMiddlewareReconcileOverrides(ctx, k8sClient, mid)).To(Succeed())
 		reloaded := &v1.Middleware{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(mid), reloaded)).To(Succeed())
 		Expect(reloaded.Status.ReconcileOverridesSecret).To(Equal(ref))

@@ -25,6 +25,7 @@ import (
 // Permission defines the RBAC permission for a service account.
 type Permission struct {
 	// ServiceAccountName is the name of the service account to bind these RBAC rules to.
+	// +kubebuilder:validation:MinLength=1
 	ServiceAccountName string `json:"serviceAccountName,omitempty"`
 	// Rules is the list of RBAC policy rules to apply to the service account.
 	Rules []rbacv1.PolicyRule `json:"rules,omitempty"`
@@ -41,6 +42,7 @@ type OperatorBaseline struct {
 // Configuration defines a named configuration with raw values.
 type Configuration struct {
 	// Name is the unique name identifying this configuration entry.
+	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name,omitempty"`
 	// Values holds configuration values as raw JSON, rendered from CUE/Go templates.
 	// The structure depends on the Configuration name and target resource type.
@@ -80,6 +82,7 @@ type RenderedConfigurationResource struct {
 	// Valid values are delete and orphan; without an explicit policy, PVC and PV
 	// resources default to orphan while all other resource types default to delete.
 	// CustomResourceDefinitions always resolve to orphan.
+	// +kubebuilder:validation:Enum=delete;orphan
 	DisablePolicy string `json:"disablePolicy,omitempty"`
 }
 
@@ -87,6 +90,7 @@ type RenderedConfigurationResource struct {
 // It carries no rendered values and grants no deletion authority on its own.
 type PendingConfigurationWrite struct {
 	// ID identifies this attempt on the rendered object's metadata.
+	// +kubebuilder:validation:MinLength=1
 	ID string `json:"id"`
 	// Resource records the identity and cleanup policy to confirm after publication.
 	Resource RenderedConfigurationResource `json:"resource"`
@@ -96,6 +100,7 @@ type PendingConfigurationWrite struct {
 
 // PermissionScope defines the scope of a permission.
 // Valid values: Unknown, Cluster, Namespace.
+// +kubebuilder:validation:Enum=Unknown;Cluster;Namespace
 type PermissionScope string
 
 const (
@@ -109,6 +114,7 @@ const (
 
 // State represents the current state of a resource.
 // Valid values: Available, Unavailable, Updating.
+// +kubebuilder:validation:Enum=Available;Unavailable;Updating
 type State string
 
 const (
@@ -264,8 +270,9 @@ type Globe struct {
 	Repository string `json:"repository,omitempty"`
 }
 
-// BaselineType indicates whether an action is a pre-action or a normal action.
-// Valid values: PreAction, NormalAction.
+// BaselineType indicates whether an action is a pre-action, normal action, or operational action.
+// Valid values: PreAction, NormalAction, OpsAction.
+// +kubebuilder:validation:Enum=PreAction;NormalAction;OpsAction
 type BaselineType string
 
 const (
@@ -273,11 +280,14 @@ const (
 	WorkflowPreAction BaselineType = "PreAction"
 	// WorkflowNormalAction indicates the action runs as part of the normal workflow.
 	WorkflowNormalAction BaselineType = "NormalAction"
+	// WorkflowOpsAction indicates an operational day-2 action (e.g., restart, failover, migrate).
+	WorkflowOpsAction BaselineType = "OpsAction"
 )
 
 // PreAction defines a pre-action to execute before the main reconciliation workflow.
 type PreAction struct {
 	// Name is the name of the MiddlewareActionBaseline to execute.
+	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name,omitempty"`
 	// Fixed indicates whether this pre-action uses fixed parameters that cannot be overridden.
 	Fixed bool `json:"fixed,omitempty"`

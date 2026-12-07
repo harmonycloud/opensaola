@@ -24,8 +24,8 @@ import (
 // MiddlewareActionBaselineSpec defines the desired state of MiddlewareActionBaseline.
 // It serves as the cluster-scoped template that defines execution steps for MiddlewareAction instances.
 type MiddlewareActionBaselineSpec struct {
-	// BaselineType indicates whether this baseline is a pre-action or normal action.
-	// Valid values: PreAction, NormalAction.
+	// BaselineType indicates whether this baseline is a pre-action, normal action, or operational action.
+	// Valid values: PreAction, NormalAction, OpsAction.
 	BaselineType BaselineType `json:"baselineType"`
 	// ActionType is the type identifier for this action (e.g., "backup", "restore", "healthcheck").
 	ActionType string `json:"actionType"`
@@ -40,8 +40,10 @@ type MiddlewareActionBaselineSpec struct {
 // Step defines a single execution step within a MiddlewareActionBaseline.
 type Step struct {
 	// Name is the unique name identifying this step within the action.
+	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
 	// Type is the optional step type classifier for conditional logic.
+	// +kubebuilder:validation:Enum=KubectlGet;KubectlExec;KubectlEdit
 	Type string `json:"type,omitempty"`
 	// Output defines how the step's output is handled and exposed.
 	Output Output `json:"output,omitempty"`
@@ -58,6 +60,7 @@ type Output struct {
 	// Expose indicates whether the step output should be exposed to the parent MiddlewareAction status.
 	Expose bool `json:"expose,omitempty"`
 	// Type is the format type of the output (e.g., for serialization or display).
+	// +kubebuilder:validation:Enum=json;yaml;string;text
 	Type string `json:"type,omitempty"`
 }
 
@@ -83,6 +86,7 @@ type Http struct {
 type MiddlewareActionBaselineStatus struct {
 	// The generation observed by the deployment controller.
 	// +optional
+	// +kubebuilder:validation:Minimum=0
 	ObservedGeneration int64 `json:"observedGeneration,omitempty" protobuf:"varint,1,opt,name=observedGeneration"`
 
 	// Conditions represent the latest available observations of the baseline's current state.

@@ -68,6 +68,7 @@ spec:
                     name:
                       description: Name is the unique name identifying this configuration
                         entry.
+                      minLength: 1
                       type: string
                     values:
                       description: |-
@@ -125,6 +126,10 @@ spec:
               permissionScope:
                 description: PermissionScope defines whether RBAC resources are created
                   at Cluster or Namespace scope.
+                enum:
+                - Unknown
+                - Cluster
+                - Namespace
                 type: string
               permissions:
                 description: Permissions is the list of default RBAC permission definitions
@@ -188,6 +193,7 @@ spec:
                     serviceAccountName:
                       description: ServiceAccountName is the name of the service account
                         to bind these RBAC rules to.
+                      minLength: 1
                       type: string
                   type: object
                 type: array
@@ -209,6 +215,7 @@ spec:
                     name:
                       description: Name is the name of the MiddlewareActionBaseline
                         to execute.
+                      minLength: 1
                       type: string
                     parameters:
                       description: |-
@@ -285,10 +292,15 @@ spec:
               observedGeneration:
                 description: The generation observed by the deployment controller.
                 format: int64
+                minimum: 0
                 type: integer
               state:
                 description: 'State is the high-level state of the baseline. Valid
                   values: Available, Unavailable, Updating.'
+                enum:
+                - Available
+                - Unavailable
+                - Updating
                 type: string
             type: object
         type: object

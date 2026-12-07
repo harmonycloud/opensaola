@@ -170,10 +170,15 @@ spec:
               observedGeneration:
                 description: The generation observed by the deployment controller.
                 format: int64
+                minimum: 0
                 type: integer
               state:
                 description: 'State is the high-level state of the package. Valid
                   values: Available, Unavailable, Updating.'
+                enum:
+                - Available
+                - Unavailable
+                - Updating
                 type: string
             type: object
         type: object

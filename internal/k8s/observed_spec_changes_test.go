@@ -74,7 +74,13 @@ func TestReconcileOverridePatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b, p, c := intentTestObject(t, tc.base), intentTestObject(t, tc.patch), intentTestObject(t, tc.current)
-			got, err := w.ReconcileOverridePatch(t.Context(), c.GroupVersionKind(), b.Object["spec"].(map[string]any), c.Object["spec"].(map[string]any), p.Object["spec"].(map[string]any))
+			bSpec, okB := b.Object["spec"].(map[string]any)
+			cSpec, okC := c.Object["spec"].(map[string]any)
+			pSpec, okP := p.Object["spec"].(map[string]any)
+			if !okB || !okC || !okP {
+				t.Fatalf("expected spec maps, got %T / %T / %T", b.Object["spec"], c.Object["spec"], p.Object["spec"])
+			}
+			got, err := w.ReconcileOverridePatch(t.Context(), c.GroupVersionKind(), bSpec, cSpec, pSpec)
 			if err != nil {
 				t.Fatal(err)
 			}

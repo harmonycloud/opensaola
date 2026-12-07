@@ -24,7 +24,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -38,11 +37,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
 type packageSwitchFixture struct {
@@ -150,27 +147,10 @@ func (f *packageSwitchFixture) assertSwitched() {
 }
 
 func TestPackageSwitchAPI(t *testing.T) {
-	env := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("..", "..", "..", "config", "crd", "bases")}, ErrorIfCRDPathMissing: true}
-	cfg, err := env.Start()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
-			t.Error(err)
-		}
-	})
-	cfg.QPS, cfg.Burst = 200, 400
-	scheme := runtime.NewScheme()
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	if err := v1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
+	shared := getSharedPackageEnv(t)
 	newClient := func(t *testing.T) client.WithWatch {
 		t.Helper()
-		c, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
+		c, err := client.NewWithWatch(shared.Config, client.Options{Scheme: shared.Scheme})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -178,8 +158,11 @@ func TestPackageSwitchAPI(t *testing.T) {
 	}
 	oldNamespace := packages.DataNamespace
 	packages.SetDataNamespace("default")
-	t.Cleanup(func() { packages.SetDataNamespace(oldNamespace) })
 	cli := newClient(t)
+	t.Cleanup(func() {
+		cleanupPackageEnvtestArtifacts(t, cli)
+		packages.SetDataNamespace(oldNamespace)
+	})
 	t.Run("concurrent candidate packages", func(t *testing.T) { checkConcurrentPackageSwitch(t, cli) })
 	t.Run("corrupt archive is reported without retiring A", func(t *testing.T) {
 		f := newPackageSwitchFixture(t, cli, "switch-archive", false)

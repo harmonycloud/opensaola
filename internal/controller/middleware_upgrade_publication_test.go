@@ -146,7 +146,11 @@ func TestUpgradeAcknowledgementCanBeRetriedOrSuperseded(t *testing.T) {
 			f := newRebuildFixture(t)
 			calls := requestSameBaselineUpgrade(t, f)
 			once := true
-			f.r.Client = interceptor.NewClient(f.cli.(client.WithWatch), interceptor.Funcs{
+			watchCli, ok := f.cli.(client.WithWatch)
+			if !ok {
+				t.Fatalf("expected client.WithWatch, got %T", f.cli)
+			}
+			f.r.Client = interceptor.NewClient(watchCli, interceptor.Funcs{
 				Patch: func(ctx context.Context, next client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
 					if _, ok := obj.(*v1.Middleware); ok && once {
 						data, err := p.Data(obj)
@@ -280,7 +284,11 @@ func TestUpgradeRecoversCommittedPrimaryWithLostResponse(t *testing.T) {
 	f := newRebuildFixture(t)
 	calls := requestSameBaselineUpgrade(t, f)
 	writes := 0
-	f.r.Client = interceptor.NewClient(f.cli.(client.WithWatch), interceptor.Funcs{
+	watchCli, ok := f.cli.(client.WithWatch)
+	if !ok {
+		t.Fatalf("expected client.WithWatch, got %T", f.cli)
+	}
+	f.r.Client = interceptor.NewClient(watchCli, interceptor.Funcs{
 		Patch: func(ctx context.Context, next client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
 			if obj.GetObjectKind().GroupVersionKind() == f.primary.GroupVersionKind() && len((&client.PatchOptions{}).ApplyOptions(opts).DryRun) == 0 {
 				data, err := p.Data(obj)
@@ -325,7 +333,11 @@ func TestUpgradeCommandReceiptSurvivesRestart(t *testing.T) {
 			f := newRebuildFixture(t)
 			calls := requestSameBaselineUpgrade(t, f)
 			failed := false
-			f.r.Client = interceptor.NewClient(f.cli.(client.WithWatch), interceptor.Funcs{
+			watchCli, ok := f.cli.(client.WithWatch)
+			if !ok {
+				t.Fatalf("expected client.WithWatch, got %T", f.cli)
+			}
+			f.r.Client = interceptor.NewClient(watchCli, interceptor.Funcs{
 				Update: func(ctx context.Context, next client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 					secret, ok := obj.(*corev1.Secret)
 					if ok && !failed && secret.Type == "middleware.cn/upgrade-pre-actions" && len(secret.Data["running"]) == 0 {

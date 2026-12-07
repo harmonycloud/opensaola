@@ -1,5 +1,7 @@
 # OpenSaola Testing Guide
 
+Use `make test-middleware-lifecycle` for Redis, PostgreSQL, MySQL, Kafka and Nacos. The [package-by-workflow matrix](middleware-lifecycle_zh.md) lists the package revisions, prerequisites, protocol checks, supported recovery and cleanup assertions.
+
 > Chinese version: [testing-guide_zh.md](testing-guide_zh.md)
 
 This guide covers how to run every level of tests in the OpenSaola project, from fast unit tests to full end-to-end validation on a Kind cluster.
@@ -11,7 +13,7 @@ This guide covers how to run every level of tests in the OpenSaola project, from
 | PR | `bash scripts/test_all_gates.sh pr` | Units, race, lint, envtest, build, Helm, controller smoke, Redis fields and catalog retention |
 | Release | `make test-release` | PR checks with race-enabled envtest, an in-place Helm upgrade, six original-package cases and active fuzzing |
 | Performance | `make test-performance` | Go benchmarks and alternating baseline/candidate field writes against fresh API servers |
-| Full | `make test-full` | Release and performance, sequentially |
+| Full | `make test-full` | Release, five-package lifecycles and performance, sequentially |
 
 Run from the repository root with Go, Python 3, Docker, Kind, kubectl and Helm. Point `MIDDLEWARE_FIXTURES` to the [original-package fixtures](middleware-matrix.md) for release runs. Every attempt writes a fresh directory under `TEST_REPORT_DIR` (default: system temp) containing a per-gate log and `summary.tsv`. Direct script exit codes are 0 for all passed, 1 if any gate failed and 77 if blocked with no other failures. Make reports its own nonzero exit code; consult the summary for individual results.
 
@@ -27,10 +29,12 @@ For topology-specific checks (MinIO node loss and dual storage classes, ZooKeepe
 
 | Tier | Command | Scope | Dependencies |
 |------|---------|-------|--------------|
-| Unit | `make test` | Default tests, including controller units, excluding cluster E2E | None |
-| Race | `make test-race` | Same as unit, with race detector | None |
-| Envtest | `make test-envtest` | Controller integration tests | envtest binaries |
-| E2E | `make test-e2e-smoke` | Manager deployment on Kind | Kind cluster + Docker |
+| L1 Unit | `make test` | Default tests (with kubeconfig isolation, predicates, synctest virtual clock) and coverage floor check | None |
+| L1 Race | `make test-race` | Same as unit, with `-race` detector | None |
+| L2 Envtest | `make test-envtest` | API server integration tests (supports `ENVTEST_FLAGS="-race"`, real Manager wiring & historical behavior receipts) | envtest binaries |
+| L3 Local Kind Core | `make test-kind-core` | Single Kind cluster running production Helm Chart (CRD hook, LeaderElection, dataNamespace, Redis + Configuration pause/adopt) | Kind + Docker + Helm |
+| L3 E2E Smoke | `make test-e2e-smoke` | Basic manager deployment on Kind | Kind cluster + Docker |
+| L4 Full Packages | `make test-middleware-lifecycle` / `make test-release` | Five real middleware package lifecycles and full release gates | Kind + package fixtures |
 | Bench | `make bench` | Performance benchmarks | None |
 
 ## Running Unit Tests
@@ -81,9 +85,33 @@ make undeploy
 make uninstall
 ```
 
-## Isolated Kind clusters
+## Isolated and Reusable Local Kind Clusters
 
-`make test-e2e-smoke`, `make test-e2e`, and `scripts/e2e-full-test.sh` run the controller smoke suite in a new local Kind cluster with a private kubeconfig. The runner cleans up its cluster on exit.
+`make test-e2e-smoke`, `make test-e2e`, `make test-kind-core`, and `make test-fields-redis` all use `hack/with-test-kind.sh` with a private temporary `KUBECONFIG` so your active kubectl context is never modified:
+
+- **Default disposable mode (CI recommended)**: creates a fresh cluster and deletes it on exit.
+- **Reusable local dev mode**: set `KIND_REUSE=1` to reuse an `opensaola-*` dev cluster (default `opensaola-dev-test`):
+
+```bash
+# Prepare and reuse a persistent local Kind dev cluster
+make kind-dev-up
+KIND_REUSE=1 make test-kind-core
+KIND_REUSE=1 make test-fields-redis
+
+# Optional local registry mirrors / certs.d host directory
+KIND_REUSE=1 KIND_CERTS_DIR="$HOME/.config/containerd/certs.d" make test-kind-core
+
+# Clean up the reusable dev cluster when finished
+make kind-dev-down
+```
+
+## Writing Unit Tests and Envtest Suites
+
+- Reuse [internal/testutil](../internal/testutil) when adding tests:
+  - Call `testutil.IsolateKubeconfig()` in `TestMain` so unit tests never accidentally connect to `~/.kube/config`;
+  - Use `testutil.CaptureGoroutines()` and `testutil.VerifyNoGoroutineLeaks(t, before)` for goroutine lifecycle tests;
+  - Prefer Go's `testing/synctest` instead of real `time.Sleep`;
+  - Share envtest instances lazily per package via `testutil.StartEnvtest` for read-only CRD tests, keeping tests that dynamically mutate the same CRD/OpenAPI schema isolated.
 
 ## Code Coverage
 

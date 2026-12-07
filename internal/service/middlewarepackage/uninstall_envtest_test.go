@@ -21,7 +21,6 @@ package middlewarepackage
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -31,38 +30,23 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
 func TestUninstallPackageOwnershipAPI(t *testing.T) {
-	env := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("..", "..", "..", "config", "crd", "bases")}, ErrorIfCRDPathMissing: true}
-	cfg, err := env.Start()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
-			t.Error(err)
-		}
-	})
-	scheme := runtime.NewScheme()
-	if err := v1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	cli, err := client.New(cfg, client.Options{Scheme: scheme})
+	env := getSharedPackageEnv(t)
+	cli, err := client.New(env.Config, client.Options{Scheme: env.Scheme})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
 	previousNamespace := packages.DataNamespace
 	packages.SetDataNamespace("default")
-	t.Cleanup(func() { packages.SetDataNamespace(previousNamespace) })
+	t.Cleanup(func() {
+		cleanupPackageEnvtestArtifacts(t, cli)
+		packages.SetDataNamespace(previousNamespace)
+	})
 
 	// Both package archives define the same four cluster-scoped names.
 	definitions := []struct {

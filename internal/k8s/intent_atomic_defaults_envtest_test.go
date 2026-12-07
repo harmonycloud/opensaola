@@ -32,6 +32,7 @@ import (
 )
 
 func testVersionedAtomicDefaults(t *testing.T, ctx context.Context, cli client.Client, resolver IntentSchemaResolver, namespace string) {
+	t.Helper()
 	const binding = `apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata: {name: atomic-subject}

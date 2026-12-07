@@ -178,6 +178,7 @@ func TestDeclaredCRDNativeOmitEmpty(t *testing.T) {
 }
 
 func declaredPodObject(t *testing.T, body string) *unstructured.Unstructured {
+	t.Helper()
 	object := intentTestObject(t, body)
 	object.SetAPIVersion("v1")
 	object.SetKind("Pod")

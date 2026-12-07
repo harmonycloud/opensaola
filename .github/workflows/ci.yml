@@ -64,7 +64,7 @@ jobs:
       - name: Setup envtest binaries
         run: make setup-envtest
       - name: Run API server integration tests
-        run: make test-envtest
+        run: make test-envtest ENVTEST_FLAGS="-race"
 
   build:
     name: Build

@@ -11,7 +11,7 @@
 | 日常开发 | `bash scripts/test_all_gates.sh pr` | 默认 Go 测试与竞态、lint、envtest、构建、Helm、本地 Kind 控制器冒烟、Redis 字段与数据、目录命名空间保留 |
 | 候选封板 | `make test-release` | 上述检查，envtest 同时开启竞态，再执行真实 Helm 存量升级、六组原包样例和两个主动 fuzz 目标 |
 | 性能对照 | `make test-performance` | Go 基准及上一正式版与当前工作树在本机交替执行的 API 写入对照 |
-| 全量 | `make test-full` | 封板与性能两组，顺序执行 |
+| 全量 | `make test-full` | 依次执行封板检查、五种中间件生命周期和性能对照 |
 
 从仓库根目录执行。准备 Go、Python 3、Docker、Kind、kubectl 与 Helm。发布前设置 `MIDDLEWARE_FIXTURES` 为[原包样例目录](middleware-matrix.md)，并准备各包的镜像、依赖和 CLI。每轮都会在 `TEST_REPORT_DIR`（默认系统临时目录）下新建报告目录，每项保留日志和 `summary.tsv` 记录。直接运行脚本时，退出码 0 表示全部通过，1 表示有失败，77 表示存在阻塞且其余项目通过。使用 make 时，查看原始阶段退出码请读汇总表。重跑会生成另一份报告。
 
@@ -25,12 +25,16 @@ MinIO 降员与双存储类、ZooKeeper 选主和重启 Action、Kafka 严格 AC
 
 ## 测试层级概览
 
+用 `make test-middleware-lifecycle` 单独验证 Redis、PG、MySQL、Kafka 和 Nacos 的完整用户流程。版本、前置条件、退出码和阶段断言见[五种中间件的生命周期回归](middleware-lifecycle_zh.md)。
+
 | 层级 | 命令 | 范围 | 依赖 |
 |------|------|------|------|
-| 单元测试 | `make test` | 包含普通 controller 测试，排除集群 E2E | 无 |
-| 竞态检测 | `make test-race` | 同单元测试，启用 race detector | 无 |
-| Envtest | `make test-envtest` | Controller 集成测试 | envtest 二进制文件 |
-| E2E | `make test-e2e-smoke` | 在 Kind 上部署 Manager 并测试 | Kind 集群 + Docker |
+| L1 单元测试 | `make test` | 默认标签单测（含 `internal/testutil` 隔离、controller predicate、synctest 虚拟时钟），自动检查覆盖率底线 | 无 |
+| L1 竞态检测 | `make test-race` | 同单元测试，启用 `-race` 竞态检测 | 无 |
+| L2 Envtest 集成 | `make test-envtest` | API Server 集成测试（支持 `ENVTEST_FLAGS="-race"` 与真实 Manager 装配验证 + 历史行为回执校验） | envtest 二进制文件 |
+| L3 本地 Kind 核心闭环 | `make test-kind-core` | 单 Kind 集群以生产 Helm Chart 部署 Manager 并验证 CRD hook、LeaderElection、dataNamespace、Redis + Configuration 暂停恢复 | Kind + Docker + Helm |
+| L3 控制器冒烟 E2E | `make test-e2e-smoke` | Kind 上基础部署测试 | Kind + Docker |
+| L4 完整包回归与发布 | `make test-middleware-lifecycle` / `make test-release` | 真实五种中间件包全生命周期及发布门禁（含原包矩阵、Helm 升级与 fuzz） | Kind + 包产物与镜像 |
 | 基准测试 | `make bench` | 性能基准测试 | 无 |
 
 ## 运行单元测试
@@ -81,9 +85,33 @@ make undeploy
 make uninstall
 ```
 
-## 专属 Kind 集群
+## 专属与复用本地 Kind 集群
 
-`make test-e2e-smoke`、`make test-e2e` 和 `scripts/e2e-full-test.sh` 都在新建的本地 Kind 集群运行控制器冒烟测试。每轮使用独立 kubeconfig，结束后删除本轮集群。无需切换 kubectl 上下文或手动建群。
+`make test-e2e-smoke`、`make test-e2e`、`make test-kind-core` 与 `make test-fields-redis` 均通过 `hack/with-test-kind.sh` 统一管理私有临时 `KUBECONFIG`，不会改动调用者当前的 kubectl 上下文：
+
+- **默认隔离模式（推荐 CI）**：每次新建一次性 Kind 集群并在退出时自动销毁。
+- **本地开发复用模式（秒级复测）**：设置 `KIND_REUSE=1` 复用专属开发集群（默认 `opensaola-dev-test`，仅接受 `opensaola-*` 前缀，避免误连其他集群）：
+
+```bash
+# 准备并复用持久化的本地 Kind 开发集群
+make kind-dev-up
+KIND_REUSE=1 make test-kind-core
+KIND_REUSE=1 make test-fields-redis
+
+# 本地容器镜像加速 / 私有仓库证书目录（可选）
+KIND_REUSE=1 KIND_CERTS_DIR="$HOME/.config/containerd/certs.d" make test-kind-core
+
+# 用完销毁开发集群
+make kind-dev-down
+```
+
+## 编写单元测试与 Envtest 规范
+
+- 新测试应优先复用 [internal/testutil](../internal/testutil)：
+  - 在 `TestMain` 中调用 `testutil.IsolateKubeconfig()`，避免单元测试误连本机 `~/.kube/config` 活跃集群；
+  - 对涉及 goroutine 启停的包使用 `testutil.CaptureGoroutines()` + `testutil.VerifyNoGoroutineLeaks(t, before)` 检测泄漏；
+  - 需要时间等待的逻辑优先使用 Go 标准库 `testing/synctest`，禁止新增真实 `time.Sleep`；
+  - 包内无需动态改写 CRD schema 的 envtest 优先通过 `testutil.StartEnvtest` 做包级懒初始化共享复用，动态改写/版本切换同一 CRD 的测试保持独立环境。
 
 ## 代码覆盖率
 

@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
-# Run one command in a fresh local Kind cluster. The supplied command inherits
-# only this run's kubeconfig. A test script can source this file and pass a
-# shell function as its command; with_test_kind owns the script's lifetime.
+# Run one command in a local Kind cluster with a private temporary kubeconfig.
+# By default, a disposable cluster is created and deleted on exit. Set KIND_REUSE=1
+# (with optional KIND_REUSE_CLUSTER=opensaola-*) to reuse a local dev cluster, and
+# KIND_CERTS_DIR to mount containerd registry mirror configs into new nodes.
 with_test_kind() {
   set -euo pipefail
   [[ $# -gt 0 ]] || { echo 'Usage: with-test-kind.sh COMMAND [ARG...]' >&2; exit 2; }
   umask 077
   local kind_bin=${KIND_BIN:-kind}
+  local reuse=${KIND_REUSE:-0}
   local tmp cluster existing owned=0 child=
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/opensaola-e2e.XXXXXXXXXX")
-  cluster="opensaola-e2e-$(basename "$tmp" | cut -d. -f2 | tr '[:upper:]' '[:lower:]')"
+  if [[ "$reuse" == "1" ]]; then
+    cluster=${KIND_REUSE_CLUSTER:-opensaola-dev-test}
+  else
+    cluster="opensaola-e2e-$(basename "$tmp" | cut -d. -f2 | tr '[:upper:]' '[:lower:]')"
+  fi
   export KUBECONFIG="$tmp/kubeconfig" KIND_CLUSTER="$cluster"
 
   cleanup_kind() {
@@ -33,25 +39,62 @@ with_test_kind() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
+  if [[ "$reuse" == "1" && "$cluster" != opensaola-* ]]; then
+    echo "Refusing to reuse non-OpenSaola cluster (must start with opensaola-): $cluster" >&2
+    exit 2
+  fi
+
   existing=$("$kind_bin" get clusters)
-  if grep -Fxq "$cluster" <<<"$existing"; then
-    echo "Test cluster name already exists: $cluster" >&2
-    exit 1
+  if [[ "$reuse" == "1" ]] && grep -Fxq "$cluster" <<<"$existing"; then
+    set -m
+    "$kind_bin" export kubeconfig --name "$cluster" --kubeconfig "$KUBECONFIG" &
+    child=$!
+    wait "$child"
+    child=
+  else
+    if grep -Fxq "$cluster" <<<"$existing"; then
+      echo "Test cluster name already exists: $cluster" >&2
+      exit 1
+    fi
+    # Kind can leave a node after a failed create, before writing the kubeconfig.
+    local -a create=(create cluster --name "$cluster" --kubeconfig "$KUBECONFIG"
+      --image "${KIND_NODE_IMAGE:-kindest/node:v1.34.3}" --wait 180s)
+    local kind_cfg=${KIND_TEST_CONFIG:-}
+    if [[ -n "$kind_cfg" ]]; then
+      [[ -r "$kind_cfg" ]] || { echo "Cannot read Kind config: $kind_cfg" >&2; exit 2; }
+      create+=(--config "$kind_cfg")
+    elif [[ -n "${KIND_CERTS_DIR:-}" ]]; then
+      [[ -d "$KIND_CERTS_DIR" && -r "$KIND_CERTS_DIR" ]] || {
+        echo "Cannot read KIND_CERTS_DIR: $KIND_CERTS_DIR" >&2; exit 2
+      }
+      kind_cfg="$tmp/kind-certs-config.yaml"
+      cat >"$kind_cfg" <<EOF
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+containerdConfigPatches:
+- |-
+  [plugins."io.containerd.grpc.v1.cri".registry]
+    config_path = "/etc/containerd/certs.d"
+nodes:
+- role: control-plane
+  extraMounts:
+  - hostPath: ${KIND_CERTS_DIR}
+    containerPath: /etc/containerd/certs.d
+    readOnly: true
+EOF
+      create+=(--config "$kind_cfg")
+    fi
+    if [[ "$reuse" != "1" ]]; then
+      owned=1
+    fi
+    # Separate process groups let a signal stop the entire test or create command.
+    set -m
+    "$kind_bin" "${create[@]}" &
+    child=$!
+    wait "$child"
+    child=
   fi
-  # Kind can leave a node after a failed create, before writing the kubeconfig.
-  local -a create=(create cluster --name "$cluster" --kubeconfig "$KUBECONFIG"
-    --image "${KIND_NODE_IMAGE:-kindest/node:v1.34.3}" --wait 180s)
-  if [[ -n "${KIND_TEST_CONFIG:-}" ]]; then
-    [[ -r "$KIND_TEST_CONFIG" ]] || { echo "Cannot read Kind config: $KIND_TEST_CONFIG" >&2; exit 2; }
-    create+=(--config "$KIND_TEST_CONFIG")
-  fi
-  owned=1
-  # Separate process groups let a signal stop the entire test or create command.
-  set -m
-  "$kind_bin" "${create[@]}" &
-  child=$!
-  wait "$child"
-  child=
+
   [[ $(kubectl config current-context) == "kind-$cluster" ]] || {
     echo "Unexpected kubeconfig for $cluster" >&2; exit 1
   }

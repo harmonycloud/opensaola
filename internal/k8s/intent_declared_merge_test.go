@@ -230,8 +230,8 @@ func TestDeclaredMergeProtectsSystemFields(t *testing.T) {
 	}
 }
 
-func declaredTestConverter(t testing.TB) managedfields.TypeConverter {
-	t.Helper()
+func declaredTestConverter(tb testing.TB) managedfields.TypeConverter {
+	tb.Helper()
 	var root, quantity spec.Schema
 	if err := json.Unmarshal([]byte(`{
   "type":"object","x-kubernetes-group-version-kind":[{"group":"test.invalid","version":"v1","kind":"Thing"}],
@@ -255,14 +255,14 @@ func declaredTestConverter(t testing.TB) managedfields.TypeConverter {
     }}
   }
 }`), &root); err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	if err := json.Unmarshal([]byte(`{"type":"string"}`), &quantity); err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	converter, err := managedfields.NewTypeConverter(map[string]*spec.Schema{"test.Thing": &root, "io.k8s.apimachinery.pkg.api.resource.Quantity": &quantity}, false)
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	return converter
 }

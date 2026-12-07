@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package main
+package manager
 
 import (
 	"context"
@@ -27,24 +27,33 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/manager"
+	ctrlmanager "sigs.k8s.io/controller-runtime/pkg/manager"
 )
 
-type leaderBackgroundTasks struct {
+// LeaderBackgroundTasks starts and tears down leader-scoped watchers, timers,
+// and status synchronization loops.
+type LeaderBackgroundTasks struct {
 	cli    client.Client
 	scheme *runtime.Scheme
 	// cfg is the REST config used to build the NsInformerManager clientset.
 	cfg *rest.Config
 }
 
-var _ manager.Runnable = (*leaderBackgroundTasks)(nil)
-var _ manager.LeaderElectionRunnable = (*leaderBackgroundTasks)(nil)
+var _ ctrlmanager.Runnable = (*LeaderBackgroundTasks)(nil)
+var _ ctrlmanager.LeaderElectionRunnable = (*LeaderBackgroundTasks)(nil)
 
-func (t *leaderBackgroundTasks) NeedLeaderElection() bool {
+// NewLeaderBackgroundTasks constructs a LeaderElectionRunnable for leader-only loops.
+func NewLeaderBackgroundTasks(cli client.Client, scheme *runtime.Scheme, cfg *rest.Config) *LeaderBackgroundTasks {
+	return &LeaderBackgroundTasks{cli: cli, scheme: scheme, cfg: cfg}
+}
+
+// NeedLeaderElection returns true so background loops run only on the elected leader.
+func (t *LeaderBackgroundTasks) NeedLeaderElection() bool {
 	return true
 }
 
-func (t *leaderBackgroundTasks) Start(ctx context.Context) error {
+// Start launches leader background routines and stops them when ctx is canceled.
+func (t *LeaderBackgroundTasks) Start(ctx context.Context) error {
 	l := log.FromContext(ctx).WithName("leaderBackgroundTasks")
 
 	// Leader may switch/re-enter; ensure global state is clean to prevent stale stopChan/Map from blocking watcher/sync startup or leaking goroutines.

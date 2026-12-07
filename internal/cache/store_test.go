@@ -19,6 +19,7 @@ package cache
 import (
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -59,35 +60,41 @@ func TestGetMiss(t *testing.T) {
 }
 
 func TestTTLExpiration(t *testing.T) {
-	s := New[string, int](50 * time.Millisecond)
-	s.Set("x", 42)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s := New[string, int](50 * time.Millisecond)
+		s.Set("x", 42)
 
-	// Should be available immediately.
-	v, ok := s.Get("x")
-	if !ok || v != 42 {
-		t.Fatalf("expected 42 before expiry, got %d, ok=%v", v, ok)
-	}
+		// Should be available immediately.
+		v, ok := s.Get("x")
+		if !ok || v != 42 {
+			t.Fatalf("expected 42 before expiry, got %d, ok=%v", v, ok)
+		}
 
-	// Wait for expiration (6x margin over 50ms TTL).
-	time.Sleep(300 * time.Millisecond)
+		// Advance fake clock well past 50ms TTL.
+		time.Sleep(300 * time.Millisecond)
 
-	_, ok = s.Get("x")
-	if ok {
-		t.Fatal("expected key to be expired")
-	}
+		_, ok = s.Get("x")
+		if ok {
+			t.Fatal("expected key to be expired")
+		}
+	})
 }
 
 func TestNoTTL(t *testing.T) {
-	s := New[string, int](0)
-	s.Set("persist", 99)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s := New[string, int](0)
+		s.Set("persist", 99)
 
-	// Even after a short sleep, entries with TTL=0 should remain.
-	time.Sleep(200 * time.Millisecond)
+		// Even after advancing virtual time, entries with TTL=0 should remain.
+		time.Sleep(200 * time.Millisecond)
 
-	v, ok := s.Get("persist")
-	if !ok || v != 99 {
-		t.Fatalf("expected 99 with no TTL, got %d, ok=%v", v, ok)
-	}
+		v, ok := s.Get("persist")
+		if !ok || v != 99 {
+			t.Fatalf("expected 99 with no TTL, got %d, ok=%v", v, ok)
+		}
+	})
 }
 
 func TestClear(t *testing.T) {
@@ -128,27 +135,23 @@ func TestRange(t *testing.T) {
 }
 
 func TestRangeSkipsExpired(t *testing.T) {
-	s := New[string, int](50 * time.Millisecond)
-	s.Set("expired1", 1)
-	s.Set("expired2", 2)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s := New[string, int](50 * time.Millisecond)
+		s.Set("expired1", 1)
+		s.Set("expired2", 2)
 
-	time.Sleep(300 * time.Millisecond)
+		time.Sleep(300 * time.Millisecond)
 
-	// Add a fresh entry after the expired ones.
-	s2 := New[string, int](time.Hour)
-	s2.Set("fresh", 3)
-	// We need to use the same store; set fresh entry with a long TTL manually.
-	// Re-do: set fresh on the original store with a direct data.Store to bypass the short TTL.
-	// Actually, the store TTL is fixed at creation. So all entries in s get 50ms TTL.
-	// Instead, we verify that Range visits nothing from the expired store.
-	var count int
-	s.Range(func(_ string, _ int) bool {
-		count++
-		return true
+		var count int
+		s.Range(func(_ string, _ int) bool {
+			count++
+			return true
+		})
+		if count != 0 {
+			t.Fatalf("expected 0 entries after expiry, got %d", count)
+		}
 	})
-	if count != 0 {
-		t.Fatalf("expected 0 entries after expiry, got %d", count)
-	}
 }
 
 func TestConcurrentAccess(t *testing.T) {
@@ -175,21 +178,24 @@ func TestConcurrentAccess(t *testing.T) {
 }
 
 func TestConcurrentAccessWithTTL(t *testing.T) {
-	s := New[int, string](100 * time.Millisecond)
-	var wg sync.WaitGroup
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for j := 0; j < 50; j++ {
-				s.Set(id*100+j, "val")
-				s.Get(id*100 + j)
-				time.Sleep(10 * time.Millisecond)
-			}
-		}(i)
-	}
-	wg.Wait()
-	// No panic = pass (race detector will catch issues)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s := New[int, string](100 * time.Millisecond)
+		var wg sync.WaitGroup
+		for i := 0; i < 10; i++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for j := 0; j < 50; j++ {
+					s.Set(id*100+j, "val")
+					s.Get(id*100 + j)
+					time.Sleep(10 * time.Millisecond)
+				}
+			}(i)
+		}
+		wg.Wait()
+		// No panic = pass (race detector will catch issues)
+	})
 }
 
 func TestRangeEarlyStop(t *testing.T) {

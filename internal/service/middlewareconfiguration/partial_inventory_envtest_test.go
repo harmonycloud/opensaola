@@ -159,6 +159,7 @@ func (w partialInventoryStatusWriter) Patch(ctx context.Context, o client.Object
 }
 
 func testPartialConfigurationInventory(t *testing.T, ctx context.Context, cli client.Client, writes *atomic.Int64) {
+	t.Helper()
 	for _, kind := range []string{"MID", "MO"} {
 		for _, scenario := range []string{"repair_B", "withdraw", "withdraw_orphan", "replace_confirmed"} {
 			t.Run(kind+"/"+scenario, func(t *testing.T) {

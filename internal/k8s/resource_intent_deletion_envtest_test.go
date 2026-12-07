@@ -145,6 +145,7 @@ func (f *deletionAPIFixture) assertAbsent(obj *unstructured.Unstructured, path .
 }
 
 func runIntentDeletionAPICases(t *testing.T, ctx context.Context, cli client.Client, resolver IntentSchemaResolver, opaqueGVK schema.GroupVersionKind, namespace string) {
+	t.Helper()
 	t.Run("stable_history_survives_lost_pointer_until_target_uid_replaced", func(t *testing.T) {
 		f := newDeletionAPIFixture(t, ctx, cli, resolver, opaqueGVK, namespace)
 		f.publish()
@@ -422,6 +423,7 @@ func runIntentDeletionAPICases(t *testing.T, ctx context.Context, cli client.Cli
 }
 
 func runReintroducedMemberPayloadCases(t *testing.T, ctx context.Context, cli client.Client, resolver IntentSchemaResolver, opaqueGVK schema.GroupVersionKind, namespace string) {
+	t.Helper()
 	for _, gvk := range []schema.GroupVersionKind{opaqueGVK, typedDeletionGVK} {
 		for _, phase := range []string{"dry_run", "commit"} {
 			for _, oldPayload := range []bool{false, true} {
@@ -505,6 +507,7 @@ func runReintroducedMemberPayloadCases(t *testing.T, ctx context.Context, cli cl
 }
 
 func runIntentDeletionAdmissionCases(t *testing.T, ctx context.Context, cli client.Client, resolver IntentSchemaResolver, gvk schema.GroupVersionKind, namespace string) {
+	t.Helper()
 	for _, phase := range []string{"dry_run", "commit"} {
 		for _, shape := range []string{"leaf", "member"} {
 			t.Run(phase+"_reinserts_deleted_"+shape, func(t *testing.T) {
@@ -606,6 +609,7 @@ func runIntentDeletionAdmissionCases(t *testing.T, ctx context.Context, cli clie
 }
 
 func runIntentDeletionDurabilityCases(t *testing.T, ctx context.Context, cli client.Client, resolver IntentSchemaResolver, gvk schema.GroupVersionKind, namespace string) {
+	t.Helper()
 	for _, faultName := range []string{"commit_response_timeout", "admission_reinsertion", "admission_reinsertion_during_gc", "confirmation_failure", "confirmation_response_timeout", "withdraw_deletion"} {
 		t.Run(faultName+"_preserves_deletion_across_writer_restart", func(t *testing.T) {
 			f := newDeletionAPIFixture(t, ctx, cli, resolver, gvk, namespace)
@@ -752,6 +756,7 @@ func runIntentDeletionDurabilityCases(t *testing.T, ctx context.Context, cli cli
 }
 
 func runNativeIntentDeletionCases(t *testing.T, ctx context.Context, cli client.Client, resolver IntentSchemaResolver, namespace string) {
+	t.Helper()
 	t.Run("legacy_secret_volume_default_does_not_allow_partial_write", func(t *testing.T) {
 		f := newDeletionAPIFixture(t, ctx, cli, resolver, schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}, namespace)
 		f.desired.Object["spec"] = map[string]any{
@@ -833,6 +838,7 @@ func runNativeIntentDeletionCases(t *testing.T, ctx context.Context, cli client.
 }
 
 func testContainerWithdrawal(t *testing.T, ctx context.Context, cli client.Client, resolver IntentSchemaResolver, namespace string) {
+	t.Helper()
 	gvk := schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}
 	path := []string{"spec", "template", "spec", "containers"}
 	for _, version := range []string{"v1", "v2"} {
@@ -880,10 +886,14 @@ func testContainerWithdrawal(t *testing.T, ctx context.Context, cli client.Clien
 					return items
 				}
 				items := containers(live)
-				original := runtime.DeepCopyJSON(items[1].(map[string]any))
+				itemMap, ok := items[1].(map[string]any)
+				if !ok {
+					t.Fatalf("expected map item, got %T", items[1])
+				}
+				original := runtime.DeepCopyJSON(itemMap)
 				switch scenario {
 				case "extra-env", "changed-image", "nondefault-pull-policy":
-					member := items[1].(map[string]any)
+					member := itemMap
 					switch scenario {
 					case "extra-env":
 						member["env"] = []any{map[string]any{"name": "PRIVATE", "value": "sensitive-outside"}}
@@ -941,6 +951,7 @@ func testContainerWithdrawal(t *testing.T, ctx context.Context, cli client.Clien
 }
 
 func testInitContainerWithdrawal(t *testing.T, ctx context.Context, resolver IntentSchemaResolver) {
+	t.Helper()
 	gvk := schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}
 	converter, _, err := resolver.Resolve(ctx, gvk)
 	if err != nil {

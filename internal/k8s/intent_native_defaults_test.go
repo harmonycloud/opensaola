@@ -28,6 +28,7 @@ import (
 func TestUndeclaredAtomicFieldsDoNotGrantDeletionRights(t *testing.T) {
 	converter := applyconfigurations.NewTypeConverter(kubescheme.Scheme)
 	policy := func(t *testing.T, spec string) *unstructured.Unstructured {
+		t.Helper()
 		obj := intentTestObject(t, spec)
 		obj.SetAPIVersion("networking.k8s.io/v1")
 		obj.SetKind("NetworkPolicy")

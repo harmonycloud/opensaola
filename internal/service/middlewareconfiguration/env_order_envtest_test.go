@@ -37,6 +37,7 @@ import (
 )
 
 func testEnvironmentOrder(t *testing.T, ctx context.Context, cli client.Client, writes *atomic.Int64) {
+	t.Helper()
 	const deployment = `apiVersion: apps/v1
 kind: Deployment
 metadata: {name: database}

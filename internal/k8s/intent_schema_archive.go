@@ -142,7 +142,11 @@ func (w *ManagedResourceWriter) historicalModel(ctx context.Context, ns string, 
 		if err != nil || !record.matchesSchema(h) {
 			return false, nil
 		}
-		found = c.(*resolvedIntentModel)
+		resolved, ok := c.(*resolvedIntentModel)
+		if !ok {
+			return false, fmt.Errorf("unexpected intent schema entry type %T", c)
+		}
+		found = resolved
 		return true, w.saveIntentModel(ctx, ns, found)
 	}
 	// A supplied discovery document also covers native Kubernetes version changes.
@@ -227,7 +231,7 @@ func parseHistoricalSource(cm *corev1.ConfigMap) (*intentSchemaCacheEntry, error
 		if err != nil {
 			return nil, err
 		}
-		defer reader.Close()
+		defer func() { _ = reader.Close() }()
 		const maxDocument = 64 << 20
 		raw, err = io.ReadAll(io.LimitReader(reader, maxDocument+1))
 		if err != nil {

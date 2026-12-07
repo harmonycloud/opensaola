@@ -11,6 +11,8 @@ linters:
     - unused
     - ineffassign
     - misspell
+    - thelper
+    - bodyclose
   settings:
     errcheck:
       check-type-assertions: true

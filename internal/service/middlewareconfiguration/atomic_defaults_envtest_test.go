@@ -43,6 +43,7 @@ import (
 )
 
 func testAtomicDefaults(t *testing.T, ctx context.Context, cli client.Client, resolver k8s.IntentSchemaResolver, writes *atomic.Int64) {
+	t.Helper()
 	const crd = `apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:

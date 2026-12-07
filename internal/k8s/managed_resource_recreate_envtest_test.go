@@ -30,6 +30,7 @@ import (
 )
 
 func testRecreateDoesNotClaimExternalFields(t *testing.T, ctx context.Context, cli client.Client, resolver IntentSchemaResolver, ns string) {
+	t.Helper()
 	for _, stage := range []string{"before_receipt", "after_receipt"} {
 		t.Run(stage, func(t *testing.T) {
 			f := newDeletionAPIFixture(t, ctx, cli, resolver, typedDeletionGVK, ns)

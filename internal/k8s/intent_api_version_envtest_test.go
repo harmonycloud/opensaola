@@ -86,6 +86,7 @@ func TestIntentAPIVersion(t *testing.T) {
 	old, target := typedDeletionGVK, typedDeletionGVK
 	old.Version = beta.Name
 	init := func(t *testing.T) *deletionAPIFixture {
+		t.Helper()
 		f := newDeletionAPIFixture(t, ctx, cli, resolver, old, ns.Name)
 		f.set(f.desired, "original", "spec", "owned")
 		f.publish()

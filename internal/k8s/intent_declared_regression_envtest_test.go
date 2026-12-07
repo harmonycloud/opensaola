@@ -32,6 +32,7 @@ import (
 )
 
 func runDeclaredPlanAPIRegressions(t *testing.T, ctx context.Context, cli client.Client, resolver IntentSchemaResolver, namespace string) {
+	t.Helper()
 	for _, kind := range []string{"Role", "ClusterRole"} {
 		t.Run("empty_rules_"+kind, func(t *testing.T) {
 			gvk := schema.GroupVersionKind{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: kind}
@@ -93,6 +94,7 @@ func runDeclaredPlanAPIRegressions(t *testing.T, ctx context.Context, cli client
 		})
 	}
 	newDeployment := func(t *testing.T, pod map[string]any) *deletionAPIFixture {
+		t.Helper()
 		f := newDeletionAPIFixture(t, ctx, cli, resolver, schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}, namespace)
 		f.desired.Object["spec"] = map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "fixture"}}, "template": map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": "fixture"}}, "spec": pod}}
 		return f

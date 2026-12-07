@@ -204,6 +204,7 @@ test-makefile: ## Test Makefile targets that must not require the Go toolchain.
 	bash hack/test-gates_test.sh
 	python3 hack/matrix_registry_test.py
 	bash hack/with-test-kind_test.sh
+	bash hack/test-kind-core_test.sh
 	bash hack/make-helm-deploy_test.sh
 
 .PHONY: test-full test-release test-performance
@@ -233,7 +234,7 @@ test-middleware-lifecycle: ## Exercise five real packages on fresh Kind clusters
 test: test-makefile test-release-automation manifests generate fmt vet ## Run tests.
 	go test $$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./... | grep -v '^$$' | grep -v /e2e) -coverprofile cover.out
 
-MIN_COVERAGE ?= 10
+MIN_COVERAGE ?= 45
 .PHONY: check-coverage
 check-coverage: ## Require a valid coverage total meeting the CI minimum.
 	go tool cover -func=cover.out | awk -v min='$(MIN_COVERAGE)' ' \
@@ -292,6 +293,22 @@ kind-create: ## Create a Kind cluster for e2e (KIND_CLUSTER, default: opensaola-
 kind-delete: ## Delete the Kind cluster for e2e (KIND_CLUSTER, default: opensaola-e2e).
 	@command -v kind >/dev/null 2>&1 || exit 0
 	kind delete cluster --name '$(KIND_CLUSTER)' || true
+
+KIND_REUSE_CLUSTER ?= opensaola-dev-test
+
+.PHONY: kind-dev-up
+kind-dev-up: ## Create or verify a reusable local Kind dev cluster (opensaola-dev-test).
+	@KIND_REUSE=1 KIND_REUSE_CLUSTER='$(KIND_REUSE_CLUSTER)' bash hack/with-test-kind.sh \
+		kubectl get nodes -o wide
+
+.PHONY: kind-dev-down
+kind-dev-down: ## Delete the reusable local Kind dev cluster (opensaola-dev-test).
+	@command -v kind >/dev/null 2>&1 || exit 0
+	kind delete cluster --name '$(KIND_REUSE_CLUSTER)' || true
+
+.PHONY: test-kind-core
+test-kind-core: ## Run production Helm + Manager + Workload E2E on one Kind cluster (supports KIND_REUSE=1).
+	bash hack/test-kind-core.sh
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter

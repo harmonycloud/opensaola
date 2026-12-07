@@ -65,6 +65,8 @@ case "${SCENARIO}" in
     failed) exit 26 ;;
     blocked-and-cleanup-error) exit 76 ;;
     interrupt) kill -TERM "$PPID"; exec sleep 30 ;;
+    custom-prefix) [[ "$KIND_CLUSTER" == opensaola-intent-redis-* ]] ;;
+    reuse-custom-prefix) [[ "$KIND_CLUSTER" == opensaola-intent-redis-dev ]] ;;
 esac
 STUB
 chmod +x "$sandbox/bin/"*
@@ -93,3 +95,7 @@ KIND_REUSE=1 test_case reuse-create 0 create,check
 KIND_REUSE=1 test_case reuse-existing 0 export,check
 KIND_REUSE=1 KIND_REUSE_CLUSTER=prod-cluster test_case reuse-bad-name 2 ''
 KIND_CERTS_DIR="$sandbox/certs.d" test_case certs-dir 0 certs-config,create,check,delete
+KIND_CLUSTER_PREFIX=opensaola-intent-redis test_case custom-prefix 0 create,check,delete
+KIND_REUSE=1 KIND_CLUSTER_PREFIX=opensaola-intent-redis test_case reuse-custom-prefix 0 create,check
+KIND_CLUSTER_PREFIX=prod-cluster test_case bad-prefix 2 ''
+KIND_CLUSTER_PREFIX=opensaola-BAD test_case bad-prefix-upper 2 ''

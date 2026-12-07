@@ -22,6 +22,7 @@ case "$mode" in
     *) echo 'Expected redis or kafka' >&2; exit 2 ;;
 esac
 
+export KIND_CLUSTER_PREFIX="opensaola-intent-$mode"
 source "$repo/hack/with-test-kind.sh"
 
 run_field_workload() {

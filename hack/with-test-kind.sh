@@ -1,20 +1,32 @@
 #!/usr/bin/env bash
 # Run one command in a local Kind cluster with a private temporary kubeconfig.
-# By default, a disposable cluster is created and deleted on exit. Set KIND_REUSE=1
-# (with optional KIND_REUSE_CLUSTER=opensaola-*) to reuse a local dev cluster, and
-# KIND_CERTS_DIR to mount containerd registry mirror configs into new nodes.
+# By default, a disposable cluster is created and deleted on exit. Set KIND_CLUSTER_PREFIX=opensaola-*
+# (default opensaola-e2e) to customize the prefix, KIND_REUSE=1 (with optional
+# KIND_REUSE_CLUSTER=opensaola-*) to reuse a local dev cluster, and KIND_CERTS_DIR
+# to mount containerd registry mirror configs into new nodes.
 with_test_kind() {
   set -euo pipefail
   [[ $# -gt 0 ]] || { echo 'Usage: with-test-kind.sh COMMAND [ARG...]' >&2; exit 2; }
   umask 077
   local kind_bin=${KIND_BIN:-kind}
   local reuse=${KIND_REUSE:-0}
+  local prefix=${KIND_CLUSTER_PREFIX:-opensaola-e2e}
+  if [[ ! "$prefix" =~ ^opensaola-[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+    echo "Invalid KIND_CLUSTER_PREFIX (must start with opensaola- and use lowercase alphanumerics/hyphens): $prefix" >&2
+    exit 2
+  fi
   local tmp cluster existing owned=0 child=
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/opensaola-e2e.XXXXXXXXXX")
   if [[ "$reuse" == "1" ]]; then
-    cluster=${KIND_REUSE_CLUSTER:-opensaola-dev-test}
+    if [[ -n "${KIND_REUSE_CLUSTER:-}" ]]; then
+      cluster=$KIND_REUSE_CLUSTER
+    elif [[ -n "${KIND_CLUSTER_PREFIX:-}" ]]; then
+      cluster="${prefix}-dev"
+    else
+      cluster=opensaola-dev-test
+    fi
   else
-    cluster="opensaola-e2e-$(basename "$tmp" | cut -d. -f2 | tr '[:upper:]' '[:lower:]')"
+    cluster="${prefix}-$(basename "$tmp" | cut -d. -f2 | tr '[:upper:]' '[:lower:]')"
   fi
   export KUBECONFIG="$tmp/kubeconfig" KIND_CLUSTER="$cluster"
 

@@ -1,0 +1,9 @@
+{
+  "apiVersion": "middleware.cn/v1",
+  "kind": "MiddlewareOperator",
+  "metadata": {"name": "messages-operator", "namespace": "lifecycle"},
+  "spec": {
+    "baseline": "kafka-operator-standard",
+    "globe": {"repository": "harbor.middleware.com", "project": "middleware"}
+  }
+}

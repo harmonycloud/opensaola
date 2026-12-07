@@ -1,0 +1,51 @@
+{
+  "apiVersion": "middleware.cn/v1",
+  "kind": "Middleware",
+  "metadata": {
+    "name": "db-postgresql",
+    "namespace": "lifecycle"
+  },
+  "spec": {
+    "baseline": "postgresql-master-slave",
+    "necessary": {
+      "repository": "harbor.middleware.com/middleware",
+      "version": "16.13",
+      "password": "LifecycleOnly42",
+      "resource": {
+        "postgresql": {
+          "requests": {
+            "cpu": "100m",
+            "memory": "256Mi"
+          },
+          "limits": {
+            "cpu": "1",
+            "memory": "1Gi"
+          },
+          "replicas": 2,
+          "volume": {
+            "size": "1Gi",
+            "storageClass": "standard"
+          }
+        }
+      },
+      "characterSet": "UTF8",
+      "locale": "en_US.UTF-8"
+    },
+    "preActions": [
+      {
+        "name": "pre-pgsql-parameters",
+        "parameters": {
+          "resources": {
+            "limits": {
+              "cpu": "1",
+              "memory": "1Gi"
+            }
+          },
+          "args": {
+            "shared_preload_libraries": "bg_mon,pg_stat_statements,pgextwlist,pg_auth_mon,set_user,pgaudit,pg_cron,pg_stat_kcache"
+          }
+        }
+      }
+    ]
+  }
+}

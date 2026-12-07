@@ -21,9 +21,17 @@ package controller
 import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 )
@@ -66,3 +74,71 @@ var _ = Describe("MO Envtest", func() {
 		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
 	})
 })
+
+// Reproduce the upgrade of a published MO after a user changed minReadySeconds.
+// Switching packages clears the old deployment override. The API server advances
+// the MO generation, so a reconcile still working on the previous revision can
+// be asked to retry. No user writes after the one upgrade request are needed.
+func TestOperatorUpgradeConvergesAfterClearingDeploymentOverride(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	s := runtime.NewScheme()
+	g.Expect(clientgoscheme.AddToScheme(s)).To(Succeed())
+	g.Expect(v1.AddToScheme(s)).To(Succeed())
+	api, err := client.New(cfg, client.Options{Scheme: s})
+	g.Expect(err).NotTo(HaveOccurred())
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "redis-upgrade-"}}
+	g.Expect(api.Create(ctx, ns)).To(Succeed())
+	r := &MiddlewareOperatorReconciler{Client: api, Scheme: s, Recorder: record.NewFakeRecorder(64)}
+	mo := createReadyOperator(t, r, ns.Name, ns.Name)
+	uid := mo.UID
+	key := client.ObjectKeyFromObject(mo)
+	before := mo.DeepCopy()
+	mo.Spec.Deployment = &runtime.RawExtension{Raw: []byte(`{"spec":{"minReadySeconds":1}}`)}
+	g.Expect(api.Patch(ctx, mo, client.MergeFrom(before))).To(Succeed())
+	req := reconcile.Request{NamespacedName: key}
+	_, err = r.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(api.Get(ctx, key, mo)).To(Succeed())
+	g.Expect(mo.Status.State).To(Equal(v1.StateAvailable))
+	g.Expect(mo.Status.ObservedGeneration).To(Equal(mo.Generation))
+	oldGeneration := mo.Generation
+	dep := &appsv1.Deployment{}
+	g.Expect(api.Get(ctx, key, dep)).To(Succeed())
+	g.Expect(dep.Spec.MinReadySeconds).To(Equal(int32(1)))
+	depUID := dep.UID
+	target := installOperatorTestPackage(t, r, ns.Name, "2", false)
+	req = requestOperatorUpgrade(t, r, mo, "2")
+	_, err = r.Reconcile(ctx, req)
+	if err != nil {
+		g.Expect(err.Error()).To(ContainSubstring("Configuration owner changed; retry"))
+		g.Expect(api.Get(ctx, key, mo)).To(Succeed())
+		c := meta.FindStatusCondition(mo.Status.Conditions, v1.CondTypeBuildExtraResource)
+		g.Expect(c).NotTo(BeNil())
+		g.Expect(c.Status).To(Equal(metav1.ConditionFalse))
+		g.Expect(c.ObservedGeneration).To(Equal(oldGeneration))
+		g.Expect(mo.Status.ObservedGeneration).To(Equal(oldGeneration))
+		g.Expect(mo.Generation).To(BeNumerically(">", oldGeneration))
+		t.Logf("upgrade retry: generation=%d observed=%d BuildExtraResource=False at %d", mo.Generation, mo.Status.ObservedGeneration, c.ObservedGeneration)
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+	}
+	g.Expect(api.Get(ctx, key, mo)).To(Succeed())
+	g.Expect(mo.UID).To(Equal(uid))
+	g.Expect(mo.Generation).To(BeNumerically(">", oldGeneration))
+	g.Expect(mo.Status.ObservedGeneration).To(Equal(mo.Generation))
+	g.Expect(mo.Status.State).To(Equal(v1.StateAvailable))
+	g.Expect(mo.Annotations).NotTo(HaveKey(v1.LabelUpdate))
+	g.Expect(mo.Labels).To(HaveKeyWithValue(v1.LabelPackageName, target.Name))
+	for _, typ := range []string{v1.CondTypeChecked, v1.CondTypeBuildExtraResource, v1.CondTypeApplyOperator} {
+		c := meta.FindStatusCondition(mo.Status.Conditions, typ)
+		g.Expect(c).NotTo(BeNil(), typ)
+		g.Expect(c.Status).To(Equal(metav1.ConditionTrue), typ)
+		g.Expect(c.ObservedGeneration).To(Equal(mo.Generation), typ)
+	}
+	g.Expect(api.Get(ctx, key, dep)).To(Succeed())
+	g.Expect(dep.UID).To(Equal(depUID))
+	g.Expect(dep.Spec.MinReadySeconds).To(BeZero())
+	g.Expect(dep.Spec.Template.Spec.Containers[0].Image).To(Equal("operator:2"))
+	t.Logf("upgrade complete: generation=%d observed=%d, same owner and Deployment, image=operator:2", mo.Generation, mo.Status.ObservedGeneration)
+}

@@ -21,7 +21,12 @@ import (
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func TestReconcilePausedConditionLifecycle(t *testing.T) {
@@ -65,4 +70,41 @@ func pausedCondition(t *testing.T, conditions []metav1.Condition) *metav1.Condit
 	}
 	t.Fatalf("%s condition not found", v1.CondTypeReconcilePaused)
 	return nil
+}
+
+// Maintenance starts only after the controller acknowledges the pause. A
+// Deployment edit survives subsequent events until the owner explicitly resumes.
+func TestOperatorPauseProtectsDeploymentUntilResume(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	r, mo := publishReadyOperator(t)
+	key := client.ObjectKeyFromObject(mo)
+	req := ctrl.Request{NamespacedName: key}
+	before := mo.DeepCopy()
+	mo.Annotations = map[string]string{v1.AnnotationSuspendReconcile: "true"}
+	g.Expect(r.Patch(ctx, mo, client.MergeFrom(before))).To(Succeed())
+	_, err := r.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(r.Get(ctx, key, mo)).To(Succeed())
+	g.Expect(meta.IsStatusConditionTrue(mo.Status.Conditions, v1.CondTypeReconcilePaused)).To(BeTrue())
+
+	dep := &appsv1.Deployment{}
+	g.Expect(r.Get(ctx, key, dep)).To(Succeed())
+	dep.Spec.Template.Spec.Containers[0].Image = "operator:maintenance"
+	g.Expect(r.Update(ctx, dep)).To(Succeed())
+	_, err = r.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(r.Get(ctx, key, dep)).To(Succeed())
+	g.Expect(dep.Spec.Template.Spec.Containers[0].Image).To(Equal("operator:maintenance"))
+
+	before = mo.DeepCopy()
+	delete(mo.Annotations, v1.AnnotationSuspendReconcile)
+	g.Expect(r.Patch(ctx, mo, client.MergeFrom(before))).To(Succeed())
+	_, err = r.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(r.Get(ctx, key, mo)).To(Succeed())
+	g.Expect(meta.FindStatusCondition(mo.Status.Conditions, v1.CondTypeReconcilePaused)).To(BeNil())
+	g.Expect(mo.Status.State).To(Equal(v1.StateAvailable))
+	g.Expect(r.Get(ctx, key, dep)).To(Succeed())
+	g.Expect(dep.Spec.Template.Spec.Containers[0].Image).To(Equal("operator:1"))
 }

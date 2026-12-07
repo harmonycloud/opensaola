@@ -8,6 +8,8 @@ import sys
 import time
 import uuid
 
+from matrix_workload import apply_dependencies, available_at_generation
+
 
 def run(*args, stdin=None, timeout=120):
     return subprocess.run(args, input=stdin, text=True, stdout=subprocess.PIPE,
@@ -48,14 +50,8 @@ def ready_broker(ns, name, mounted):
         matches = not paths and not volumes
     if matches:
         mid = get(ns, "mid", name)
-        if available(mid):
+        if available_at_generation(mid, "ApplyCluster"):
             return pod
-
-
-def available(obj):
-    status = obj.get("status", {})
-    return bool(obj and obj["metadata"]["generation"] == status.get("observedGeneration")
-                and status.get("state") == "Available")
 
 
 def verify_writable(exec_cmd):
@@ -84,7 +80,9 @@ def protocol(exec_cmd, pod, name, topic, operation):
             printf '%s\n' "$3" | ./kafka-console-producer.sh --bootstrap-server "$1" --producer.config "$2" --producer-property acks=all --topic "$3"
         """,
         "consume": """
-            ./kafka-console-consumer.sh --bootstrap-server "$1" --consumer.config "$2" --topic "$3" --from-beginning --max-messages 1 --timeout-ms 30000
+            ./kafka-console-consumer.sh --bootstrap-server "$1" --consumer.config "$2" --topic "$3" --partition 0 --offset 0 --max-messages 1 --timeout-ms 30000
+        """,
+        "delete": """
             ./kafka-topics.sh --bootstrap-server "$1" --command-config "$2" --delete --topic "$3"
         """,
     }
@@ -94,8 +92,10 @@ def protocol(exec_cmd, pod, name, topic, operation):
           export KAFKA_HEAP_OPTS='-Xms64m -Xmx256m'
           cd /opt/kafka/bin
         """ + commands[operation], "_", name + "-headless-svc:9092", config, topic, timeout=240)
-        if operation == "consume" and topic not in output.splitlines():
-            raise RuntimeError("Consumer did not return the message written before rollout")
+        if operation == "consume":
+            if output.splitlines() != [topic]:
+                raise RuntimeError(f"Kafka partition 0, offset 0 did not return the original message for {topic}")
+            print(f"Read original message from {topic}, partition 0, offset 0", flush=True)
     finally:
         run(*exec_cmd, "rm", "-f", config)
 
@@ -138,12 +138,14 @@ def main():
         package_ns = "middleware-operator"
         if ns != package_ns:
             run("kubectl", "create", "namespace", package_ns)
-        run("kubectl", "apply", "-n", ns, "-f", str(fixtures / "dependencies.yaml"))
+        apply_dependencies(ns, fixtures / "dependencies.yaml")
         run(*cli, "validate", os.environ["KAFKA_PACKAGE_DIR"])
         run(*cli, "install", os.environ["KAFKA_PACKAGE_DIR"], "--pkg-namespace", package_ns, "--wait", "3m", timeout=210)
         report_phase("install")
         run(*cli, "create", "-f", str(fixtures / "mo.json"))
-        wait_for("Kafka operator available", lambda: available(get(ns, "mo", mo["metadata"]["name"])))
+        operator = mo["metadata"]["name"]
+        wait_for("Kafka operator available", lambda: available_at_generation(get(ns, "mo", operator), "ApplyOperator"))
+        run("kubectl", "-n", ns, "rollout", "status", "deployment/" + operator, "--timeout=5m", timeout=315)
 
         params = mid["spec"].setdefault("parameters", {})
         component = copy.deepcopy(params.get("statefulsetComponent", {}))
@@ -171,6 +173,8 @@ def main():
         topic = "field-test-" + uuid.uuid4().hex
         protocol(exec_cmd, before, name, topic, "produce")
         report_phase("SCRAM-produce")
+        protocol(exec_cmd, before, name, topic, "consume")
+        report_phase("SCRAM-read-before-rollout")
         cr = get(ns, "kafkacluster", name)
         history = cr["metadata"]["annotations"]["middleware.cn/resource-intent"]
         record = get(ns, "secret", history)
@@ -211,7 +215,7 @@ def main():
             meta = get(ns, "secret", name_on_cr).get("metadata", {})
             if (meta.get("labels", {}).get("middleware.cn/field-history") != "v1"
                     or meta.get("annotations", {}).get("middleware.cn/resource-intent-operation")
-                    or not available(get(ns, "mid", name))):
+                    or not available_at_generation(get(ns, "mid", name), "ApplyCluster")):
                 return
             if saved["immutable"]:
                 if name_on_cr != saved["record"] and meta["uid"] != saved["recordUID"]:
@@ -236,6 +240,9 @@ def main():
     if remounted["metadata"]["uid"] == after["metadata"]["uid"]:
         raise RuntimeError("Expected the broker to roll after adding the mount")
     verify_writable(exec_cmd)
+    protocol(exec_cmd, remounted, name, saved["topic"], "consume")
+    report_phase("remount-SCRAM-consume")
+    protocol(exec_cmd, remounted, name, saved["topic"], "delete")
     if (get(ns, "mid", name)["metadata"]["uid"] != saved["midUID"]
             or get(ns, "kafkacluster", name)["metadata"]["uid"] != saved["crUID"]):
         raise RuntimeError("MID or primary Kafka CR was replaced")

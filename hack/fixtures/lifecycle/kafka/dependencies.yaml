@@ -1,0 +1,96 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kafka-zk-config
+data:
+  zoo.cfg: |
+    tickTime=2000
+    initLimit=5
+    syncLimit=2
+    dataDir=/data
+    dataLogDir=/datalog
+    clientPort=2181
+    standaloneEnabled=true
+    admin.enableServer=false
+    authProvider.1=org.apache.zookeeper.server.auth.SASLAuthenticationProvider
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: kafka-zk-jaas
+stringData:
+  jaas.conf: |
+    Server {
+      org.apache.zookeeper.server.auth.DigestLoginModule required
+      user_super="LifecycleZk42";
+    };
+    Client {
+      org.apache.zookeeper.server.auth.DigestLoginModule required
+      username="super"
+      password="LifecycleZk42";
+    };
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-zk
+spec:
+  selector:
+    app: kafka-zk
+  ports:
+    - name: client
+      port: 2181
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kafka-zk
+spec:
+  serviceName: kafka-zk
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kafka-zk
+  template:
+    metadata:
+      labels:
+        app: kafka-zk
+    spec:
+      containers:
+        - name: zookeeper
+          image: docker.io/library/zookeeper:3.8.4
+          env:
+            - name: JVMFLAGS
+              value: "-Xms128m -Xmx256m -Djava.security.auth.login.config=/auth/jaas.conf"
+          ports:
+            - containerPort: 2181
+          readinessProbe:
+            tcpSocket:
+              port: 2181
+          volumeMounts:
+            - name: config
+              mountPath: /conf
+            - name: auth
+              mountPath: /auth
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: data
+              mountPath: /datalog
+              subPath: logs
+      volumes:
+        - name: config
+          configMap:
+            name: kafka-zk-config
+        - name: auth
+          secret:
+            secretName: kafka-zk-jaas
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: standard
+        resources:
+          requests:
+            storage: 1Gi

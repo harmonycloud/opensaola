@@ -11,9 +11,14 @@ def classify(message):
         return None
     patterns = {
         "registry-authentication": r"unauthorized|authentication required|no basic auth credentials|insufficient.scope|403 forbidden|401 unauthorized",
-        "registry-network": r"no such host|i/o timeout|TLS handshake timeout|connection refused|network is unreachable|context deadline exceeded",
+        "registry-network": r"no such host|i/o timeout|TLS handshake timeout|connection refused|network is unreachable|context deadline exceeded|(?:Head|Get) \"https?://[^\"]+\": (?:unexpected )?EOF",
     }
     return next((reason for reason, p in patterns.items() if re.search(p, message, re.I)), None)
+
+
+def public_message(message):
+    message = re.sub(r'(https?://)[^/\s"@]+@', r'\1', message)
+    return re.sub(r'(https?://[^?\s"]+)\?[^\s"]+', r'\1?[redacted]', message)
 
 
 def check_pull_blocker(namespace, pods):
@@ -35,7 +40,8 @@ def check_pull_blocker(namespace, pods):
             for message in messages:
                 reason = classify(message)
                 if reason:
-                    evidence = {"cause": reason, "pod": pod["metadata"]["name"], "container": container["name"]}
+                    evidence = {"cause": reason, "pod": pod["metadata"]["name"], "container": container["name"],
+                                "image": container["image"], "message": public_message(message)}
                     if "MATRIX_BLOCKER" in os.environ:
                         Path(os.environ["MATRIX_BLOCKER"]).write_text(json.dumps(evidence))
                     print("BLOCKED", evidence, flush=True)

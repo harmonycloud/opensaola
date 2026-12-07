@@ -1,0 +1,22 @@
+{
+  "apiVersion": "middleware.cn/v1",
+  "kind": "Middleware",
+  "metadata": {"name": "settings", "namespace": "lifecycle"},
+  "spec": {
+    "baseline": "nacos-embedded-standalone",
+    "necessary": {
+      "repository": "harbor.middleware.com/middleware",
+      "version": "2.5.1",
+      "auth": {"enable": false, "password": ""},
+      "resource": {
+        "nacos": {
+          "replicas": 1,
+          "requests": {"cpu": "1", "memory": "1Gi"},
+          "limits": {"cpu": "1", "memory": "2Gi"},
+          "volume": {"size": "1Gi", "storageClass": "standard"},
+          "filelogVolume": {"size": "5Gi"}
+        }
+      }
+    }
+  }
+}

@@ -29,6 +29,7 @@ import (
 	"github.com/harmonycloud/opensaola/internal/service/middleware"
 	"github.com/harmonycloud/opensaola/internal/service/middlewareaction"
 	"github.com/harmonycloud/opensaola/internal/service/watcher"
+	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -37,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -107,7 +109,7 @@ func newRebuildFixture(t *testing.T) *rebuildFixture {
 					f.failNext = false
 					return errors.New("injected primary write failure")
 				}
-				obj.SetUID("rebuilt-primary")
+				obj.SetUID(uuid.NewUUID())
 			}
 			return next.Create(ctx, obj, opts...)
 		},
@@ -162,6 +164,34 @@ func newRebuildFixture(t *testing.T) *rebuildFixture {
 	return f
 }
 
+// Publish via both reconciliation passes before exercising recovery or deletion.
+func (f *rebuildFixture) publishNewInstance(t *testing.T) (*v1.Middleware, *unstructured.Unstructured) {
+	t.Helper()
+	g := NewWithT(t)
+	ctx := f.ctx
+	mid := &v1.Middleware{ObjectMeta: metav1.ObjectMeta{Name: "new-instance", Namespace: f.mid.Namespace, Generation: 1, UID: "new-mid", Labels: f.baseline.Labels}, Spec: f.mid.Spec}
+	g.Expect(f.cli.Create(ctx, mid)).To(Succeed())
+	key := client.ObjectKeyFromObject(mid)
+	req := ctrl.Request{NamespacedName: key}
+	result, err := f.r.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(result.Requeue).To(BeTrue())
+	g.Expect(f.cli.Get(ctx, key, mid)).To(Succeed())
+	g.Expect(mid.Finalizers).To(ContainElement(v1.FinalizerMiddleware))
+	live := &unstructured.Unstructured{}
+	live.SetGroupVersionKind(f.primary.GroupVersionKind())
+	g.Expect(apierrors.IsNotFound(f.cli.Get(ctx, key, live))).To(BeTrue(), "no child before finalizer")
+	_, err = f.r.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(f.cli.Get(ctx, key, mid)).To(Succeed())
+	g.Expect(mid.Status.ObservedGeneration).To(Equal(mid.Generation))
+	g.Expect(mid.Status.State).To(Equal(v1.StateAvailable))
+	g.Expect(meta.IsStatusConditionTrue(mid.Status.Conditions, v1.CondTypeApplyCluster)).To(BeTrue())
+	g.Expect(f.cli.Get(ctx, key, live)).To(Succeed())
+	g.Expect(metav1.IsControlledBy(live, mid)).To(BeTrue())
+	return mid, live
+}
+
 func (f *rebuildFixture) reconcile(t *testing.T) (ctrl.Result, error) {
 	t.Helper()
 	return f.r.Reconcile(f.ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.mid)})
@@ -194,7 +224,7 @@ func TestMiddlewareRebuildsDeletedPrimaryWithoutReplayingConfigurations(t *testi
 	if err := f.cli.Get(f.ctx, client.ObjectKeyFromObject(got), got); err != nil {
 		t.Fatalf("primary not rebuilt: %v", err)
 	}
-	if got.GetUID() != "rebuilt-primary" || f.creates != 1 || f.patches != 0 {
+	if got.GetUID() == "" || got.GetUID() == f.primary.GetUID() || f.creates != 1 || f.patches != 0 {
 		t.Fatalf("recovery did not use create-only: uid=%s creates=%d patches=%d", got.GetUID(), f.creates, f.patches)
 	}
 	if result.RequeueAfter != 5*time.Minute {
@@ -369,22 +399,68 @@ func TestHealthyPrimaryReadRetrySkipsUnsafePreActions(t *testing.T) {
 	}
 }
 
-func TestMiddlewareMissingPrimaryDoesNotBypassPause(t *testing.T) {
+// Start maintenance only after normal publication and a durable snapshot for
+// this particular primary. The API, rather than the test, sets the Conditions.
+func newPausedRebuildFixture(t *testing.T) (*rebuildFixture, client.ObjectKey) {
+	t.Helper()
+	g := NewWithT(t)
 	f := newRebuildFixture(t)
+	f.mid, f.primary = f.publishNewInstance(t)
 	current := f.current(t)
+	before := current.DeepCopy()
 	current.Annotations = map[string]string{v1.AnnotationSuspendReconcile: "true"}
-	if err := f.cli.Update(f.ctx, current); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.cli.Delete(f.ctx, f.primary); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.reconcile(t); err != nil {
-		t.Fatal(err)
-	}
-	if f.creates != 0 || f.patches != 0 || !hasReconcilePaused(f.current(t).Status.Conditions) {
-		t.Fatal("missing-resource recovery bypassed pause")
-	}
+	g.Expect(f.cli.Patch(f.ctx, current, client.MergeFrom(before))).To(Succeed())
+	_, err := f.reconcile(t)
+	g.Expect(err).NotTo(HaveOccurred())
+	current = f.current(t)
+	g.Expect(meta.IsStatusConditionTrue(current.Status.Conditions, v1.CondTypeReconcilePaused)).To(BeTrue())
+	g.Expect(current.Status.ReconcilePause).NotTo(BeNil())
+	snapshot := client.ObjectKey{Namespace: current.Namespace, Name: current.Status.ReconcilePause.SnapshotSecret}
+	secret := &corev1.Secret{}
+	g.Expect(f.cli.Get(f.ctx, snapshot, secret)).To(Succeed())
+	g.Expect(secret.Immutable != nil && *secret.Immutable).To(BeTrue())
+	g.Expect(secret.Data).NotTo(BeEmpty())
+	g.Expect(metav1.IsControlledBy(secret, current)).To(BeTrue())
+	return f, snapshot
+}
+
+func TestMiddlewareMissingPrimaryDoesNotBypassPause(t *testing.T) {
+	g := NewWithT(t)
+	f, snapshot := newPausedRebuildFixture(t)
+	key := client.ObjectKeyFromObject(f.mid)
+	previousUID := f.primary.GetUID()
+	g.Expect(f.cli.Delete(f.ctx, f.primary)).To(Succeed())
+	_, err := f.reconcile(t)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(apierrors.IsNotFound(f.cli.Get(f.ctx, key, f.primary))).To(BeTrue())
+	g.Expect(f.current(t).Status.ReconcilePause.SnapshotSecret).To(Equal(snapshot.Name))
+
+	// Removing the pause switch without a policy must keep the snapshot and
+	// withhold recreation. Then explicitly apply the MID to re-create the CR.
+	current := f.current(t)
+	delete(current.Annotations, v1.AnnotationSuspendReconcile)
+	g.Expect(f.cli.Update(f.ctx, current)).To(Succeed())
+	_, err = f.reconcile(t)
+	g.Expect(err).NotTo(HaveOccurred())
+	current = f.current(t)
+	rejected := meta.FindStatusCondition(current.Status.Conditions, v1.CondTypeReconcileAdoption)
+	g.Expect(rejected).NotTo(BeNil())
+	g.Expect(rejected.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(rejected.Reason).To(Equal(v1.CondReasonReconcileAdoptionFailed))
+	g.Expect(rejected.Message).To(ContainSubstring("resume-policy"))
+	g.Expect(apierrors.IsNotFound(f.cli.Get(f.ctx, key, f.primary))).To(BeTrue())
+	g.Expect(f.cli.Get(f.ctx, snapshot, &corev1.Secret{})).To(Succeed())
+	current.Annotations = map[string]string{v1.AnnotationResumePolicy: "apply"}
+	g.Expect(f.cli.Update(f.ctx, current)).To(Succeed())
+	_, err = f.reconcile(t)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(f.cli.Get(f.ctx, key, f.primary)).To(Succeed())
+	g.Expect(f.primary.GetUID()).NotTo(Equal(previousUID))
+	current = f.current(t)
+	g.Expect(metav1.IsControlledBy(f.primary, current)).To(BeTrue())
+	g.Expect(current.Status.State).To(Equal(v1.StateAvailable))
+	g.Expect(current.Status.ReconcilePause).To(BeNil())
+	g.Expect(apierrors.IsNotFound(f.cli.Get(f.ctx, snapshot, &corev1.Secret{}))).To(BeTrue())
 }
 
 func TestMiddlewareSteadyStateRejectsForeignPrimary(t *testing.T) {
@@ -404,62 +480,88 @@ func TestMiddlewareSteadyStateRejectsForeignPrimary(t *testing.T) {
 	}
 }
 
+func (f *rebuildFixture) expectPrimaryReplicas(t *testing.T, want int64) {
+	t.Helper()
+	g := NewWithT(t)
+	key := client.ObjectKeyFromObject(f.mid)
+	g.Expect(f.cli.Get(f.ctx, key, f.primary)).To(Succeed())
+	count, found, err := unstructured.NestedInt64(f.primary.Object, "spec", "replicas")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(found).To(BeTrue())
+	g.Expect(count).To(Equal(want))
+}
+
 func TestMiddlewareFailedApplyDoesNotAdvanceGenerationAndRetries(t *testing.T) {
+	g := NewWithT(t)
 	f := newRebuildFixture(t)
+	f.mid, f.primary = f.publishNewInstance(t)
+	originalUID := f.primary.GetUID()
 	current := f.current(t)
-	current.Generation = 8
+	before := current.Generation
+	// controller-runtime's fake does not increment generation on a spec update.
+	current.Generation++
 	current.Spec.Parameters.Raw = []byte(`{"replicas":2}`)
-	if err := f.cli.Update(f.ctx, current); err != nil {
-		t.Fatal(err)
-	}
+	g.Expect(f.cli.Update(f.ctx, current)).To(Succeed())
 	f.failNext = true
-	if _, err := f.reconcile(t); err == nil {
-		t.Fatal("expected injected failure")
-	}
+	_, err := f.reconcile(t)
+	g.Expect(err).To(HaveOccurred())
 	current = f.current(t)
-	condition := meta.FindStatusCondition(current.Status.Conditions, v1.CondTypeApplyCluster)
-	if current.Status.State != v1.StateUnavailable || current.Status.ObservedGeneration != 7 || condition == nil || condition.Status != metav1.ConditionFalse {
-		t.Fatalf("failed apply advanced generation: %#v", current.Status)
-	}
-	if _, err := f.reconcile(t); err != nil {
-		t.Fatalf("same-generation apply retry: %v", err)
-	}
+	failed := meta.FindStatusCondition(current.Status.Conditions, v1.CondTypeApplyCluster)
+	g.Expect(failed).NotTo(BeNil())
+	g.Expect(failed.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(failed.ObservedGeneration).To(Equal(current.Generation))
+	g.Expect(current.Status.State).To(Equal(v1.StateUnavailable))
+	g.Expect(current.Status.ObservedGeneration).To(Equal(before))
+	f.expectPrimaryReplicas(t, 1)
+
+	_, err = f.reconcile(t)
+	g.Expect(err).NotTo(HaveOccurred())
 	current = f.current(t)
-	if current.Status.State != v1.StateAvailable || current.Status.ObservedGeneration != 8 || f.patches != 2 {
-		t.Fatalf("retry did not converge: %#v; patches=%d", current.Status, f.patches)
-	}
-	if err := f.cli.Get(f.ctx, client.ObjectKeyFromObject(f.primary), f.primary); apierrors.IsNotFound(err) {
-		t.Fatal("retry lost primary")
-	}
+	g.Expect(current.Generation).To(Equal(before + 1))
+	g.Expect(current.Status.ObservedGeneration).To(Equal(current.Generation))
+	g.Expect(current.Status.State).To(Equal(v1.StateAvailable))
+	g.Expect(meta.IsStatusConditionTrue(current.Status.Conditions, v1.CondTypeApplyCluster)).To(BeTrue())
+	f.expectPrimaryReplicas(t, 2)
+	g.Expect(f.primary.GetUID()).To(Equal(originalUID))
 }
 
 func TestMiddlewareFailedResumeRetainsApprovalAndRetriesSameGeneration(t *testing.T) {
-	f := newRebuildFixture(t)
+	g := NewWithT(t)
+	f, snapshot := newPausedRebuildFixture(t)
 	current := f.current(t)
-	current.Annotations = map[string]string{v1.AnnotationResumePolicy: string(v1.ReconcileResumePolicyApply)}
-	if err := f.cli.Update(f.ctx, current); err != nil {
-		t.Fatal(err)
-	}
-	meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{Type: v1.CondTypeReconcilePaused, Status: metav1.ConditionTrue, ObservedGeneration: 7, Reason: "Paused", LastTransitionTime: metav1.Now()})
-	if err := f.cli.Status().Update(f.ctx, current); err != nil {
-		t.Fatal(err)
-	}
+	// A maintenance edit is live when the user chooses to reapply the MID.
+	g.Expect(unstructured.SetNestedField(f.primary.Object, int64(2), "spec", "replicas")).To(Succeed())
+	g.Expect(f.cli.Update(f.ctx, f.primary)).To(Succeed())
+	current.Annotations[v1.AnnotationResumePolicy] = "apply"
+	g.Expect(f.cli.Update(f.ctx, current)).To(Succeed())
+	result, err := f.reconcile(t)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(result.Requeue).To(BeTrue(), "accepted approval schedules publication")
+
 	f.failNext = true
-	if _, err := f.reconcile(t); err == nil {
-		t.Fatal("expected injected resume failure")
-	}
+	_, err = f.reconcile(t)
+	g.Expect(err).To(HaveOccurred())
 	current = f.current(t)
-	condition := meta.FindStatusCondition(current.Status.Conditions, v1.CondTypeApplyCluster)
-	if current.Status.State != v1.StateUnavailable || !hasReconcilePaused(current.Status.Conditions) || current.Annotations[v1.AnnotationResumePolicy] != "apply" || condition == nil || condition.Status != metav1.ConditionFalse {
-		t.Fatalf("failed resume lost approval or reported success: %#v", current)
-	}
-	if _, err := f.reconcile(t); err != nil {
-		t.Fatalf("same-generation resume retry: %v", err)
-	}
+	g.Expect(current.Status.State).To(Equal(v1.StateUnavailable))
+	g.Expect(meta.IsStatusConditionFalse(current.Status.Conditions, v1.CondTypeApplyCluster)).To(BeTrue())
+	g.Expect(hasReconcilePaused(current.Status.Conditions)).To(BeTrue())
+	g.Expect(current.Annotations).To(HaveKeyWithValue(v1.AnnotationResumePolicy, "apply"))
+	g.Expect(f.cli.Get(f.ctx, snapshot, &corev1.Secret{})).To(Succeed())
+	f.expectPrimaryReplicas(t, 2)
+	generation := current.Generation
+
+	_, err = f.reconcile(t)
+	g.Expect(err).NotTo(HaveOccurred())
 	current = f.current(t)
-	if current.Status.State != v1.StateAvailable || hasReconcilePaused(current.Status.Conditions) || current.Annotations[v1.AnnotationResumePolicy] != "" || f.patches != 2 {
-		t.Fatalf("resume did not finalize after successful retry: %#v", current)
-	}
+	g.Expect(current.Generation).To(Equal(generation))
+	g.Expect(current.Status.ObservedGeneration).To(Equal(generation))
+	g.Expect(current.Status.State).To(Equal(v1.StateAvailable))
+	g.Expect(meta.IsStatusConditionTrue(current.Status.Conditions, v1.CondTypeApplyCluster)).To(BeTrue())
+	g.Expect(hasReconcilePaused(current.Status.Conditions)).To(BeFalse())
+	g.Expect(current.Annotations).NotTo(HaveKey(v1.AnnotationResumePolicy))
+	g.Expect(current.Status.ReconcilePause).To(BeNil())
+	g.Expect(apierrors.IsNotFound(f.cli.Get(f.ctx, snapshot, &corev1.Secret{}))).To(BeTrue())
+	f.expectPrimaryReplicas(t, 1)
 }
 
 func TestSameGenerationPrimarySchemaRecovery(t *testing.T) {

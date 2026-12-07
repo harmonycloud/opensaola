@@ -170,7 +170,7 @@ NodePort 请求从 Broker Pod 发往 Kind 节点 IP，验证节点端口协议�
 - Kafka Baseline 中 `metadata:` 是显式 null，覆盖该节点内的额外 annotation 符合声明规则；独立字段保护不是无条件保护任何层级的字段。
 - v1 首次迁移不追删旧 atomic 内部无法确认归属的字段；opaque 互斥字段仍依赖准确 schema 或业务验证。
 - 本次没有实现现存主 CR 的持续字段漂移修复；普通更新、初次发布和恢复时落实声明。5 分钟检查仅补缺失主资源。
-- 暂停 override 仍按 JSON merge patch 处理数组：同一数组的声明变化会停用整个旧数组 override；恢复原数组后，未删除的旧 override 可以重新生效。新增回归确认该既有行为，未将其改为逐 name 管理。
+- 2026-11-18 的回归确认了当时暂停 override 的数组行为。声明改变同一数组会停用该数组的旧 override，声明还原后，保留的 override 可以重新生效。v1.5.2 仍有这一行为。2026-12-03 验证的 `dev` 已按 API schema 处理列表，见[暂停恢复示例](reconcile-suspension_zh.md#5-验证恢复完成)。
 - 多资源写入没有跨对象事务。API 字段写入成功不等于中间件已经完成滚动或业务已就绪。
 - Job 等一次性不可变资源不自动重建，含非 CUE PreAction 的缺失主 CR 也不会通过执行外部副作用来恢复。
 - v1.4.0 不能读取 v2 普通历史记录，直接回退二进制不是透明操作。

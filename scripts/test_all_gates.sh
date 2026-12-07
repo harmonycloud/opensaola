@@ -47,6 +47,19 @@ matrix() {
   if [[ $rc == 2 ]]; then return 77; fi
   return "$rc"
 }
+lifecycle() {
+  local packages=${LIFECYCLE_PACKAGE_ROOT:-../dataservice-baseline} rc=0 component
+  for component in redis postgresql mysql kafka nacos; do
+    if ! git -C "$packages/$component" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      echo "Missing original package repository: $packages/$component"; return 77
+    fi
+  done
+  local args=(--packages "$packages" --report-dir "$report/lifecycle")
+  if [[ -n "${LIFECYCLE_IMAGE_DIR:-}" ]]; then args+=(--images "$LIFECYCLE_IMAGE_DIR"); fi
+  python3 scripts/test-middleware-lifecycle.py "${args[@]}" || rc=$?
+  if [[ $rc == 2 ]]; then return 77; fi
+  return "$rc"
+}
 if [[ "$profile" != performance ]]; then
   run unit make test check-coverage
   run race make test-race
@@ -70,6 +83,7 @@ if [[ "$profile" == release || "$profile" == full ]]; then
   done
 fi
 if [[ "$profile" == performance || "$profile" == full ]]; then
+  if [[ "$profile" == full ]]; then run middleware-lifecycle lifecycle; fi
   run benchmarks make bench
   run field-write-comparison bash hack/compare-field-performance.sh
 fi

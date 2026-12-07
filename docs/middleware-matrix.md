@@ -1,5 +1,7 @@
 # Original package lifecycle matrix
 
+The [five-middleware lifecycle suite](middleware-lifecycle_zh.md) covers Redis, PostgreSQL, MySQL, Kafka and Nacos across two actual package revisions, configuration changes, pause/resume, service readback, supported recovery and deletion.
+
 Run this suite on the local delivery machine with Go, Python 3, Docker, Kind, kubectl and the matching Saola CLI. Each selected case runs sequentially in a separate disposable Kind cluster, with the candidate controller compiled from the checkout. Keep the fixture directory outside the repository.
 
 ```bash
@@ -15,8 +17,8 @@ Each case directory is named after its case below. Supply the original package d
 | --- | --- | --- |
 | grafana | Standard 9.5.21 MID with dashboard persistence and admin password | Read empty Role rules, create/read a dashboard through the Service, replace the Pod, read and delete the dashboard |
 | qdrant | Standard 1.20.0 MID with optional templates disabled | Write and search a vector through the Service, find it after Pod replacement, delete the collection and the original MID |
-| nacos-2.5.1, nacos-3.0.3 | Matching original package, `mo.json`, `dependencies.yaml` providing the database, optional custom `sdkprobe` | Read the single replica and 5 GiB form defaults from the installed baseline, supply the required MID fields with their Kubernetes units, then verify the actual image, 5Gi StatefulSet log template and bound volume. Run the SDK through the Service before and after Pod replacement |
-| kafka | `mo.json`, `dependencies.yaml` with the matching SASL-enabled ZooKeeper | Reuse the Kafka mount, withdrawal, SCRAM produce/consume and remount tests, then delete MID, MO and uninstall the package |
+| nacos-2.5.1, nacos-3.0.3 | Matching original package, `mo.json`, `dependencies.yaml` providing the database, optional custom `sdkprobe` | Wait for the database and Operator rollouts. Verify one replica, the selected image and a Bound 5 GiB log PVC. Publish and read a unique configuration through the Service. After the replacement Pod is Ready with a different UID on the same claims, read the original content, delete it and verify its absence. Exercise SDK configuration and gRPC discovery on both Pods |
+| kafka | `mo.json`, `dependencies.yaml` with the matching SASL-enabled ZooKeeper | Wait for ZooKeeper and the Operator rollouts. Produce one SCRAM-authenticated message, read partition 0 at offset 0, withdraw the mount, then remount it. Require a new Ready broker and read the same record after each change. Delete the topic, MID, MO and package |
 | minio | Standard single-instance MID with persistent storage; packaged image provides mc | Write an S3 object by Service name, read it after replacing the Pod, delete the MID and recreate it with the same name, then read the same object from the original claims and remove the object and bucket |
 
 The Nacos SDK probe connects to localhost HTTP 28848 and gRPC 29848 forwarded to Service ports 8848/9848. The repository includes a probe pinned to nacos-sdk-go/v2 v2.3.5 in an independent Go module. The runner builds it once per invocation when a Nacos case has its other fixtures and supplies no custom executable. To provide an explicitly prebuilt probe, use an absolute fixture path:

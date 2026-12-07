@@ -123,7 +123,9 @@ opaque 子树的 name 合并不补造业务 schema。未知互斥字段（例如
 
 `ResourceIntentPreserved` 日志/Event 说明保留独立外部字段的原因，只输出脱敏路径。历史字段被改写或受外部 Apply 保护导致不能删除时，返回删除冲突错误，不能仅发保留事件后报告成功。诊断分类为 `Conflict`；声明或删除未落实为 `Validation`，不会因字段路径含 `template`、`tls` 被误归类。Kubernetes APIStatus（例如 RBAC 拒绝）仍优先。多资源更新不是跨对象事务，目标字段写入成功也不等于实例已完成滚动。
 
-暂停恢复的 `reconcileOverrides` 仍采用 JSON merge patch，数组按整体比较。后续声明改变同一数组时，该数组的旧 override 停用；声明恢复原基线后，尚存的 override 可能再次生效。本次普通写入器的 name 合并在 override 之后执行，没有改变这一上游生命周期规则。
+OpenSaola v1.5.2 按整个数组比较暂停恢复时采纳的变更。MID 或基线随后修改同一数组时，该数组的旧 override 停用。声明恢复原基线后，尚存的 override 可能再次生效。
+
+2026-12-03 验证的 `dev` 工作树仍将采纳差异保存为 JSON Merge Patch。后续渲染关联列表时，按 API schema 声明的键匹配成员，逐字段判断采纳值是否继续生效。集合按成员值比较，原子列表按整体比较。普通写入器随后应用渲染结果。[暂停恢复与列表验证示例](reconcile-suspension_zh.md#5-验证恢复完成)
 
 ## 主资源删除后的重建
 

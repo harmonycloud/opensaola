@@ -17,6 +17,7 @@ STUB
 printf '#!/bin/sh\nexit 0\n' >"$tmp/root/bin/go"
 chmod +x "$tmp"/root/bin/*
 printf 'exit 0\n' >"$tmp/root/hack/test-helm-upgrade.sh"
+printf 'exit 0\n' >"$tmp/root/hack/compare-field-performance.sh"
 export TEST_REPORT_DIR="$tmp/reports"
 unset MIDDLEWARE_FIXTURES
 check() {
@@ -30,6 +31,8 @@ check 0 pr
 awk -F '\t' 'NR>1 && $2 != "PASS" {exit 1} END {if(NR != 10) exit 1}' "$summary"
 check 77 release
 grep -q $'^original-packages\tBLOCKED\t77\t' "$summary"
+LIFECYCLE_PACKAGE_ROOT="$tmp/missing-packages" check 77 full
+grep -q $'^middleware-lifecycle\tBLOCKED\t77\t' "$summary"
 export FAIL_GATE=test
 check 1 release
 grep -q $'^unit\tFAIL\t1\t' "$summary"

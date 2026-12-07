@@ -158,11 +158,25 @@ func TestLocalIntentReconcile(t *testing.T) {
 			}
 			localIntentKubectl(t, ctx, kubeconfig, owner.Namespace, "rollout", "status", "deployment/redis", "--timeout=150s")
 			key := "opensaola-intent-check-" + string(owner.UID)
-			if got := localIntentKubectl(t, ctx, kubeconfig, owner.Namespace, "exec", "deployment/redis", "--", "redis-cli", "SET", key, "retained-after-update"); strings.TrimSpace(got) != "OK" {
-				t.Fatalf("redis SET: %s", got)
+			redis := func(args ...string) string {
+				t.Helper()
+				cmd := append([]string{"exec", "deployment/redis", "--", "redis-cli", "--raw"}, args...)
+				return strings.TrimSpace(localIntentKubectl(t, ctx, kubeconfig, owner.Namespace, cmd...))
 			}
+			const value = "retained-after-update"
+			assertKey := func(stage string) {
+				t.Helper()
+				if got := redis("GET", key); got != value {
+					t.Fatalf("%s: GET %s = %q, want %q", stage, key, got, value)
+				}
+			}
+			if got := redis("SET", key, value); got != "OK" {
+				t.Fatalf("redis SET: %q", got)
+			}
+			assertKey("before changing the deployment")
 			localIntentPatch(t, ctx, cli, desired, "manager", `[{"op":"add","path":"/spec/template/spec/containers/0/env/-","value":{"name":"EXTERNAL","value":"preserve"}}]`)
 			localIntentKubectl(t, ctx, kubeconfig, owner.Namespace, "rollout", "status", "deployment/redis", "--timeout=90s")
+			assertKey("after the external rollout")
 			containers, _, _ := unstructured.NestedSlice(desired.Object, "spec", "template", "spec", "containers")
 			localIntentMap(t, containers[0])["env"] = []interface{}{map[string]interface{}{"name": "KEEP", "value": "after"}}
 			if err := unstructured.SetNestedSlice(desired.Object, containers, "spec", "template", "spec", "containers"); err != nil {
@@ -180,9 +194,7 @@ func TestLocalIntentReconcile(t *testing.T) {
 			if _, found := env["AUTH"]; found {
 				t.Fatalf("known AUTH list item was not deleted: %v", env)
 			}
-			if got := strings.TrimSpace(localIntentKubectl(t, ctx, kubeconfig, owner.Namespace, "exec", "deployment/redis", "--", "redis-cli", "GET", key)); got != "retained-after-update" {
-				t.Fatalf("Redis persisted data changed after rollout: %q", got)
-			}
+			assertKey("after the controller rollout")
 			// A stale preparation can be collected without changing the running
 			// workload or restarting its Pod; the persisted key remains readable.
 			var podsBefore corev1.PodList
@@ -203,10 +215,13 @@ func TestLocalIntentReconcile(t *testing.T) {
 					t.Fatalf("collector replaced Redis Pod: %v", err)
 				}
 			}
-			if got := strings.TrimSpace(localIntentKubectl(t, ctx, kubeconfig, owner.Namespace, "exec", "deployment/redis", "--", "redis-cli", "GET", key)); got != "retained-after-update" {
-				t.Fatalf("Redis data lost during collection: %q", got)
+			assertKey("after history collection")
+			if got := redis("DEL", key); got != "1" {
+				t.Fatalf("DEL %s = %q, want 1", key, got)
 			}
-			localIntentKubectl(t, ctx, kubeconfig, owner.Namespace, "exec", "deployment/redis", "--", "redis-cli", "DEL", key)
+			if got := redis("EXISTS", key); got != "0" {
+				t.Fatalf("EXISTS %s after delete = %q, want 0", key, got)
+			}
 			t.Logf("one-replica Redis Ready after updates; persisted key survived, cleanup DEL completed; env=%v", env)
 		})
 		t.Run(name+"_statefulset_secret_env_volume_mounts", func(t *testing.T) {

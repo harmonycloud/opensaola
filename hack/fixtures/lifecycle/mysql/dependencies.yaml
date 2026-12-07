@@ -1,0 +1,42 @@
+# Private S3 target for the single-use Kind cluster. The bucket is created
+# and checked through its Service before a package backup is requested.
+apiVersion: v1
+kind: Service
+metadata:
+  name: backup-store
+  namespace: lifecycle
+spec:
+  selector:
+    app: backup-store
+  ports:
+    - name: s3
+      port: 9000
+      targetPort: 9000
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: backup-store
+  namespace: lifecycle
+  labels:
+    app: backup-store
+spec:
+  containers:
+    - name: minio
+      image: harbor.middleware.com/middleware/minio:RELEASE.2025-04-03T14-56-28Z
+      command: ["minio", "server", "/data"]
+      env:
+        - name: MINIO_ROOT_USER
+          value: lifecycle
+        - name: MINIO_ROOT_PASSWORD
+          value: LifecycleStore42
+      readinessProbe:
+        httpGet:
+          path: /minio/health/ready
+          port: 9000
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      emptyDir: {}

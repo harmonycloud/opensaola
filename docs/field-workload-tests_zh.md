@@ -6,6 +6,8 @@
 
 本机具备 Go、Docker、Kind 和 kubectl 时执行 `make test-fields-redis`。脚本运行 `TestLocalIntentReconcile` 的完整场景，包括已有 Deployment 接管、挂载及 PVC 跨滚动读写。脚本默认使用 `kindest/node:v1.34.3`，加载 `redis:7.2.7-alpine` 用于数据回归。可用 `KIND_NODE_IMAGE` 指定其他节点镜像，`KIND_BIN` 指定本机 Kind 可执行文件。
 
+新建和接管两种场景都等 Deployment 就绪后写入测试 key，并立即读回。外部更新和控制器更新分别触发滚动，每轮 rollout 完成后都须读到原值。历史记录回收后再次读回，最后要求 `DEL` 返回 1、`EXISTS` 返回 0。
+
 ## Kafka 首装与正式版本升级
 
 在具备原包和匹配镜像的交付环境执行。输入为原始 Kafka 包目录、saola CLI，以及对应基线的以下测试材料。脚本从当前源码编译候选 manager 并在独立 Kind 上运行。退出时清理临时集群和 manager。
@@ -31,6 +33,10 @@ export KAFKA_PREVIOUS_MANAGER=/path/to/v1.5.1/manager
 make test-fields-kafka
 ```
 
-两种模式均等待 MID 的当前 generation 为 Available、broker 为 Ready，并在 `/root/logs` 实际写入、读回和删除文件，并向临时 topic 生产消息。升级模式在旧版确认历史记录后停止旧控制器，启动候选控制器，并在保留挂载的情况下更新 MID 的 Pod 模板注解。脚本从 Kafka CR 回读这条注解，并检查历史记录已确认。早期不可变 Secret 应迁移到新的字段历史 Secret。v1.5.1 已使用可变的字段历史 Secret，升级后该 Secret 的名称和 UID 应保留，resourceVersion 应更新。随后撤销挂载，验证另一 Ready broker 的内核挂载表和跨滚动的旧消息；MID 与 Kafka CR 的 UID 应保持一致。最后在已卸载的 Ready 实例上重新用 MID 新增同一份挂载，等待新的 Ready Pod 并再次读写文件。有原包和对应镜像的交付环境可在正式发布前运行此流程。
+两种模式均等待 ZooKeeper 和 Operator 滚动完成、MID 当前代 Checked 和 ApplyCluster 成功、broker Ready，再在 `/root/logs` 写入、读回和删除文件。向唯一 topic 生产一条消息，先从分区 0、偏移 0 读回，再变更 MID。
+
+升级模式在旧版确认历史记录后停止旧控制器，启动候选控制器，并在保留挂载的情况下更新 MID 的 Pod 模板注解。脚本从 Kafka CR 回读这条注解，并检查历史记录已确认。早期不可变 Secret 应迁移到新的字段历史 Secret。v1.5.1 已使用可变的字段历史 Secret，升级后该 Secret 的名称和 UID 应保留，resourceVersion 应更新。
+
+撤回和重新添加挂载时，各等一个新 UID 的 Ready broker，分别验证挂载已移除或可读写，并从同一分区、同一偏移读回首次写入的消息。MID 和 Kafka CR 的 UID 应保持一致。最后删除 topic、MID、MO，并卸载包。
 
 旧 v1 历史按当时的列表规则处理删除。对于旧记录作为整段保存的列表，旧记录无法证明内层某个命名成员归属时，首次迁移会保留该成员。本流程覆盖先正常更新建立新历史、再撤销的顺序。

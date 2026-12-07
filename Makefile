@@ -225,6 +225,10 @@ test-release-automation:
 	bash hack/resolve-saola-cli-release_test.sh
 	bash hack/saola-cli-lock_test.sh
 
+.PHONY: test-middleware-lifecycle
+test-middleware-lifecycle: ## Exercise five real packages on fresh Kind clusters (LIFECYCLE_ARGS accepts runner flags).
+	PATH="$(CURDIR)/bin:$$PATH" python3 scripts/test-middleware-lifecycle.py $(LIFECYCLE_ARGS)
+
 .PHONY: test
 test: test-makefile test-release-automation manifests generate fmt vet ## Run tests.
 	go test $$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./... | grep -v '^$$' | grep -v /e2e) -coverprofile cover.out

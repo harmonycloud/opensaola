@@ -251,8 +251,11 @@ var _ = Describe("Suspend reconcile", func() {
 					nextSpec := runtime.DeepCopyJSON(spec)
 					nextContainers, _, err := unstructured.NestedSlice(nextSpec, "template", "spec", "containers")
 					Expect(err).NotTo(HaveOccurred())
-					main := nextContainers[0].(map[string]any)
-					main["env"] = append(main["env"].([]any), map[string]any{"name": "BASELINE", "value": "new"})
+					main, ok := nextContainers[0].(map[string]any)
+					Expect(ok).To(BeTrue())
+					mainEnv, ok := main["env"].([]any)
+					Expect(ok).To(BeTrue())
+					main["env"] = append(mainEnv, map[string]any{"name": "BASELINE", "value": "new"})
 					metrics := map[string]any{"name": "metrics", "image": "registry.k8s.io/pause:3.10"}
 					createBaseline := func(suffix string, containers []any) string {
 						Expect(unstructured.SetNestedSlice(nextSpec, containers, "template", "spec", "containers")).To(Succeed())

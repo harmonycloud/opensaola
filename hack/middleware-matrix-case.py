@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 
 from matrix_registry import check_pull_blocker
+from matrix_workload import apply_dependencies, available_at_generation
 
 
 def run(*args, **kw):
@@ -46,10 +47,16 @@ def get(kind, name):
     return json.loads(raw) if raw else {}
 
 
+def has_operator(mo):
+    return mo.get("metadata", {}).get("annotations", {}).get("middleware.cn/nooperator") != "true"
+
+
 def available(kind, name):
     obj = get(kind, name)
-    status = obj.get("status", {})
-    return obj and obj["metadata"]["generation"] == status.get("observedGeneration") and status.get("state") == "Available"
+    applied = "ApplyCluster"
+    if kind == "mo":
+        applied = "ApplyOperator" if has_operator(obj) else "Checked"
+    return obj if available_at_generation(obj, applied) else None
 
 
 def phase(name):
@@ -114,6 +121,33 @@ def http(base, path, method="GET", body=None, **headers):
         return json.load(resp)
 
 
+def nacos_persisted_config(url, token, after):
+    # Read the same record from the Service on both sides of the Pod replacement.
+    fields = {"group": "OPENSAOLA_PACKAGE_MATRIX", "dataId": key, "accessToken": token}
+    address = url + "/nacos/v1/cs/configs?" + urlencode(fields)
+    value = "matrix.value=" + key
+
+    def request(method):
+        body = urlencode({"content": value}).encode() if method == "POST" else None
+        try:
+            with urlopen(Request(address, data=body, method=method), timeout=10) as response:
+                return response.status, response.read().decode()
+        except HTTPError as err:
+            with err:
+                if err.code == 404:
+                    return 404, ""
+                raise RuntimeError(f"Nacos {method} configuration returned HTTP {err.code}") from None
+
+    if not after:
+        require(request("GET")[0] == 404, "New Nacos dataId already exists")
+        require(request("POST") == (200, "true"), "Nacos did not accept the initial configuration")
+    wait("original Nacos configuration " + key, lambda: request("GET") == (200, value), seconds=60)
+    if after:
+        require(request("DELETE") == (200, "true"), "Nacos did not delete the original configuration")
+        wait("deleted Nacos configuration " + key, lambda: request("GET")[0] == 404, seconds=60)
+    phase(("original-config-read-and-deleted=" if after else "original-config-published-and-read=") + key)
+
+
 def protocol(p, after, work, remove=False):
     if case.startswith("nacos"):
         with forward("28848:8848", "29848:9848") as url, tempfile.TemporaryDirectory(dir=work) as sdkdir:
@@ -124,7 +158,8 @@ def protocol(p, after, work, remove=False):
                         return json.load(response).get("accessToken")
                 except (OSError, ValueError):
                     return False
-            wait("Nacos Service login", login_ready, seconds=120)
+            token = wait("Nacos Service login", login_ready, seconds=120)
+            nacos_persisted_config(url, token, after)
             out = run(os.environ.get("MATRIX_NACOS_SDK", str(fixtures / "sdkprobe")), env=dict(os.environ, NACOS_PROBE_DIR=sdkdir, NACOS_TEST_PASSWORD=params["auth"]["password"]))
             result = json.loads(out)
             require(all(result.get(k) is True for k in ("publishConfig", "readConfig", "deleteConfig",
@@ -188,7 +223,7 @@ def lifecycle(work):
                             "images", "import", "--local", "--all-platforms", "-"], stdin=inp, check=True, timeout=300)
     dependencies = fixtures / "dependencies.yaml"
     if dependencies.exists():
-        run(*kubectl, "apply", "-f", dependencies)
+        apply_dependencies(namespace, dependencies)
     cli = os.environ["SAOLA_BIN"]
     original = (fixtures / "package").resolve()
     run(cli, "validate", original)
@@ -199,7 +234,9 @@ def lifecycle(work):
     if mo.exists():
         run(cli, "create", "-f", mo)
         mo_name = json.loads(mo.read_text())["metadata"]["name"]
-        wait("MO Available", lambda: available("mo", mo_name))
+        operator = wait("MO Available", lambda: available("mo", mo_name))
+        if has_operator(operator):
+            run(*kubectl, "rollout", "status", "deployment/" + mo_name, "--timeout=5m")
     manifest = fixtures / "mid.json"
     if case.startswith("nacos"):
         baseline = get("mb", mid["spec"]["baseline"])
@@ -253,6 +290,7 @@ def lifecycle(work):
     run(*kubectl, "delete", "pod", before["metadata"]["name"], "--wait=false")
     after = wait("replacement ready Pod", lambda: pod(before["metadata"]["uid"]), check_images=True)
     require(claims(after) == volumes, "PVC identity changed")
+    wait("MID Available after Pod replacement", lambda: available("mid", instance))
     protocol(after, True, work)
     phase("business-after-restart")
     def remove_instance(current):

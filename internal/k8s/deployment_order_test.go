@@ -80,3 +80,82 @@ func TestDeploymentStartupDrift(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileDeploymentSpec_PreservesSelectorLabelsAndSidecars(t *testing.T) {
+	desired := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "operator", Namespace: "ns"},
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "new-desired"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "operator", "version": "2"}},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  "operator",
+						Image: "example.local/op:2",
+					}},
+				},
+			},
+		},
+	}
+
+	buildLiveWithSidecar := func(opImage string) *appsv1.Deployment {
+		live := desired.DeepCopy()
+		live.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "immutable-live"}}
+		live.Spec.Template.Labels = map[string]string{
+			"app":                       "operator",
+			"version":                   "1",
+			"sidecar.istio.io/injected": "true",
+		}
+		live.Spec.Template.Spec.Containers = []corev1.Container{
+			{Name: "operator", Image: opImage},
+			{Name: "istio-proxy", Image: "proxy:1.22"},
+		}
+		return live
+	}
+
+	t.Run("matching declared container with injected sidecar triggers no write", func(t *testing.T) {
+		live := buildLiveWithSidecar("example.local/op:2")
+		live.Spec.Template.Labels["version"] = "2"
+		cli := fake.NewClientBuilder().WithObjects(live).Build()
+		key := client.ObjectKeyFromObject(live)
+		if err := cli.Get(t.Context(), key, live); err != nil {
+			t.Fatal(err)
+		}
+		beforeRV := live.ResourceVersion
+		if err := ReconcileDeploymentSpec(t.Context(), cli, live, desired.Spec); err != nil {
+			t.Fatalf("ReconcileDeploymentSpec() error = %v", err)
+		}
+		if err := cli.Get(t.Context(), key, live); err != nil {
+			t.Fatal(err)
+		}
+		if live.ResourceVersion != beforeRV {
+			t.Fatalf("expected no update when sidecar is present and declared container matches; RV %s -> %s", beforeRV, live.ResourceVersion)
+		}
+	})
+
+	t.Run("drifted declared container preserves selector, external template labels, and sidecar", func(t *testing.T) {
+		live := buildLiveWithSidecar("example.local/op:1")
+		cli := fake.NewClientBuilder().WithObjects(live).Build()
+		key := client.ObjectKeyFromObject(live)
+		if err := cli.Get(t.Context(), key, live); err != nil {
+			t.Fatal(err)
+		}
+		if err := ReconcileDeploymentSpec(t.Context(), cli, live, desired.Spec); err != nil {
+			t.Fatalf("ReconcileDeploymentSpec() error = %v", err)
+		}
+		if err := cli.Get(t.Context(), key, live); err != nil {
+			t.Fatal(err)
+		}
+		if live.Spec.Selector.MatchLabels["app"] != "immutable-live" {
+			t.Fatalf("selector overwritten: %#v", live.Spec.Selector)
+		}
+		if live.Spec.Template.Labels["sidecar.istio.io/injected"] != "true" || live.Spec.Template.Labels["version"] != "2" {
+			t.Fatalf("unexpected template labels after drift repair: %#v", live.Spec.Template.Labels)
+		}
+		if len(live.Spec.Template.Spec.Containers) != 2 ||
+			live.Spec.Template.Spec.Containers[0].Image != "example.local/op:2" ||
+			live.Spec.Template.Spec.Containers[1].Name != "istio-proxy" {
+			t.Fatalf("expected repaired primary container + preserved sidecar, got %#v", live.Spec.Template.Spec.Containers)
+		}
+	})
+}

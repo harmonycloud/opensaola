@@ -24,7 +24,6 @@ import (
 	"github.com/harmonycloud/opensaola/internal/cache"
 	"github.com/harmonycloud/opensaola/internal/service/packages"
 	"github.com/harmonycloud/opensaola/internal/service/statusrule"
-	"github.com/mohae/deepcopy"
 	"k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
 
@@ -72,6 +71,7 @@ func Check(ctx context.Context, cli client.Client, m *v1.MiddlewareOperatorBasel
 		} else if len(m.Spec.GVKs) == 0 {
 			msg := "gvks must not be empty"
 			conditionChecked.Failed(ctx, msg, m.Generation)
+			m.Status.State = v1.StateUnavailable
 		}
 
 		err := k8s.UpdateMiddlewareOperatorBaselineStatus(ctx, cli, m)
@@ -98,12 +98,7 @@ func Get(ctx context.Context, cli client.Client, name, pkgName string) (v1.Middl
 
 	cached, ok := OperatorBaselineCache.Get(key)
 	if ok {
-		result := deepcopy.Copy(cached)
-		operatorBaseline, ok := result.(v1.MiddlewareOperatorBaseline)
-		if !ok {
-			return v1.MiddlewareOperatorBaseline{}, fmt.Errorf("cached middlewareoperatorbaseline %s has unexpected type %T", name, result)
-		}
-		return operatorBaseline, nil
+		return *cached.DeepCopy(), nil
 	} else {
 
 		var baselines []*v1.MiddlewareOperatorBaseline
@@ -123,13 +118,8 @@ func Get(ctx context.Context, cli client.Client, name, pkgName string) (v1.Middl
 				lbs[v1.LabelPackageVersion] = metadata.Version
 				lbs[v1.LabelPackageName] = pkgName
 				middlewareOperatorBaseline.Labels = lbs
-				OperatorBaselineCache.Set(key, *middlewareOperatorBaseline)
-				result := deepcopy.Copy(*middlewareOperatorBaseline)
-				copied, ok := result.(v1.MiddlewareOperatorBaseline)
-				if !ok {
-					return v1.MiddlewareOperatorBaseline{}, fmt.Errorf("middlewareoperatorbaseline %s copy has unexpected type %T", name, result)
-				}
-				return copied, nil
+				OperatorBaselineCache.Set(key, *middlewareOperatorBaseline.DeepCopy())
+				return *middlewareOperatorBaseline.DeepCopy(), nil
 			}
 		}
 	}

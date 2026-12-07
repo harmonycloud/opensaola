@@ -26,7 +26,6 @@ import (
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/packages"
 	"github.com/harmonycloud/opensaola/internal/service/status"
-	"github.com/mohae/deepcopy"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -69,12 +68,7 @@ func Get(ctx context.Context, cli client.Client, name, pkgName string) (v1.Middl
 
 	cached, ok := BaselineCache.Get(key)
 	if ok {
-		result := deepcopy.Copy(cached)
-		middlewareBaseline, ok := result.(v1.MiddlewareBaseline)
-		if !ok {
-			return v1.MiddlewareBaseline{}, fmt.Errorf("cached middlewarebaseline %s has unexpected type %T", name, result)
-		}
-		return middlewareBaseline, nil
+		return *cached.DeepCopy(), nil
 	} else {
 
 		var baselines []*v1.MiddlewareBaseline
@@ -94,13 +88,8 @@ func Get(ctx context.Context, cli client.Client, name, pkgName string) (v1.Middl
 				lbs[v1.LabelPackageVersion] = metadata.Version
 				lbs[v1.LabelPackageName] = pkgName
 				middlewareBaseline.Labels = lbs
-				BaselineCache.Set(key, *middlewareBaseline)
-				result := deepcopy.Copy(*middlewareBaseline)
-				copied, ok := result.(v1.MiddlewareBaseline)
-				if !ok {
-					return v1.MiddlewareBaseline{}, fmt.Errorf("middlewarebaseline %s copy has unexpected type %T", name, result)
-				}
-				return copied, nil
+				BaselineCache.Set(key, *middlewareBaseline.DeepCopy())
+				return *middlewareBaseline.DeepCopy(), nil
 			}
 		}
 	}

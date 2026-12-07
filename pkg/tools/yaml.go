@@ -21,34 +21,30 @@ import (
 	"strings"
 )
 
+var (
+	yamlSingleQuotePattern          = regexp.MustCompile(`(\s*[A-Za-z0-9_.-]+\s*:\s*)'(\{\{.*?\}\})'`)
+	yamlDoubleQuotePattern          = regexp.MustCompile(`(\s*[A-Za-z0-9_.-]+\s*:\s*)"(\{\{.*?\}\})"`)
+	yamlNestedDoubleInSinglePattern = regexp.MustCompile(`(\s*[A-Za-z0-9_.-]+\s*:\s*)'("(\{\{.*?\}\})")'`)
+	yamlNestedSingleInDoublePattern = regexp.MustCompile(`(\s*[A-Za-z0-9_.-]+\s*:\s*)"('(\{\{.*?\}\})')"`)
+)
+
 func ProcessYAMLGoTemp(yamlBytes []byte) []byte {
 	yamlString := string(yamlBytes)
 	lines := strings.Split(yamlString, "\n")
 
-	// Regex to match Go templates wrapped in quotes within YAML key-value pairs
-	// Match formats:
-	// 1. key: '{{...}}' -> key: {{...}}
-	// 2. key: "{{...}}" -> key: {{...}}
-	// 3. key: '"{{...}}"' -> key: '{{...}}'
-	// 4. key: "'{{...}}'" -> key: "{{...}}"
-	singleQuotePattern := regexp.MustCompile(`(\s*\w+\s*:\s*)'(\{\{.*?\}\})'`)
-	doubleQuotePattern := regexp.MustCompile(`(\s*\w+\s*:\s*)"(\{\{.*?\}\})"`)
-	nestedDoubleInSinglePattern := regexp.MustCompile(`(\s*\w+\s*:\s*)'("(\{\{.*?\}\})")'`)
-	nestedSingleInDoublePattern := regexp.MustCompile(`(\s*\w+\s*:\s*)"('(\{\{.*?\}\})')"`)
-
 	for idx, line := range lines {
 		// Handle nested quotes: '"{{...}}"' -> '{{...}}'
-		if nestedDoubleInSinglePattern.MatchString(line) {
-			line = nestedDoubleInSinglePattern.ReplaceAllString(line, `${1}'${3}'`)
-		} else if nestedSingleInDoublePattern.MatchString(line) {
+		if yamlNestedDoubleInSinglePattern.MatchString(line) {
+			line = yamlNestedDoubleInSinglePattern.ReplaceAllString(line, `${1}'${3}'`)
+		} else if yamlNestedSingleInDoublePattern.MatchString(line) {
 			// Handle nested quotes: "'{{...}}'" -> "{{...}}"
-			line = nestedSingleInDoublePattern.ReplaceAllString(line, `${1}"${3}"`)
-		} else if singleQuotePattern.MatchString(line) {
+			line = yamlNestedSingleInDoublePattern.ReplaceAllString(line, `${1}"${3}"`)
+		} else if yamlSingleQuotePattern.MatchString(line) {
 			// Handle single-quoted Go template: '{{...}}' -> {{...}}
-			line = singleQuotePattern.ReplaceAllString(line, `${1}${2}`)
-		} else if doubleQuotePattern.MatchString(line) {
+			line = yamlSingleQuotePattern.ReplaceAllString(line, `${1}${2}`)
+		} else if yamlDoubleQuotePattern.MatchString(line) {
 			// Handle double-quoted Go template: "{{...}}" -> {{...}}
-			line = doubleQuotePattern.ReplaceAllString(line, `${1}${2}`)
+			line = yamlDoubleQuotePattern.ReplaceAllString(line, `${1}${2}`)
 		}
 		lines[idx] = line
 	}

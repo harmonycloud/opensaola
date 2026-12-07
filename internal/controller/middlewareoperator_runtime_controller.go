@@ -20,12 +20,12 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"time"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/concurrency"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	appsv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -98,6 +98,8 @@ func recordedRuntimeRequests(_ context.Context, obj client.Object) []runtimeDepl
 	return requests
 }
 
+var operatorRuntimeDiagnosticRequeueInterval = 10 * time.Second
+
 func (r *MiddlewareOperatorRuntimeReconciler) Reconcile(ctx context.Context, req runtimeDeploymentRequest) (ctrl.Result, error) {
 	ctx = withReconcileLogger(ctx, "middlewareoperator-runtime", "Deployment", ctrl.Request{NamespacedName: req.Deployment})
 	reader := r.APIReader
@@ -120,6 +122,7 @@ func (r *MiddlewareOperatorRuntimeReconciler) Reconcile(ctx context.Context, req
 	}
 	var detail *appsv1.DeploymentStatus
 	var summary *k8s.OperatorRuntimeSummary
+	var requeueAfter time.Duration
 	noOperator := mo.Annotations[v1.LabelNoOperator] == "true"
 	if req.Primary {
 		summary = &k8s.OperatorRuntimeSummary{}
@@ -132,18 +135,24 @@ func (r *MiddlewareOperatorRuntimeReconciler) Reconcile(ctx context.Context, req
 		if len(current) == 1 && current[0].OwnerUID == mo.UID && current[0].OwnerName == mo.Name {
 			detail = &deployment.Status
 			if current[0].Primary && !noOperator {
-				snapshot := r.collectRuntimeObjects(ctx, deployment)
-				diagnostic := deriveRuntimeDiagnostic(mo.Name, deployment, snapshot.replicaSets, snapshot.pods, snapshot.pvcs, snapshot.events, snapshot.err)
-				summary = &k8s.OperatorRuntimeSummary{Available: fmt.Sprintf("%d/%d", deployment.Status.AvailableReplicas, deployment.Status.Replicas), Ready: deploymentRuntimeReady(deployment) && diagnostic == "Ready", Runtime: diagnostic}
+				available := fmt.Sprintf("%d/%d", deployment.Status.AvailableReplicas, deployment.Status.Replicas)
 				if deployment.DeletionTimestamp != nil {
-					summary.Ready = false
-					summary.Runtime = "DeploymentTerminating"
+					summary = &k8s.OperatorRuntimeSummary{Available: available, Ready: false, Runtime: "DeploymentTerminating"}
+				} else if deploymentRuntimeReady(deployment) {
+					summary = &k8s.OperatorRuntimeSummary{Available: available, Ready: true, Runtime: "Ready"}
+				} else {
+					snapshot := r.collectRuntimeObjects(ctx, reader, deployment)
+					diagnostic := deriveRuntimeDiagnostic(mo.Name, deployment, snapshot.replicaSets, snapshot.pods, snapshot.pvcs, snapshot.events, snapshot.err)
+					summary = &k8s.OperatorRuntimeSummary{Available: available, Ready: false, Runtime: diagnostic}
+					requeueAfter = operatorRuntimeDiagnosticRequeueInterval
 				}
 			}
 		}
 	}
-	err = k8s.UpdateMiddlewareOperatorRuntimeStatus(ctx, r.Client, ownerKey, mo.UID, req.Deployment.Name, detail, summary)
-	return ctrl.Result{}, err
+	if err := k8s.UpdateMiddlewareOperatorRuntimeStatus(ctx, r.Client, ownerKey, mo.UID, req.Deployment.Name, detail, summary); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
 func (r *MiddlewareOperatorRuntimeReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -178,55 +187,6 @@ func (r *MiddlewareOperatorRuntimeReconciler) SetupWithManager(mgr ctrl.Manager)
 			},
 			GenericFunc: func(event.GenericEvent) bool { return false },
 		})).
-		Watches(
-			&corev1.Pod{},
-			handler.TypedEnqueueRequestsFromMapFunc(r.runtimePodToDeploymentRequests),
-			builder.WithPredicates(predicate.Funcs{
-				CreateFunc: func(e event.CreateEvent) bool {
-					return e.Object != nil
-				},
-				UpdateFunc: func(e event.UpdateEvent) bool {
-					oldPod, oldOK := e.ObjectOld.(*corev1.Pod)
-					newPod, newOK := e.ObjectNew.(*corev1.Pod)
-					return oldOK && newOK && runtimePodChanged(oldPod, newPod)
-				},
-				DeleteFunc:  func(event.DeleteEvent) bool { return false },
-				GenericFunc: func(event.GenericEvent) bool { return false },
-			}),
-		).
-		Watches(
-			&corev1.PersistentVolumeClaim{},
-			handler.TypedEnqueueRequestsFromMapFunc(r.runtimePVCToDeploymentRequests),
-			builder.WithPredicates(predicate.Funcs{
-				CreateFunc: func(e event.CreateEvent) bool {
-					return e.Object != nil
-				},
-				UpdateFunc: func(e event.UpdateEvent) bool {
-					oldPVC, oldOK := e.ObjectOld.(*corev1.PersistentVolumeClaim)
-					newPVC, newOK := e.ObjectNew.(*corev1.PersistentVolumeClaim)
-					return oldOK && newOK && !reflect.DeepEqual(oldPVC.Status, newPVC.Status)
-				},
-				DeleteFunc:  func(event.DeleteEvent) bool { return false },
-				GenericFunc: func(event.GenericEvent) bool { return false },
-			}),
-		).
-		Watches(
-			&corev1.Event{},
-			handler.TypedEnqueueRequestsFromMapFunc(r.runtimeEventToDeploymentRequests),
-			builder.WithPredicates(predicate.Funcs{
-				CreateFunc: func(e event.CreateEvent) bool {
-					eventObj, ok := e.Object.(*corev1.Event)
-					return ok && eventObj != nil && isInterestingEvent(*eventObj)
-				},
-				UpdateFunc: func(e event.UpdateEvent) bool {
-					oldEvent, oldOK := e.ObjectOld.(*corev1.Event)
-					newEvent, newOK := e.ObjectNew.(*corev1.Event)
-					return oldOK && newOK && isInterestingEvent(*newEvent) && runtimeEventChanged(oldEvent, newEvent)
-				},
-				DeleteFunc:  func(event.DeleteEvent) bool { return false },
-				GenericFunc: func(event.GenericEvent) bool { return false },
-			}),
-		).
 		Named("middlewareoperator-runtime").
 		WithOptions(concurrency.TypedControllerOptions[runtimeDeploymentRequest]("MIDDLEWAREOPERATOR_RUNTIME", 1)).
 		Complete(r)

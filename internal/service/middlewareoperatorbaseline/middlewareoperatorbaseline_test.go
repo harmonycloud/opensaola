@@ -70,6 +70,9 @@ func TestCheck_EmptyGVKs(t *testing.T) {
 	if !strings.Contains(cond.Message, "gvks must not be empty") {
 		t.Errorf("expected message containing 'gvks must not be empty', got %q", cond.Message)
 	}
+	if m.Status.State != v1.StateUnavailable {
+		t.Errorf("expected State %q for empty GVKs, got %q", v1.StateUnavailable, m.Status.State)
+	}
 }
 
 func TestCheck_GVKWithEmptyName(t *testing.T) {

@@ -26,8 +26,7 @@ import (
 
 	"github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/k8s"
-	"github.com/harmonycloud/opensaola/internal/service/middlewarebaseline"
-	"github.com/harmonycloud/opensaola/internal/service/middlewareoperatorbaseline"
+	"github.com/harmonycloud/opensaola/internal/service/customresource"
 	"github.com/harmonycloud/opensaola/internal/service/synchronizer"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
@@ -247,6 +246,11 @@ func (w *CustomResourceWatcher) run(ctx context.Context, cli client.Client, hand
 }
 
 // StartCRWatcher starts the CR watcher
+var (
+	ensureCRWatcherFunc    = EnsureCRWatcher
+	syncCustomResourceFunc = synchronizer.SyncCustomResourceV2
+)
+
 func StartCRWatcher(ctx context.Context, cli client.Client) error {
 	return startCRWatcherImpl(ctx, cli, 0)
 }
@@ -304,58 +308,20 @@ func startCRWatcherImpl(ctx context.Context, cli client.Client, attempt int) (er
 
 	// Start watching
 	log.FromContext(ctx).V(1).Info("watcher get middlewares", "count", len(middlewares), "middlewares", middlewareLogRefs(middlewares))
-	for _, mid := range middlewares {
-		// Get CR
-		var (
-			baseline                              v1.MiddlewareBaseline
-			operatorBaseline                      v1.MiddlewareOperatorBaseline
-			cr                                    *unstructured.Unstructured
-			gvk                                   schema.GroupVersionKind
-			name, namespace, operatorBaselineName string
-		)
-
-		baseline, err = middlewarebaseline.Get(ctx, cli, mid.Spec.Baseline, mid.Labels[v1.LabelPackageName])
-		if err != nil {
-			log.FromContext(ctx).Error(err, "get baseline error")
+	for i := range middlewares {
+		mid := middlewares[i]
+		gvkPtr, gvkErr := customresource.HandleGvk(ctx, cli, &mid)
+		if gvkErr != nil {
+			log.FromContext(ctx).Error(gvkErr, "resolve custom resource GVK error", "namespace", mid.Namespace, "name", mid.Name)
 			continue
 		}
+		gvk := *gvkPtr
+		name := mid.Name
+		namespace := mid.Namespace
 
-		if mid.Spec.OperatorBaseline.Name != "" {
-			operatorBaselineName = mid.Spec.OperatorBaseline.Name
-		} else {
-			operatorBaselineName = baseline.Spec.OperatorBaseline.Name
-		}
-
-		if operatorBaselineName != "" {
-			operatorBaseline, err = middlewareoperatorbaseline.Get(ctx, cli, operatorBaselineName, mid.Labels[v1.LabelPackageName])
-			if err != nil {
-				log.FromContext(ctx).Error(err, "get operator baseline error")
-				continue
-			}
-
-			for _, temp := range operatorBaseline.Spec.GVKs {
-				if temp.Name == baseline.Spec.OperatorBaseline.GvkName {
-					gvk = schema.GroupVersionKind{
-						Group:   temp.Group,
-						Kind:    temp.Kind,
-						Version: temp.Version,
-					}
-					break
-				}
-			}
-		} else {
-			gvk = schema.GroupVersionKind{
-				Group:   baseline.Spec.GVK.Group,
-				Kind:    baseline.Spec.GVK.Kind,
-				Version: baseline.Spec.GVK.Version,
-			}
-		}
-		name = mid.Name
-		namespace = mid.Namespace
-
-		cr, err = k8s.GetCustomResource(ctx, cli, name, namespace, gvk)
-		if err != nil {
-			log.FromContext(ctx).Error(err, "get custom resource error")
+		cr, crErr := k8s.GetCustomResource(ctx, cli, name, namespace, gvk)
+		if crErr != nil {
+			log.FromContext(ctx).Error(crErr, "get custom resource error", "namespace", namespace, "name", name, "gvk", gvk)
 			continue
 		}
 
@@ -367,13 +333,15 @@ func startCRWatcherImpl(ctx context.Context, cli client.Client, attempt int) (er
 		// Sync registration and dynamic CR watching are independent goroutines. The
 		// Add handler also notifies, so either ordering observes the initial state.
 		crForSync := cr.DeepCopy()
+		midCopy := mid.DeepCopy()
 		go func() {
-			if syncErr := synchronizer.SyncCustomResourceV2(ctx, cli, crForSync, &mid); syncErr != nil {
+			if syncErr := syncCustomResourceFunc(ctx, cli, crForSync, midCopy); syncErr != nil {
 				log.FromContext(ctx).Error(syncErr, "custom resource sync exited with error", "gvk", crForSync.GroupVersionKind(), "namespace", crForSync.GetNamespace(), "name", crForSync.GetName())
 			}
 		}()
-		if _, _, watcherErr := EnsureCRWatcher(ctx, cli, cr, mid.Name, mid.Namespace); watcherErr != nil {
-			return watcherErr
+		if _, _, watcherErr := ensureCRWatcherFunc(ctx, cli, cr, mid.Name, mid.Namespace); watcherErr != nil {
+			log.FromContext(ctx).Error(watcherErr, "ensure CR watcher error", "namespace", namespace, "name", name, "gvk", gvk)
+			continue
 		}
 	}
 	return nil

@@ -22,13 +22,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
-	"runtime"
 	"sort"
 	"strings"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -107,24 +105,11 @@ func StructMerge(old, new any, typo StructMergeType) error {
 	return decodeMergeJSON(resultBytes, new)
 }
 
-var jsonLog = ctrl.Log.WithName("tools").WithName("json")
-
 func MergeMap(old, new map[string]any) map[string]any {
-	var (
-		k string
-		v any
-	)
-
-	defer func() {
-		if r := recover(); r != nil {
-			jsonLog.Error(fmt.Errorf("panic: %v", r), "MergeMap panic", "key", k, "value", v)
-
-			buf := make([]byte, 1024)
-			n := runtime.Stack(buf, false) // false = print only the current goroutine's stack
-			fmt.Printf("Stack trace:\n%s\n", string(buf[:n]))
-		}
-	}()
-	for k, v = range new {
+	if old == nil {
+		old = make(map[string]any, len(new))
+	}
+	for k, v := range new {
 		switch v.(type) {
 		case map[string]any:
 			if old[k] == nil {

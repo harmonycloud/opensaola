@@ -26,7 +26,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mohae/deepcopy"
 	"k8s.io/apimachinery/pkg/api/equality"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
@@ -350,14 +349,8 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 		log.FromContext(ctx).Error(err, "recomputeAndUpdateStatus: get middleware error")
 		return
 	}
-	tempCustomResources := deepcopy.Copy(nowMid.Status.CustomResources)
 	previousPhase := nowMid.Status.CustomResources.Phase
-	previousCustomResources, ok := tempCustomResources.(v1.CustomResources)
-	if !ok {
-		copyErr := fmt.Errorf("copy custom resources has unexpected type %T", tempCustomResources)
-		log.FromContext(ctx).Error(copyErr, "recomputeAndUpdateStatus")
-		return
-	}
+	previousCustomResources := *nowMid.Status.CustomResources.DeepCopy()
 
 	nowCr, err := k8s.GetCustomResource(ctx, cli, cr.GetName(), cr.GetNamespace(), cr.GroupVersionKind())
 	if err != nil {
@@ -862,7 +855,7 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 	})
 
 	// Skip update if status is unchanged.
-	if equality.Semantic.DeepEqual(tempCustomResources, nowMid.Status.CustomResources) {
+	if equality.Semantic.DeepEqual(previousCustomResources, nowMid.Status.CustomResources) {
 		return
 	}
 

@@ -184,7 +184,7 @@ func ReconcileDeploymentSpec(ctx context.Context, cli client.Client, live *appsv
 
 func deploymentSpecMatches(ctx context.Context, live, expected appsv1.DeploymentSpec) (bool, error) {
 	actualPod, expectedPod := live.Template.Spec, expected.Template.Spec
-	if len(actualPod.InitContainers) != len(expectedPod.InitContainers) {
+	if len(actualPod.InitContainers) != len(expectedPod.InitContainers) || len(actualPod.Containers) != len(expectedPod.Containers) {
 		return false, nil
 	}
 	for i, container := range expectedPod.InitContainers {
@@ -207,25 +207,43 @@ func containerStartupMatches(actual, desired corev1.Container) bool {
 		(desired.Args == nil || slices.Equal(actual.Args, desired.Args))
 }
 
-// Put declared init containers in template order, keeping injected steps in
-// their live slots. Missing declared steps are appended in template order.
-func deploymentDriftTarget(live, desired appsv1.DeploymentSpec) appsv1.DeploymentSpec {
-	target := desired
-	declared := desired.Template.Spec.InitContainers
+func mergeDeclaredContainers(live, declared []corev1.Container) []corev1.Container {
 	names := make(map[string]bool, len(declared))
 	for _, container := range declared {
 		names[container.Name] = true
 	}
 	var merged []corev1.Container
 	next := 0
-	for _, container := range live.Template.Spec.InitContainers {
-		if names[container.Name] {
+	for _, container := range live {
+		if names[container.Name] && next < len(declared) {
 			container = declared[next]
 			next++
 		}
 		merged = append(merged, container)
 	}
-	target.Template.Spec.InitContainers = append(merged, declared[next:]...)
+	return append(merged, declared[next:]...)
+}
+
+// Put declared init containers and application containers in template order,
+// keeping injected init steps and sidecars in their live slots alongside the
+// immutable selector and external pod template labels.
+func deploymentDriftTarget(live, desired appsv1.DeploymentSpec) appsv1.DeploymentSpec {
+	target := *desired.DeepCopy()
+	if live.Selector != nil {
+		target.Selector = live.Selector.DeepCopy()
+	}
+	if len(live.Template.Labels) > 0 {
+		mergedLabels := make(map[string]string, len(live.Template.Labels)+len(desired.Template.Labels))
+		for k, v := range live.Template.Labels {
+			mergedLabels[k] = v
+		}
+		for k, v := range desired.Template.Labels {
+			mergedLabels[k] = v
+		}
+		target.Template.Labels = mergedLabels
+	}
+	target.Template.Spec.InitContainers = mergeDeclaredContainers(live.Template.Spec.InitContainers, desired.Template.Spec.InitContainers)
+	target.Template.Spec.Containers = mergeDeclaredContainers(live.Template.Spec.Containers, desired.Template.Spec.Containers)
 	return target
 }
 

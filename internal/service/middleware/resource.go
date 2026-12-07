@@ -176,23 +176,27 @@ func HandleResource(ctx context.Context, cli client.Client, action consts.Handle
 		return publishUpgrade(ctx, cli, action, m)
 	}
 
-	conditionChecked := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeChecked)
+	rendered := m.DeepCopy()
+	rendered.SetGroupVersionKind(v1.GroupVersion.WithKind("Middleware"))
+	defer func() { m.Status = rendered.Status }()
+
+	conditionChecked := status.GetCondition(ctx, &rendered.Status.Conditions, v1.CondTypeChecked)
 	if conditionChecked.Status != metav1.ConditionTrue {
 		return nil
 	}
-	if err := TemplateParseWithBaseline(ctx, cli, m); err != nil {
+	if err := TemplateParseWithBaseline(ctx, cli, rendered); err != nil {
 		return err
 	}
 
-	if err := middlewareaction.HandlePreActions(ctx, cli, m); err != nil {
+	if err := middlewareaction.HandlePreActions(ctx, cli, rendered); err != nil {
 		return fmt.Errorf("handle preActions error: %w", err)
 	}
 
-	if err := handleExtraResource(ctx, cli, action, m); err != nil {
+	if err := handleExtraResource(ctx, cli, action, rendered); err != nil {
 		return fmt.Errorf("build extra resource error: %w", err)
 	}
 
-	if err := buildCustomResource(ctx, cli, action, m); err != nil {
+	if err := buildCustomResource(ctx, cli, action, rendered); err != nil {
 		return fmt.Errorf("build cr error: %w", err)
 	}
 	return nil

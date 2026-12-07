@@ -17,10 +17,19 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"errors"
+	"strings"
 	"testing"
 
+	v1 "github.com/harmonycloud/opensaola/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestMiddlewareOperatorNameFromDeployment(t *testing.T) {
@@ -184,6 +193,162 @@ func TestHasMiddlewareOperatorOwner(t *testing.T) {
 		}
 		if !hasMiddlewareOperatorOwner(d) {
 			t.Fatal("expected true when one owner is MiddlewareOperator")
+		}
+	})
+}
+
+func newRuntimeUnitScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{v1.AddToScheme, appsv1.AddToScheme, corev1.AddToScheme} {
+		if err := add(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s
+}
+
+func TestRuntimeReconcile_OnDemandAPIReaderAndRequeue(t *testing.T) {
+	t.Parallel()
+	scheme := newRuntimeUnitScheme(t)
+
+	newFixtures := func(ready bool, terminating bool) (*v1.MiddlewareOperator, *appsv1.Deployment, *corev1.Pod, runtimeDeploymentRequest) {
+		controller := true
+		mo := &v1.MiddlewareOperator{
+			ObjectMeta: metav1.ObjectMeta{Name: "op", Namespace: "ns", UID: "mo-uid-1"},
+			Spec:       v1.MiddlewareOperatorSpec{Baseline: "test"},
+		}
+		dep := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "op",
+				Namespace:  "ns",
+				Generation: 1,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: v1.GroupVersion.String(),
+					Kind:       "MiddlewareOperator",
+					Name:       mo.Name,
+					UID:        mo.UID,
+					Controller: &controller,
+				}},
+			},
+			Spec: appsv1.DeploymentSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "op"}},
+			},
+			Status: appsv1.DeploymentStatus{
+				ObservedGeneration: 1,
+				Replicas:           1,
+			},
+		}
+		if ready {
+			dep.Status.UpdatedReplicas = 1
+			dep.Status.ReadyReplicas = 1
+			dep.Status.AvailableReplicas = 1
+		} else {
+			dep.Status.UnavailableReplicas = 1
+		}
+		if terminating {
+			now := metav1.Now()
+			dep.DeletionTimestamp = &now
+			dep.Finalizers = []string{"test/finalizer"}
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "op-pod-0",
+				Namespace: "ns",
+				Labels:    map[string]string{"app": "op"},
+			},
+			Status: corev1.PodStatus{
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:  "manager",
+					Image: "example.local/op:1",
+					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+						Reason:  "ImagePullBackOff",
+						Message: "pull failed",
+					}},
+				}},
+			},
+		}
+		req := runtimeDeploymentRequest{
+			Deployment: client.ObjectKeyFromObject(dep),
+			OwnerName:  mo.Name,
+			OwnerUID:   mo.UID,
+			Primary:    true,
+		}
+		return mo, dep, pod, req
+	}
+
+	noListClient := func(t *testing.T, objs ...client.Object) client.Client {
+		t.Helper()
+		return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&v1.MiddlewareOperator{}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+					return errors.New("unexpected List call")
+				},
+			}).Build()
+	}
+
+	t.Run("healthy primary skips List calls and does not requeue", func(t *testing.T) {
+		t.Parallel()
+		mo, dep, pod, req := newFixtures(true, false)
+		cli := noListClient(t, mo, dep, pod)
+		r := &MiddlewareOperatorRuntimeReconciler{Client: cli, APIReader: cli, Scheme: scheme}
+		res, err := r.Reconcile(t.Context(), req)
+		if err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Fatalf("expected RequeueAfter=0 for ready deployment, got %v", res.RequeueAfter)
+		}
+		var updated v1.MiddlewareOperator
+		if err := cli.Get(t.Context(), client.ObjectKeyFromObject(mo), &updated); err != nil {
+			t.Fatal(err)
+		}
+		if !updated.Status.Ready || updated.Status.Runtime != "Ready" || updated.Status.OperatorAvailable != "1/1" {
+			t.Fatalf("unexpected healthy MO status: %#v", updated.Status)
+		}
+	})
+
+	t.Run("unready primary collects diagnostics from APIReader and requeues", func(t *testing.T) {
+		t.Parallel()
+		mo, dep, pod, req := newFixtures(false, false)
+		// Cached Client rejects List calls; APIReader serves Pods/Events/PVCs/ReplicaSets on demand.
+		cachedCli := noListClient(t, mo, dep)
+		apiReader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mo, dep, pod).Build()
+		r := &MiddlewareOperatorRuntimeReconciler{Client: cachedCli, APIReader: apiReader, Scheme: scheme}
+		res, err := r.Reconcile(t.Context(), req)
+		if err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+		if res.RequeueAfter != operatorRuntimeDiagnosticRequeueInterval {
+			t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, operatorRuntimeDiagnosticRequeueInterval)
+		}
+		var updated v1.MiddlewareOperator
+		if err := cachedCli.Get(t.Context(), client.ObjectKeyFromObject(mo), &updated); err != nil {
+			t.Fatal(err)
+		}
+		if updated.Status.Ready || !strings.Contains(updated.Status.Runtime, "ImagePullBackOff") {
+			t.Fatalf("expected ImagePullBackOff diagnostic, got ready=%t runtime=%q", updated.Status.Ready, updated.Status.Runtime)
+		}
+	})
+
+	t.Run("terminating primary sets DeploymentTerminating without List or requeue", func(t *testing.T) {
+		t.Parallel()
+		mo, dep, pod, req := newFixtures(false, true)
+		cli := noListClient(t, mo, dep, pod)
+		r := &MiddlewareOperatorRuntimeReconciler{Client: cli, APIReader: cli, Scheme: scheme}
+		res, err := r.Reconcile(t.Context(), req)
+		if err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Fatalf("expected RequeueAfter=0 for terminating deployment, got %v", res.RequeueAfter)
+		}
+		var updated v1.MiddlewareOperator
+		if err := cli.Get(t.Context(), client.ObjectKeyFromObject(mo), &updated); err != nil {
+			t.Fatal(err)
+		}
+		if updated.Status.Ready || updated.Status.Runtime != "DeploymentTerminating" {
+			t.Fatalf("unexpected terminating MO status: %#v", updated.Status)
 		}
 	})
 }

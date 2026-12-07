@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -30,7 +29,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -43,7 +41,10 @@ type runtimeObjectSnapshot struct {
 	err         error
 }
 
-func (r *MiddlewareOperatorRuntimeReconciler) collectRuntimeObjects(ctx context.Context, deployment *appsv1.Deployment) runtimeObjectSnapshot {
+func (r *MiddlewareOperatorRuntimeReconciler) collectRuntimeObjects(ctx context.Context, reader client.Reader, deployment *appsv1.Deployment) runtimeObjectSnapshot {
+	if reader == nil {
+		reader = r.Client
+	}
 	var snapshot runtimeObjectSnapshot
 	logger := log.FromContext(ctx).WithValues(
 		"deploymentNamespace", deployment.Namespace,
@@ -51,7 +52,7 @@ func (r *MiddlewareOperatorRuntimeReconciler) collectRuntimeObjects(ctx context.
 	)
 
 	var replicaSets appsv1.ReplicaSetList
-	if err := r.List(ctx, &replicaSets, client.InNamespace(deployment.Namespace)); err != nil {
+	if err := reader.List(ctx, &replicaSets, client.InNamespace(deployment.Namespace)); err != nil {
 		logger.Error(err, "list ReplicaSets for runtime diagnostics failed")
 		snapshot.err = errors.Join(snapshot.err, fmt.Errorf("list ReplicaSets for runtime diagnostics: %w", err))
 	} else {
@@ -59,7 +60,7 @@ func (r *MiddlewareOperatorRuntimeReconciler) collectRuntimeObjects(ctx context.
 	}
 
 	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(deployment.Namespace)); err != nil {
+	if err := reader.List(ctx, &pods, client.InNamespace(deployment.Namespace)); err != nil {
 		logger.Error(err, "list Pods for runtime diagnostics failed")
 		snapshot.err = errors.Join(snapshot.err, fmt.Errorf("list Pods for runtime diagnostics: %w", err))
 	} else {
@@ -67,7 +68,7 @@ func (r *MiddlewareOperatorRuntimeReconciler) collectRuntimeObjects(ctx context.
 	}
 
 	var pvcs corev1.PersistentVolumeClaimList
-	if err := r.List(ctx, &pvcs, client.InNamespace(deployment.Namespace)); err != nil {
+	if err := reader.List(ctx, &pvcs, client.InNamespace(deployment.Namespace)); err != nil {
 		logger.Error(err, "list PVCs for runtime diagnostics failed")
 		snapshot.err = errors.Join(snapshot.err, fmt.Errorf("list PVCs for runtime diagnostics: %w", err))
 	} else {
@@ -75,7 +76,7 @@ func (r *MiddlewareOperatorRuntimeReconciler) collectRuntimeObjects(ctx context.
 	}
 
 	var events corev1.EventList
-	if err := r.List(ctx, &events, client.InNamespace(deployment.Namespace)); err != nil {
+	if err := reader.List(ctx, &events, client.InNamespace(deployment.Namespace)); err != nil {
 		logger.Error(err, "list Events for runtime diagnostics failed")
 		snapshot.err = errors.Join(snapshot.err, fmt.Errorf("list Events for runtime diagnostics: %w", err))
 	} else {
@@ -658,182 +659,4 @@ func pvcObjectRef(pvc *corev1.PersistentVolumeClaim) status.ObjectRef {
 
 func eventObjectRef(event *corev1.Event) status.ObjectRef {
 	return status.ObjectRef{APIVersion: event.InvolvedObject.APIVersion, Kind: event.InvolvedObject.Kind, Namespace: event.Namespace, Name: event.InvolvedObject.Name}
-}
-
-func (r *MiddlewareOperatorRuntimeReconciler) runtimePodToDeploymentRequests(ctx context.Context, object client.Object) []runtimeDeploymentRequest {
-	pod, ok := object.(*corev1.Pod)
-	if !ok || pod == nil {
-		return nil
-	}
-	return r.podToDeploymentRequests(ctx, pod)
-}
-
-func (r *MiddlewareOperatorRuntimeReconciler) runtimePVCToDeploymentRequests(ctx context.Context, object client.Object) []runtimeDeploymentRequest {
-	pvc, ok := object.(*corev1.PersistentVolumeClaim)
-	if !ok || pvc == nil {
-		return nil
-	}
-
-	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(pvc.Namespace)); err != nil {
-		log.FromContext(ctx).Error(err, "list Pods for PVC runtime event failed", "pvcNamespace", pvc.Namespace, "pvcName", pvc.Name)
-		return r.middlewareOperatorDeploymentRequestsForNamespace(ctx, pvc.Namespace)
-	}
-
-	requestsByName := make(map[types.NamespacedName]runtimeDeploymentRequest)
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		if !podUsesPVC(pod, pvc.Name) {
-			continue
-		}
-		for _, request := range r.podToDeploymentRequests(ctx, pod) {
-			requestsByName[request.Deployment] = request
-		}
-	}
-	if len(requestsByName) == 0 {
-		return r.middlewareOperatorDeploymentRequestsForNamespace(ctx, pvc.Namespace)
-	}
-	return requestsFromMap(requestsByName)
-}
-
-func (r *MiddlewareOperatorRuntimeReconciler) runtimeEventToDeploymentRequests(ctx context.Context, object client.Object) []runtimeDeploymentRequest {
-	event, ok := object.(*corev1.Event)
-	if !ok || event == nil || !isInterestingEvent(*event) {
-		return nil
-	}
-
-	switch event.InvolvedObject.Kind {
-	case "Deployment":
-		return r.deploymentNameToRuntimeRequest(ctx, event.Namespace, event.InvolvedObject.Name)
-	case "ReplicaSet":
-		return r.replicaSetNameToDeploymentRequests(ctx, event.Namespace, event.InvolvedObject.Name)
-	case "Pod":
-		var pod corev1.Pod
-		if err := r.Get(ctx, types.NamespacedName{Namespace: event.Namespace, Name: event.InvolvedObject.Name}, &pod); err != nil {
-			log.FromContext(ctx).Error(err, "get Pod for runtime Event failed", "podNamespace", event.Namespace, "podName", event.InvolvedObject.Name)
-			return r.middlewareOperatorDeploymentRequestsForNamespace(ctx, event.Namespace)
-		}
-		return r.podToDeploymentRequests(ctx, &pod)
-	case "PersistentVolumeClaim":
-		pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: event.Namespace, Name: event.InvolvedObject.Name}}
-		return r.runtimePVCToDeploymentRequests(ctx, pvc)
-	default:
-		return nil
-	}
-}
-
-func (r *MiddlewareOperatorRuntimeReconciler) podToDeploymentRequests(ctx context.Context, pod *corev1.Pod) []runtimeDeploymentRequest {
-	for _, ownerReference := range pod.OwnerReferences {
-		switch ownerReference.Kind {
-		case "Deployment":
-			return r.deploymentNameToRuntimeRequest(ctx, pod.Namespace, ownerReference.Name)
-		case "ReplicaSet":
-			return r.replicaSetNameToDeploymentRequests(ctx, pod.Namespace, ownerReference.Name)
-		}
-	}
-
-	var deployments appsv1.DeploymentList
-	if err := r.List(ctx, &deployments, client.InNamespace(pod.Namespace)); err != nil {
-		log.FromContext(ctx).Error(err, "list Deployments for Pod runtime event failed", "podNamespace", pod.Namespace, "podName", pod.Name)
-		return nil
-	}
-	requests := make(map[types.NamespacedName]runtimeDeploymentRequest)
-	for i := range deployments.Items {
-		deployment := &deployments.Items[i]
-		if !hasMiddlewareOperatorOwner(deployment) || !podMatchesDeploymentSelector(deployment, *pod) {
-			continue
-		}
-		key := types.NamespacedName{Namespace: deployment.Namespace, Name: deployment.Name}
-		for _, req := range runtimeDeploymentRequests(ctx, deployment) {
-			requests[key] = req
-		}
-	}
-	return requestsFromMap(requests)
-}
-
-func (r *MiddlewareOperatorRuntimeReconciler) replicaSetNameToDeploymentRequests(ctx context.Context, namespace, name string) []runtimeDeploymentRequest {
-	var replicaSet appsv1.ReplicaSet
-	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &replicaSet); err != nil {
-		log.FromContext(ctx).Error(err, "get ReplicaSet for runtime event failed", "replicaSetNamespace", namespace, "replicaSetName", name)
-		return r.middlewareOperatorDeploymentRequestsForNamespace(ctx, namespace)
-	}
-	for _, ownerReference := range replicaSet.OwnerReferences {
-		if ownerReference.Kind == "Deployment" {
-			return r.deploymentNameToRuntimeRequest(ctx, namespace, ownerReference.Name)
-		}
-	}
-	return nil
-}
-
-func (r *MiddlewareOperatorRuntimeReconciler) deploymentNameToRuntimeRequest(ctx context.Context, namespace, name string) []runtimeDeploymentRequest {
-	var deployment appsv1.Deployment
-	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &deployment); err != nil {
-		log.FromContext(ctx).Error(err, "get Deployment for runtime event failed", "deploymentNamespace", namespace, "deploymentName", name)
-		return nil
-	}
-	if !hasMiddlewareOperatorOwner(&deployment) {
-		return nil
-	}
-	return runtimeDeploymentRequests(ctx, &deployment)
-}
-
-func (r *MiddlewareOperatorRuntimeReconciler) middlewareOperatorDeploymentRequestsForNamespace(ctx context.Context, namespace string) []runtimeDeploymentRequest {
-	var deployments appsv1.DeploymentList
-	if err := r.List(ctx, &deployments, client.InNamespace(namespace)); err != nil {
-		log.FromContext(ctx).Error(err, "list MiddlewareOperator Deployments for runtime event failed", "namespace", namespace)
-		return nil
-	}
-	requests := make(map[types.NamespacedName]runtimeDeploymentRequest)
-	for i := range deployments.Items {
-		deployment := &deployments.Items[i]
-		if !hasMiddlewareOperatorOwner(deployment) {
-			continue
-		}
-		key := types.NamespacedName{Namespace: deployment.Namespace, Name: deployment.Name}
-		for _, req := range runtimeDeploymentRequests(ctx, deployment) {
-			requests[key] = req
-		}
-	}
-	return requestsFromMap(requests)
-}
-
-func podUsesPVC(pod *corev1.Pod, claimName string) bool {
-	for _, volume := range pod.Spec.Volumes {
-		if volume.PersistentVolumeClaim != nil && volume.PersistentVolumeClaim.ClaimName == claimName {
-			return true
-		}
-	}
-	return false
-}
-
-func requestsFromMap(requests map[types.NamespacedName]runtimeDeploymentRequest) []runtimeDeploymentRequest {
-	result := make([]runtimeDeploymentRequest, 0, len(requests))
-	for _, request := range requests {
-		result = append(result, request)
-	}
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].Deployment.String() < result[j].Deployment.String()
-	})
-	return result
-}
-
-func runtimeEventChanged(oldEvent, newEvent *corev1.Event) bool {
-	if oldEvent == nil || newEvent == nil {
-		return true
-	}
-	return oldEvent.Type != newEvent.Type ||
-		oldEvent.Reason != newEvent.Reason ||
-		oldEvent.Message != newEvent.Message ||
-		oldEvent.Count != newEvent.Count ||
-		!eventTimestamp(oldEvent).Equal(eventTimestamp(newEvent))
-}
-
-func runtimePodChanged(oldPod, newPod *corev1.Pod) bool {
-	if oldPod == nil || newPod == nil {
-		return true
-	}
-	return !reflect.DeepEqual(oldPod.Status, newPod.Status) ||
-		!reflect.DeepEqual(oldPod.Spec.Volumes, newPod.Spec.Volumes) ||
-		!reflect.DeepEqual(oldPod.OwnerReferences, newPod.OwnerReferences) ||
-		!reflect.DeepEqual(oldPod.Labels, newPod.Labels)
 }

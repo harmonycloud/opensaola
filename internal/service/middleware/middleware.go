@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"sigs.k8s.io/yaml"
@@ -402,23 +403,28 @@ func renderMiddlewareWithBaseline(ctx context.Context, cli client.Client, m *v1.
 	}
 	m.Spec.Configurations = configurations
 
-	// Process metadata
-	var metadataYamlBytes []byte
-	metadataYamlBytes, err = yaml.Marshal(m.ObjectMeta)
-	if err != nil {
+	// Render only baseline-sourced template entries so user or system annotations containing Go template syntax (e.g. kubectl last-applied-configuration) are preserved verbatim.
+	if err := renderBaselineMetadataMap(ctx, m.Labels, baseline.Labels, templateValues); err != nil {
 		return err
 	}
-	metadataYamlBytes = tools.ProcessYAMLGoTemp(metadataYamlBytes)
-
-	var metadataParse string
-	metadataParse, err = tools.TemplateParse(ctx, string(metadataYamlBytes), templateValues)
-	if err != nil {
-		return fmt.Errorf("template parse error: %w", err)
-	}
-	err = yaml.Unmarshal([]byte(metadataParse), &m.ObjectMeta)
-	if err != nil {
-		return fmt.Errorf("unmarshal metadata error: %w", err)
+	if err := renderBaselineMetadataMap(ctx, m.Annotations, baseline.Annotations, templateValues); err != nil {
+		return err
 	}
 
+	return nil
+}
+
+func renderBaselineMetadataMap(ctx context.Context, dst, baselineSrc map[string]string, templateValues *tools.TemplateValues) error {
+	for k, baselineVal := range baselineSrc {
+		val, ok := dst[k]
+		if !ok || val != baselineVal || !strings.Contains(val, "{{") {
+			continue
+		}
+		rendered, err := tools.TemplateParse(ctx, val, templateValues)
+		if err != nil {
+			return fmt.Errorf("template parse error: %w", err)
+		}
+		dst[k] = rendered
+	}
 	return nil
 }

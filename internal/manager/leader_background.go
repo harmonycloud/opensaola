@@ -18,6 +18,7 @@ package manager
 
 import (
 	"context"
+	"sync"
 
 	"github.com/harmonycloud/opensaola/internal/resource"
 	"github.com/harmonycloud/opensaola/internal/service/synchronizer"
@@ -74,13 +75,22 @@ func (t *LeaderBackgroundTasks) Start(ctx context.Context) error {
 		l.Info("no REST config provided, NsInformerManager will not start")
 	}
 
+	var wg sync.WaitGroup
+	wg.Add(3)
 	go func() {
+		defer wg.Done()
 		if err := watcher.StartCRWatcher(ctxkeys.WithScheme(ctx, t.scheme), t.cli); err != nil {
 			l.Error(err, "StartCRWatcher failed")
 		}
 	}()
-	go resource.InitCacheCleanupTimer(ctx)
-	go resource.InitActionsCleanupTimer(ctx, t.cli)
+	go func() {
+		defer wg.Done()
+		resource.InitCacheCleanupTimer(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		resource.InitActionsCleanupTimer(ctx, t.cli)
+	}()
 
 	<-ctx.Done()
 
@@ -88,5 +98,6 @@ func (t *LeaderBackgroundTasks) Start(ctx context.Context) error {
 	// their own identities. Do not globally stop them here: a replacement leader
 	// may already have registered new watchers/sessions in this process.
 	synchronizer.StopNsInformerManagerIfCurrent(nsInformerManager)
+	wg.Wait()
 	return nil
 }

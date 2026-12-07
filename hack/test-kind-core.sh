@@ -168,7 +168,7 @@ EOF
   [[ $(kubectl -n "$app_ns" exec deploy/core-redis -- redis-cli --raw SAVE) == "OK" ]]
   echo "PASS: core-redis MID Available and persistent data written"
 
-  # 3. Configuration publish, reconcile-pause adopt, resume, and delete cleanup.
+  # 3. Configuration publish, suspend-reconcile pause/resume, and delete cleanup.
   kubectl apply -f - <<'EOF'
 apiVersion: middleware.cn/v1
 kind: MiddlewareConfiguration
@@ -187,13 +187,19 @@ EOF
   await_mid '.status.state == "Available" and .status.observedGeneration == .metadata.generation and ([.status.renderedConfigurationResources[].name] == ["core-config"])'
   kubectl -n "$app_ns" get cm core-config >/dev/null
 
-  kubectl -n "$app_ns" annotate mid core-redis middleware.cn/reconcile-pause=true
-  await_mid '.status.reconcilePause.state == "paused"'
+  kubectl -n "$app_ns" annotate mid core-redis middleware.cn/suspend-reconcile=true --overwrite
+  await_mid '.metadata.generation as $gen | (.status.conditions // [] | any(.type == "ReconcilePaused" and .status == "True" and .observedGeneration == $gen)) and ((.status.reconcilePause.snapshotSecret // "") != "")'
+  local snapshot_secret
+  snapshot_secret=$(kubectl -n "$app_ns" get mid core-redis -o jsonpath='{.status.reconcilePause.snapshotSecret}')
+  kubectl -n "$app_ns" get secret "$snapshot_secret" >/dev/null
   kubectl -n "$app_ns" patch deploy core-redis --type json -p '[{"op":"add","path":"/metadata/annotations/external.example~1note","value":"kept"}]'
-  kubectl -n "$app_ns" annotate mid core-redis middleware.cn/reconcile-pause-
-  await_mid '.status.state == "Available" and .status.reconcilePause.state == "active"'
+  kubectl -n "$app_ns" annotate mid core-redis middleware.cn/resume-policy=apply --overwrite
+  await_mid '.status.state == "Available" and .status.observedGeneration == .metadata.generation and ((.status.conditions // [] | any(.type == "ReconcilePaused")) | not) and (.status.reconcilePause == null) and ((.metadata.annotations["middleware.cn/suspend-reconcile"] // "") == "") and ((.metadata.annotations["middleware.cn/resume-policy"] // "") == "")'
+  if kubectl -n "$app_ns" get secret "$snapshot_secret" >/dev/null 2>&1; then
+    kubectl -n "$app_ns" wait --for=delete "secret/$snapshot_secret" --timeout=30s
+  fi
   kubectl -n "$app_ns" get deploy core-redis -o json | jq -e '.metadata.annotations["external.example/note"] == "kept"' >/dev/null
-  echo "PASS: configuration mounted and pause/adopt preserved external annotation"
+  echo "PASS: configuration mounted and suspend-reconcile/resume preserved external annotation"
 
   # 4. Delete MID cleans managed resources while preserving PVC.
   kubectl -n "$app_ns" delete mid core-redis --timeout=120s

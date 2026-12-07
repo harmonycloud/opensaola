@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/pkg/tools"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -382,4 +383,64 @@ func TestDeleteOwnerAfterConfigurationWasWithdrawn(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeleteReferencedConfiguration_LegacyFallbackObservability(t *testing.T) {
+	ResetLegacyDeleteIdentityFallbackCount()
+	t.Cleanup(ResetLegacyDeleteIdentityFallbackCount)
+
+	loadValues := func() (*tools.TemplateValues, error) {
+		return &tools.TemplateValues{}, nil
+	}
+	newMappedClient := func(objects ...client.Object) client.WithWatch {
+		mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: "", Version: "v1"}})
+		mapper.Add(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+		return fake.NewClientBuilder().WithScheme(inventoryTestClient(t).Scheme()).WithRESTMapper(mapper).WithObjects(objects...).Build()
+	}
+
+	t.Run("recorded inventory hit does not increment fallback counter", func(t *testing.T) {
+		owner := inventoryTestOwner()
+		entry := inventoryTestResource(true, v1.ConfigurationDisablePolicyDelete)
+		live := inventoryLiveObject(owner, entry, entry.ResourceUID, true)
+		owner.Status.RenderedConfigurationResources = []v1.RenderedConfigurationResource{entry}
+		mc := &v1.MiddlewareConfiguration{
+			ObjectMeta: metav1.ObjectMeta{Name: entry.ConfigurationName},
+			Spec:       v1.MiddlewareConfigurationSpec{Template: "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: " + entry.Name + "\n"},
+		}
+		cli := newMappedClient(owner, live)
+
+		before := LegacyDeleteIdentityFallbackCount()
+		if err := deleteReferencedConfiguration(t.Context(), cli, owner, mc, v1.Configuration{Name: mc.Name}, loadValues, nil); err != nil {
+			t.Fatalf("deleteReferencedConfiguration() error = %v", err)
+		}
+		if got := LegacyDeleteIdentityFallbackCount(); got != before {
+			t.Fatalf("LegacyDeleteIdentityFallbackCount() changed on recorded inventory hit: got %d, want %d", got, before)
+		}
+		if err := getInventoryObject(t.Context(), cli, entry); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected target deleted via recorded inventory, got err=%v", err)
+		}
+	})
+
+	t.Run("missing inventory triggers legacy fallback and increments counter", func(t *testing.T) {
+		owner := inventoryTestOwner()
+		entry := inventoryTestResource(true, v1.ConfigurationDisablePolicyDelete)
+		live := inventoryLiveObject(owner, entry, entry.ResourceUID, true)
+		owner.Status.RenderedConfigurationResources = nil
+		mc := &v1.MiddlewareConfiguration{
+			ObjectMeta: metav1.ObjectMeta{Name: entry.ConfigurationName},
+			Spec:       v1.MiddlewareConfigurationSpec{Template: "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: " + entry.Name + "\n  namespace: " + entry.Namespace + "\n"},
+		}
+		cli := newMappedClient(owner, live)
+
+		before := LegacyDeleteIdentityFallbackCount()
+		if err := deleteReferencedConfiguration(t.Context(), cli, owner, mc, v1.Configuration{Name: mc.Name}, loadValues, nil); err != nil {
+			t.Fatalf("deleteReferencedConfiguration() error = %v", err)
+		}
+		if got := LegacyDeleteIdentityFallbackCount(); got != before+1 {
+			t.Fatalf("LegacyDeleteIdentityFallbackCount() = %d, want %d", got, before+1)
+		}
+		if err := getInventoryObject(t.Context(), cli, entry); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected target deleted via legacy fallback, got err=%v", err)
+		}
+	})
 }

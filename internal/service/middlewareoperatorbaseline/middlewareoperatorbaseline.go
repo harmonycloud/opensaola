@@ -24,12 +24,10 @@ import (
 	"github.com/harmonycloud/opensaola/internal/cache"
 	"github.com/harmonycloud/opensaola/internal/service/packages"
 	"github.com/harmonycloud/opensaola/internal/service/statusrule"
-	"k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/client-go/util/retry"
 
 	"github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/service/status"
@@ -85,69 +83,16 @@ func Check(ctx context.Context, cli client.Client, m *v1.MiddlewareOperatorBasel
 var OperatorBaselineCache = cache.New[string, v1.MiddlewareOperatorBaseline](0)
 
 func Get(ctx context.Context, cli client.Client, name, pkgName string) (v1.MiddlewareOperatorBaseline, error) {
-	key := fmt.Sprintf("%s/%s", pkgName, name)
-
-	baseline, err := k8s.GetMiddlewareOperatorBaseline(ctx, cli, name)
-	if err != nil && !errors.IsNotFound(err) {
-		return v1.MiddlewareOperatorBaseline{}, err
-	}
-	if baseline != nil && baseline.GetLabels()[v1.LabelPackageName] == pkgName {
-		OperatorBaselineCache.Set(key, *baseline.DeepCopy())
-		return *baseline.DeepCopy(), nil
-	}
-
-	cached, ok := OperatorBaselineCache.Get(key)
-	if ok {
-		return *cached.DeepCopy(), nil
-	} else {
-
-		var baselines []*v1.MiddlewareOperatorBaseline
-		baselines, err = packages.GetMiddlewareOperatorBaselines(ctx, cli, pkgName)
-		if err != nil {
-			return v1.MiddlewareOperatorBaseline{}, err
-		}
-		for _, middlewareOperatorBaseline := range baselines {
-			if middlewareOperatorBaseline.Name == name {
-				var metadata *packages.Metadata
-				metadata, err = packages.GetMetadata(ctx, cli, pkgName)
-				if err != nil {
-					return v1.MiddlewareOperatorBaseline{}, err
-				}
-				lbs := make(labels.Set)
-				lbs[v1.LabelComponent] = metadata.Name
-				lbs[v1.LabelPackageVersion] = metadata.Version
-				lbs[v1.LabelPackageName] = pkgName
-				middlewareOperatorBaseline.Labels = lbs
-				OperatorBaselineCache.Set(key, *middlewareOperatorBaseline.DeepCopy())
-				return *middlewareOperatorBaseline.DeepCopy(), nil
-			}
-		}
-	}
-
-	return v1.MiddlewareOperatorBaseline{}, fmt.Errorf("configuration %s not found", name)
-
-}
-
-// UpdateStatus updates the MiddlewareOperatorBaseline status
-func UpdateStatus(ctx context.Context, cli client.Client, m *v1.MiddlewareOperatorBaseline) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		// Get the CR
-		m.Status.ObservedGeneration = m.Generation
-		now, err := k8s.GetMiddlewareOperatorBaseline(ctx, cli, m.Name)
-		if err != nil {
-			return fmt.Errorf("get middleware operator baseline error: %w", err)
-		}
-
-		log.FromContext(ctx).V(1).Info("updating MiddlewareOperatorBaseline status", "version", now.ResourceVersion)
-		now.Status = m.Status
-
-		// Retry updating the CR
-		err = cli.Status().Update(ctx, now)
-		if err != nil {
-			return fmt.Errorf("update middleware operator baseline status error: %w", err)
-		}
-		return nil
-	})
+	return packages.CachedLoader[v1.MiddlewareOperatorBaseline, *v1.MiddlewareOperatorBaseline]{
+		Cache:      OperatorBaselineCache,
+		GetCluster: k8s.GetMiddlewareOperatorBaseline,
+		FindInPackage: func(ctx context.Context, cli client.Client, p, n string) (*v1.MiddlewareOperatorBaseline, error) {
+			return packages.FindByName(ctx, cli, p, n, packages.GetMiddlewareOperatorBaselines)
+		},
+		NotFoundError: func(n, _ string) error {
+			return fmt.Errorf("middlewareoperatorbaseline %s not found", n)
+		},
+	}.Get(ctx, cli, name, pkgName)
 }
 
 // Deploy deploys a MiddlewareOperatorBaseline

@@ -26,7 +26,6 @@ import (
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/packages"
 	"github.com/harmonycloud/opensaola/internal/service/status"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -65,47 +64,16 @@ var ErrActionBaselineNotFound = errors.New("action baseline not found")
 var ActionBaselineCache = cache.New[string, v1.MiddlewareActionBaseline](0)
 
 func Get(ctx context.Context, cli client.Client, name, pkgName string) (v1.MiddlewareActionBaseline, error) {
-	key := fmt.Sprintf("%s/%s", pkgName, name)
-
-	baseline, err := k8s.GetMiddlewareActionBaseline(ctx, cli, name)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return v1.MiddlewareActionBaseline{}, err
-	}
-	if baseline != nil && baseline.GetLabels()[v1.LabelPackageName] == pkgName {
-		ActionBaselineCache.Set(key, *baseline.DeepCopy())
-		return *baseline.DeepCopy(), nil
-	}
-
-	cached, ok := ActionBaselineCache.Get(key)
-	if ok {
-		return *cached.DeepCopy(), nil
-	} else {
-
-		var baselines []*v1.MiddlewareActionBaseline
-		baselines, err = packages.GetMiddlewareActionBaselines(ctx, cli, pkgName)
-		if err != nil {
-			return v1.MiddlewareActionBaseline{}, err
-		}
-		for _, actionBaseline := range baselines {
-			if actionBaseline.Name == name {
-				var metadata *packages.Metadata
-				metadata, err = packages.GetMetadata(ctx, cli, pkgName)
-				if err != nil {
-					return v1.MiddlewareActionBaseline{}, err
-				}
-				lbs := make(labels.Set)
-				lbs[v1.LabelComponent] = metadata.Name
-				lbs[v1.LabelPackageVersion] = metadata.Version
-				lbs[v1.LabelPackageName] = pkgName
-				actionBaseline.Labels = lbs
-				ActionBaselineCache.Set(key, *actionBaseline.DeepCopy())
-				return *actionBaseline.DeepCopy(), nil
-			}
-		}
-	}
-
-	return v1.MiddlewareActionBaseline{}, fmt.Errorf("%w: %q in package %q", ErrActionBaselineNotFound, name, pkgName)
-
+	return packages.CachedLoader[v1.MiddlewareActionBaseline, *v1.MiddlewareActionBaseline]{
+		Cache:      ActionBaselineCache,
+		GetCluster: k8s.GetMiddlewareActionBaseline,
+		FindInPackage: func(ctx context.Context, cli client.Client, p, n string) (*v1.MiddlewareActionBaseline, error) {
+			return packages.FindByName(ctx, cli, p, n, packages.GetMiddlewareActionBaselines)
+		},
+		NotFoundError: func(n, p string) error {
+			return fmt.Errorf("%w: %q in package %q", ErrActionBaselineNotFound, n, p)
+		},
+	}.Get(ctx, cli, name, pkgName)
 }
 
 // ValidateStepNames checks the keys used for step conditions and exposed outputs.

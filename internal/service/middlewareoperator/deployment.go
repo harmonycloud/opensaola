@@ -43,13 +43,6 @@ func buildDeployment(ctx context.Context, cli client.Client, action consts.Handl
 			log.FromContext(ctx).Info("build deployment finished")
 			conditionApplyOperator.Success(ctx, m.Generation)
 		}
-		errUpdateStatus := k8s.UpdateMiddlewareOperatorStatus(ctx, cli, m)
-		if errUpdateStatus != nil {
-			log.FromContext(ctx).Error(errUpdateStatus, "update middleware operator status error")
-			if err == nil {
-				err = errUpdateStatus
-			}
-		}
 	}()
 
 	deployment := new(appsv1.Deployment)

@@ -189,26 +189,27 @@ func UpdateMiddlewareOperatorStatus(ctx context.Context, cli client.Client, m *v
 
 		// ObservedGeneration must be monotonically increasing: avoid overwriting with a smaller value.
 		// Advancing ObservedGeneration is done by the controller upon successful convergence.
-		if m.Status.ObservedGeneration < now.Status.ObservedGeneration {
-			m.Status.ObservedGeneration = now.Status.ObservedGeneration
+		desiredStatus := *m.Status.DeepCopy()
+		if desiredStatus.ObservedGeneration < now.Status.ObservedGeneration {
+			desiredStatus.ObservedGeneration = now.Status.ObservedGeneration
 		}
-		m.Status.OperatorStatus = now.Status.OperatorStatus
-		m.Status.OperatorAvailable = now.Status.OperatorAvailable
-		m.Status.Ready = now.Status.Ready
-		m.Status.Runtime = now.Status.Runtime
+		desiredStatus.OperatorStatus = now.Status.OperatorStatus
+		desiredStatus.OperatorAvailable = now.Status.OperatorAvailable
+		desiredStatus.Ready = now.Status.Ready
+		desiredStatus.Runtime = now.Status.Runtime
 		// Configuration publication owns these fields and updates them between
 		// writes within one generation. A general status write must preserve them.
-		m.Status.RenderedConfigurationResources = now.Status.RenderedConfigurationResources
-		m.Status.RenderedConfigurationResourcesGeneration = now.Status.RenderedConfigurationResourcesGeneration
-		m.Status.PendingConfigurationWrite = now.Status.PendingConfigurationWrite
+		desiredStatus.RenderedConfigurationResources = now.Status.RenderedConfigurationResources
+		desiredStatus.RenderedConfigurationResourcesGeneration = now.Status.RenderedConfigurationResourcesGeneration
+		desiredStatus.PendingConfigurationWrite = now.Status.PendingConfigurationWrite
 
 		log.FromContext(ctx).V(1).Info("Update MiddlewareOperator status", "version", now.ResourceVersion)
 
-		if equality.Semantic.DeepEqual(now.Status, m.Status) {
+		if equality.Semantic.DeepEqual(now.Status, desiredStatus) {
 			return nil
 		}
 
-		now.Status = m.Status
+		now.Status = desiredStatus
 
 		// Retry updating the CR
 		err = cli.Status().Update(ctx, now)

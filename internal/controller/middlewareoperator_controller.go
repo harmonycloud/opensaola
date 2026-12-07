@@ -351,9 +351,16 @@ func (r *MiddlewareOperatorReconciler) handleDeployment(ctx context.Context, req
 				"expectedOwnerName", mo.Name,
 			)
 			// Regenerate resources
-			if err = middlewareoperator.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, consts.HandleActionPublish, mo); err != nil {
-				r.Recorder.Event(mo, "Warning", "BuildResource", err.Error())
-				return fmt.Errorf("failed to regenerate resources: %w", err)
+			regenerateErr := middlewareoperator.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, consts.HandleActionPublish, mo)
+			if statusErr := k8s.UpdateMiddlewareOperatorStatus(ctx, r.Client, mo); statusErr != nil {
+				log.FromContext(ctx).Error(statusErr, "failed to update MiddlewareOperator status after deployment regeneration", "namespace", mo.Namespace, "name", mo.Name)
+				if regenerateErr == nil {
+					return fmt.Errorf("failed to update status after regenerating resources: %w", statusErr)
+				}
+			}
+			if regenerateErr != nil {
+				r.Recorder.Event(mo, "Warning", "BuildResource", regenerateErr.Error())
+				return fmt.Errorf("failed to regenerate resources: %w", regenerateErr)
 			}
 		}
 	} else {

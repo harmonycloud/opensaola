@@ -251,12 +251,6 @@ func handleExtraResource(ctx context.Context, cli client.Client, act consts.Hand
 			log.FromContext(ctx).Info("extra resource finished", "action", act)
 			conditionBuildExtraResource.Success(ctx, m.Generation)
 		}
-		if updateErr := k8s.UpdateMiddlewareStatus(ctx, cli, m); updateErr != nil {
-			log.FromContext(ctx).Error(updateErr, "update middleware status error")
-			if err == nil {
-				err = updateErr
-			}
-		}
 	}()
 
 	var mcs []*v1.MiddlewareConfiguration
@@ -310,12 +304,6 @@ func buildCustomResource(ctx context.Context, cli client.Client, action consts.H
 				conditionApplyCluster.Failed(ctx, err.Error(), m.Generation)
 			} else {
 				conditionApplyCluster.Success(ctx, m.Generation)
-			}
-			if updateErr := k8s.UpdateMiddlewareStatus(ctx, cli, m); updateErr != nil {
-				log.FromContext(ctx).Error(updateErr, "update middleware status error")
-				if err == nil {
-					err = updateErr
-				}
 			}
 		}
 	}()

@@ -17,9 +17,14 @@ limitations under the License.
 package middlewareoperatorbaseline
 
 import (
+	"archive/tar"
+	"bytes"
+	"strings"
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/service/packages"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -29,6 +34,9 @@ func TestMiddlewareOperatorBaselineGetAndCacheIsolation(t *testing.T) {
 	t.Cleanup(OperatorBaselineCache.Clear)
 
 	scheme := newScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	mob := &v1.MiddlewareOperatorBaseline{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   "redis-mob",
@@ -61,5 +69,39 @@ func TestMiddlewareOperatorBaselineGetAndCacheIsolation(t *testing.T) {
 
 	if _, err := Get(t.Context(), emptyCli, "missing-mob", "missing-pkg"); err == nil {
 		t.Fatal("expected error for missing operator baseline and package")
+	}
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	metaYAML := []byte("name: redis\nversion: 1.0.0\n")
+	if err := tw.WriteHeader(&tar.Header{Name: "redis/metadata.yaml", Size: int64(len(metaYAML)), Typeflag: tar.TypeReg, Mode: 0o644}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(metaYAML); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	compressed, _, err := packages.Compress(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevNS := packages.DataNamespace
+	packages.SetDataNamespace("opensaola-data")
+	packages.SetAPIReader(nil)
+	t.Cleanup(func() {
+		packages.SetDataNamespace(prevNS)
+		packages.SetAPIReader(nil)
+		packages.InvalidatePackageCache("pkg-empty-mob")
+	})
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "pkg-empty-mob", Namespace: "opensaola-data", ResourceVersion: "1"},
+		Data:       map[string][]byte{packages.Release: compressed},
+	}
+	pkgOnlyCli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+	_, err = Get(t.Context(), pkgOnlyCli, "missing-mob", "pkg-empty-mob")
+	if err == nil || !strings.Contains(err.Error(), "middlewareoperatorbaseline missing-mob not found") {
+		t.Fatalf("expected middlewareoperatorbaseline not found error, got %v", err)
 	}
 }

@@ -51,10 +51,6 @@ func Check(ctx context.Context, cli client.Client, m *v1.Middleware) error {
 	conditionChecked := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeChecked)
 	if conditionChecked.Status != metav1.ConditionTrue || conditionChecked.ObservedGeneration < m.Generation {
 		conditionChecked.Success(ctx, m.Generation)
-		err := k8s.UpdateMiddlewareStatus(ctx, cli, m)
-		if err != nil {
-			return fmt.Errorf("failed to update Middleware status: %w", err)
-		}
 	}
 	return nil
 }
@@ -276,12 +272,6 @@ func TemplateParseWithBaseline(ctx context.Context, cli client.Client, m *v1.Mid
 		} else {
 			log.FromContext(ctx).Info("TemplateParseWithBaseline finished")
 			conditionTemplateParseWithBaseline.Success(ctx, m.Generation)
-		}
-		if updateErr := k8s.UpdateMiddlewareStatus(ctx, cli, m); updateErr != nil {
-			log.FromContext(ctx).Error(updateErr, "update middleware status error")
-			if err == nil {
-				err = updateErr
-			}
 		}
 	}()
 	return renderMiddlewareWithBaseline(ctx, cli, m)

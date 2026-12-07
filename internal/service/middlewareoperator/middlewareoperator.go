@@ -84,11 +84,6 @@ func Check(ctx context.Context, cli client.Client, m *v1.MiddlewareOperator) err
 		}
 	}
 
-	err := k8s.UpdateMiddlewareOperatorStatus(ctx, cli, m)
-	if err != nil {
-		return fmt.Errorf("failed to update MiddlewareOperator status: %w", err)
-	}
-	// }
 	return nil
 }
 
@@ -332,13 +327,6 @@ func handleExtraResource(ctx context.Context, cli client.Client, act consts.Hand
 			} else {
 				log.FromContext(ctx).Info("extra resource finished", "action", act)
 				conditionBuildExtraResource.Success(ctx, m.Generation)
-			}
-			updateErr := k8s.UpdateMiddlewareOperatorStatus(ctx, cli, m)
-			if updateErr != nil {
-				log.FromContext(ctx).Error(updateErr, "update middleware operator status error")
-				if err == nil {
-					err = updateErr
-				}
 			}
 		}
 	}()

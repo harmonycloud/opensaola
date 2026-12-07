@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/k8s"
@@ -191,10 +192,34 @@ func DeleteTemplateRenderedResources(ctx context.Context, cli client.Client, own
 	return errors.Join(problems...)
 }
 
+var legacyDeleteIdentityFallbacks atomic.Uint64
+
+// LegacyDeleteIdentityFallbackCount returns the cumulative count of deletions
+// that fell back to legacy template identity discovery because recorded
+// configuration inventory was missing.
+func LegacyDeleteIdentityFallbackCount() uint64 {
+	return legacyDeleteIdentityFallbacks.Load()
+}
+
+// ResetLegacyDeleteIdentityFallbackCount resets the legacy delete-identity
+// fallback counter. Intended for test isolation.
+func ResetLegacyDeleteIdentityFallbackCount() {
+	legacyDeleteIdentityFallbacks.Store(0)
+}
+
 func deleteReferencedConfiguration(ctx context.Context, cli client.Client, owner metav1.Object, mc *v1.MiddlewareConfiguration, cfg v1.Configuration, loadValues func() (*tools.TemplateValues, error), prepare prepareDeleteParameters) error {
 	if handled, err := retireRecordedConfiguration(ctx, cli, owner, mc); handled || err != nil {
 		return err
 	}
+	legacyDeleteIdentityFallbacks.Add(1)
+	log.FromContext(ctx).Info("falling back to legacy template delete-identity discovery",
+		"warning", true,
+		"path", "legacy",
+		"legacy_reason", "missing_rendered_configuration_inventory",
+		"ownerNamespace", owner.GetNamespace(),
+		"ownerName", owner.GetName(),
+		"configuration", mc.Name,
+	)
 	base, err := loadValues()
 	if err != nil {
 		return fmt.Errorf("get template values: %w", err)

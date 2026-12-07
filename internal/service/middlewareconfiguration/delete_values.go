@@ -16,6 +16,11 @@ limitations under the License.
 
 package middlewareconfiguration
 
+// Retirement boundary: delete_values.go supports legacy delete_identity.go
+// fallback discovery for pre-inventory owners lacking status.renderedConfigurationResources.
+// Remove together with delete_identity.go once live clusters converge on
+// inventory-recording releases and LegacyDeleteIdentityFallbackCount stays zero.
+
 import (
 	"bytes"
 	"context"

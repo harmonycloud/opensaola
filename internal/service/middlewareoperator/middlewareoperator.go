@@ -92,7 +92,18 @@ func Check(ctx context.Context, cli client.Client, m *v1.MiddlewareOperator) err
 	return nil
 }
 
-var updatingLocker sync.Mutex
+var updatingLocks sync.Map // map[string]*sync.Mutex
+
+func lockOperatorUpgrade(namespace, name string) func() {
+	key := namespace + "/" + name
+	raw, _ := updatingLocks.LoadOrStore(key, &sync.Mutex{})
+	mu, ok := raw.(*sync.Mutex)
+	if !ok {
+		mu = &sync.Mutex{}
+	}
+	mu.Lock()
+	return mu.Unlock
+}
 
 func targetUpgradeBaseline(m *v1.MiddlewareOperator) string {
 	if m == nil {
@@ -139,18 +150,28 @@ func markPackageUnavailable(ctx context.Context, conditionUpdating *status.Condi
 	return fmt.Errorf("%w: %s, timeout=%s", consts.ErrPackageUnavailableExceeded, message, defaultUpgradePackageUnavailableTimeout)
 }
 
-func ReplacePackage(ctx context.Context, cli client.Client, m *v1.MiddlewareOperator) error {
+func ReplacePackage(ctx context.Context, cli client.Client, m *v1.MiddlewareOperator) (retErr error) {
 	// If the upgrade annotation exists, start the upgrade flow
 	_, ok := m.GetAnnotations()[v1.LabelUpdate]
 	if ok {
-		updatingLocker.Lock()
-		defer updatingLocker.Unlock()
+		unlock := lockOperatorUpgrade(m.Namespace, m.Name)
+		defer unlock()
 		mo, err := k8s.GetMiddlewareOperator(ctx, cli, m.Name, m.Namespace)
 		if err != nil {
 			return fmt.Errorf("failed to get MiddlewareOperator: %w", err)
 		}
 		if _, ok = mo.GetAnnotations()[v1.LabelUpdate]; !ok {
-			return errors.New("no upgrade annotation found, skipping")
+			log.FromContext(ctx).V(1).Info("upgrade annotation already cleared on cluster MiddlewareOperator, skipping", "namespace", m.Namespace, "name", m.Name)
+			if len(m.Annotations) > 0 {
+				cleaned := make(map[string]string, len(m.Annotations))
+				for k, v := range m.Annotations {
+					if k != v1.LabelUpdate {
+						cleaned[k] = v
+					}
+				}
+				m.Annotations = cleaned
+			}
+			return nil
 		}
 		conditionChecked := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeChecked)
 		conditionUpdating := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeUpdating)
@@ -160,17 +181,17 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.MiddlewareOper
 			return err
 		}
 		defer func() {
-			if err != nil && !errors.Is(err, consts.ErrPackageNotReady) {
-				log.FromContext(ctx).Error(err, "failed to upgrade MiddlewareOperator")
-				conditionUpdating.Failed(ctx, err.Error(), m.Generation)
-			} else if err == nil {
+			if retErr != nil && !errors.Is(retErr, consts.ErrPackageNotReady) {
+				log.FromContext(ctx).Error(retErr, "failed to upgrade MiddlewareOperator")
+				conditionUpdating.Failed(ctx, retErr.Error(), m.Generation)
+			} else if retErr == nil {
 				log.FromContext(ctx).Info("MiddlewareOperator upgrade succeeded")
 				conditionUpdating.Success(ctx, m.Generation)
 			}
 			if updateErr := k8s.UpdateMiddlewareOperatorStatus(ctx, cli, m); updateErr != nil {
 				log.FromContext(ctx).Error(updateErr, "failed to update MiddlewareOperator status during upgrade")
-				if err == nil {
-					err = updateErr
+				if retErr == nil {
+					retErr = updateErr
 				}
 			}
 		}()
@@ -226,7 +247,7 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.MiddlewareOper
 			targetBaseline := targetUpgradeBaseline(m)
 
 			// Parse the new package
-			if err := skipNoOperatorResource(ctx, cli, m); err == nil {
+			if skipErr := skipNoOperatorResource(ctx, cli, m); skipErr == nil {
 				_, err = packages.GetMiddlewareOperatorBaseline(ctx, cli, targetBaseline, mp[0].Name)
 				if err != nil {
 					return err
@@ -291,8 +312,8 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.MiddlewareOper
 				return err
 			}
 			// Refresh cache after successful upgrade
-			if _, err := k8s.GetMiddlewareOperator(ctx, cli, m.Name, m.Namespace); err != nil {
-				log.FromContext(ctx).Info("failed to refresh MiddlewareOperator cache", "warning", true, "namespace", m.Namespace, "name", m.Name, "err", err)
+			if _, refreshErr := k8s.GetMiddlewareOperator(ctx, cli, m.Name, m.Namespace); refreshErr != nil {
+				log.FromContext(ctx).Info("failed to refresh MiddlewareOperator cache", "warning", true, "namespace", m.Namespace, "name", m.Name, "err", refreshErr)
 			}
 		}
 	}

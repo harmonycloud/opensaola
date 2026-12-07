@@ -73,8 +73,8 @@ func Get(ctx context.Context, cli client.Client, name, pkgName string) (v1.Middl
 		return v1.MiddlewareActionBaseline{}, err
 	}
 	if baseline != nil && baseline.GetLabels()[v1.LabelPackageName] == pkgName {
-		ActionBaselineCache.Set(key, *baseline)
-		return *baseline, nil
+		ActionBaselineCache.Set(key, *baseline.DeepCopy())
+		return *baseline.DeepCopy(), nil
 	}
 
 	cached, ok := ActionBaselineCache.Get(key)

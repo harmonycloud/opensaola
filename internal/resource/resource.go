@@ -21,6 +21,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/resource/logger"
 	"github.com/harmonycloud/opensaola/internal/service/middlewareactionbaseline"
@@ -43,8 +44,18 @@ func Initialize() {
 	logger.Initialize(zerolog.Level(lv))
 }
 
+const defaultCacheCleanupInterval = 3600 * time.Second
+
+func cacheCleanupInterval() time.Duration {
+	secs := viper.GetInt64("cache_cleanup_interval")
+	if secs <= 0 {
+		return defaultCacheCleanupInterval
+	}
+	return time.Duration(secs) * time.Second
+}
+
 func InitCacheCleanupTimer(ctx context.Context) {
-	ticker := time.NewTicker(time.Duration(viper.GetInt64("cache_cleanup_interval")) * time.Second)
+	ticker := time.NewTicker(cacheCleanupInterval())
 	defer ticker.Stop()
 	for {
 		select {
@@ -67,18 +78,27 @@ func InitActionsCleanupTimer(ctx context.Context, cli client.Client) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			l := log.FromContext(ctx)
-			actions, err := k8s.ListMiddlewareActions(ctx, cli, "", nil)
-			if err != nil {
-				l.Error(err, "list middleware actions error")
-				continue
-			}
-			for _, action := range actions {
-				if -action.GetCreationTimestamp().Sub(time.Now()) > (time.Duration(viper.GetInt64("cache_cleanup_interval")) * time.Second) {
-					if err := k8s.DeleteMiddlewareAction(ctx, cli, &action); err != nil {
-						l.Error(err, "failed to delete expired MiddlewareAction", "namespace", action.Namespace, "name", action.Name)
-					}
-				}
+			cleanupExpiredActions(ctx, cli, cacheCleanupInterval())
+		}
+	}
+}
+
+func cleanupExpiredActions(ctx context.Context, cli client.Client, maxAge time.Duration) {
+	l := log.FromContext(ctx)
+	actions, err := k8s.ListMiddlewareActions(ctx, cli, "", nil)
+	if err != nil {
+		l.Error(err, "list middleware actions error")
+		return
+	}
+	now := time.Now()
+	for i := range actions {
+		action := &actions[i]
+		if action.Status.State == v1.StateUpdating {
+			continue
+		}
+		if now.Sub(action.GetCreationTimestamp().Time) > maxAge {
+			if err := k8s.DeleteMiddlewareAction(ctx, cli, action); err != nil {
+				l.Error(err, "failed to delete expired MiddlewareAction", "namespace", action.Namespace, "name", action.Name)
 			}
 		}
 	}

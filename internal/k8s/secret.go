@@ -20,8 +20,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/harmonycloud/opensaola/internal/cache"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -96,8 +94,6 @@ func UpdateSecret(ctx context.Context, cli client.Client, s *corev1.Secret) erro
 	})
 }
 
-var SecretCache = cache.New[string, corev1.Secret](0)
-
 // GetSecret retrieves a Secret resource.
 func GetSecret(ctx context.Context, cli client.Client, name, namespace string) (*corev1.Secret, error) {
 	s := new(corev1.Secret)
@@ -108,7 +104,6 @@ func GetSecret(ctx context.Context, cli client.Client, name, namespace string) (
 	if err != nil {
 		return nil, err
 	}
-	SecretCache.Set(types.NamespacedName{Name: name, Namespace: namespace}.String(), *s)
 	return s, nil
 }
 

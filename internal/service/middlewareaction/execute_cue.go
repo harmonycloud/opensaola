@@ -17,7 +17,6 @@ limitations under the License.
 package middlewareaction
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -41,7 +40,6 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	kjson "sigs.k8s.io/json"
@@ -145,7 +143,7 @@ func executeCue(ctx *context.Context, cli client.Client, step v1.Step, m *v1.Mid
 				}, scheme.ParameterCodec)
 
 			var cfg *rest.Config
-			cfg, err = ctrl.GetConfig()
+			cfg, err = kubeclient.GetRestConfig()
 			if err != nil {
 				return fmt.Errorf("get kubeconfig error: %w", err)
 			}
@@ -156,13 +154,19 @@ func executeCue(ctx *context.Context, cli client.Client, step v1.Step, m *v1.Mid
 				return err
 			}
 
-			var stdout, stderr bytes.Buffer
-			err = executor.StreamWithContext(*ctx, remotecommand.StreamOptions{
-				Stdout: &stdout,
-				Stderr: &stderr,
+			execCtx, cancel := context.WithTimeout(*ctx, cmdStepTimeout)
+			defer cancel()
+			stdout := newCappedBuffer(maxActionCommandOutputBytes)
+			stderr := newCappedBuffer(maxActionCommandOutputBytes)
+			err = executor.StreamWithContext(execCtx, remotecommand.StreamOptions{
+				Stdout: stdout,
+				Stderr: stderr,
 				Tty:    false,
 			})
 			if err != nil {
+				if execCtx.Err() != nil {
+					err = fmt.Errorf("%w: %w", execCtx.Err(), err)
+				}
 				return kubectlExecError(err, execCommand, stdout.Bytes(), stderr.Bytes())
 			}
 

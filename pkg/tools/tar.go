@@ -20,6 +20,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 )
@@ -38,10 +39,17 @@ func (t *TarInfo) ReadFile(name string) ([]byte, error) {
 	return nil, errors.New("file not found")
 }
 
+const (
+	maxTarTotalBytes = 64 << 20
+	maxTarFileCount  = 4096
+)
+
 func ReadTarInfo(data []byte) (*TarInfo, error) {
 	info := new(TarInfo)
 	info.Files = make(map[string][]byte)
 	tr := tar.NewReader(bytes.NewBuffer(data))
+	var totalBytes int64
+	var fileCount int
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -51,13 +59,26 @@ func ReadTarInfo(data []byte) (*TarInfo, error) {
 		}
 
 		if hdr.Typeflag == tar.TypeReg {
-			dirs := strings.Split(hdr.Name, "/")
-			name := strings.Join(dirs[1:], "/")
-
-			info.Files[name], err = io.ReadAll(tr)
+			fileCount++
+			if fileCount > maxTarFileCount {
+				return nil, fmt.Errorf("tar archive exceeds max file count %d", maxTarFileCount)
+			}
+			remaining := maxTarTotalBytes - totalBytes
+			if hdr.Size > remaining {
+				return nil, fmt.Errorf("tar archive exceeds max total uncompressed size %d bytes", maxTarTotalBytes)
+			}
+			content, err := io.ReadAll(io.LimitReader(tr, remaining+1))
 			if err != nil {
 				return nil, err
 			}
+			if int64(len(content)) > remaining {
+				return nil, fmt.Errorf("tar archive exceeds max total uncompressed size %d bytes", maxTarTotalBytes)
+			}
+			totalBytes += int64(len(content))
+			dirs := strings.Split(hdr.Name, "/")
+			name := strings.Join(dirs[1:], "/")
+
+			info.Files[name] = content
 		}
 	}
 	return info, nil

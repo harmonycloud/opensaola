@@ -19,6 +19,8 @@ package tools
 import (
 	"archive/tar"
 	"bytes"
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -239,4 +241,52 @@ func keysOf(m map[string][]byte) []string {
 		keys = append(keys, k)
 	}
 	return keys
+}
+
+func TestReadTarInfo_RejectsExcessiveFileCount(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for i := range maxTarFileCount + 1 {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     fmt.Sprintf("pkg/file-%d.txt", i),
+			Size:     0,
+			Typeflag: tar.TypeReg,
+			Mode:     0o644,
+		}); err != nil {
+			t.Fatalf("write header %d: %v", i, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	if _, err := ReadTarInfo(buf.Bytes()); err == nil || !strings.Contains(err.Error(), "max file count") {
+		t.Fatalf("expected max file count error, got %v", err)
+	}
+}
+
+func TestReadTarInfo_RejectsOversizedTotalBytes(t *testing.T) {
+	t.Parallel()
+	chunk := make([]byte, (maxTarTotalBytes/2)+1024)
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for i := range 2 {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     fmt.Sprintf("pkg/part-%d.bin", i),
+			Size:     int64(len(chunk)),
+			Typeflag: tar.TypeReg,
+			Mode:     0o644,
+		}); err != nil {
+			t.Fatalf("write header %d: %v", i, err)
+		}
+		if _, err := tw.Write(chunk); err != nil {
+			t.Fatalf("write payload %d: %v", i, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	if _, err := ReadTarInfo(buf.Bytes()); err == nil || !strings.Contains(err.Error(), "max total uncompressed size") {
+		t.Fatalf("expected max total size error, got %v", err)
+	}
 }

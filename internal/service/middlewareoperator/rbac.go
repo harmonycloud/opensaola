@@ -54,8 +54,10 @@ func handleRBAC(ctx context.Context, cli client.Client, act consts.HandleAction,
 			}
 			errUpdateStatus := k8s.UpdateMiddlewareOperatorStatus(ctx, cli, m)
 			if errUpdateStatus != nil {
-				err = errUpdateStatus
-				log.FromContext(ctx).Error(err, "update middleware operator status error")
+				log.FromContext(ctx).Error(errUpdateStatus, "update middleware operator status error")
+				if err == nil {
+					err = errUpdateStatus
+				}
 			}
 		}
 	}()

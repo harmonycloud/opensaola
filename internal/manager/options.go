@@ -25,6 +25,7 @@ import (
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/k8s/kubeclient"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
+	"github.com/harmonycloud/opensaola/internal/service/packages"
 	corev1 "k8s.io/api/core/v1"
 	ext "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -77,6 +78,7 @@ func SecretCacheOptions() cache.ByObject {
 		Label: consts.OpenSaolaProjectSelector(v1.LabelProject),
 		Transform: func(obj interface{}) (interface{}, error) {
 			if secret, ok := obj.(*corev1.Secret); ok {
+				packages.RecordSecretDataDigest(secret)
 				secret.Data = nil
 			}
 			return obj, nil

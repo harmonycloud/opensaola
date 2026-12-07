@@ -362,15 +362,12 @@ func (r *MiddlewareOperatorReconciler) handleDeployment(ctx context.Context, req
 	return nil
 }
 
-// SetupWithManager sets up the controller with the Manager.
-func (r *MiddlewareOperatorReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	b := ctrl.NewControllerManagedBy(mgr)
-
+func middlewareOperatorUpdatePredicate() predicate.Predicate {
 	// For: MiddlewareOperator — skip status-only updates, allow spec/metadata changes.
 	// Cannot use GenerationChangedPredicate because annotation changes (e.g. upgrade-triggered
 	// middleware.cn/update) do not bump generation, which would cause missed upgrade reconciles.
 	// Consistent with the Middleware controller filtering strategy.
-	moPred := predicate.Funcs{
+	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			oldObj, ok := e.ObjectOld.(*v1.MiddlewareOperator)
 			if !ok {
@@ -380,16 +377,22 @@ func (r *MiddlewareOperatorReconciler) SetupWithManager(mgr ctrl.Manager) error 
 			if !ok {
 				return true
 			}
-			if !equality.Semantic.DeepEqual(oldObj.Status, newObj.Status) {
-				return false
+			if metadataChanged(oldObj, newObj) || !equality.Semantic.DeepEqual(oldObj.Spec, newObj.Spec) {
+				return true
 			}
-			return true
+			return equality.Semantic.DeepEqual(oldObj.Status, newObj.Status)
 		},
 	}
-	b = b.For(&v1.MiddlewareOperator{}, builder.WithPredicates(moPred))
+}
 
-	// Owns: Deployment — skip Deployment status-only updates (only enqueue on spec/labels/annotations changes)
-	b = b.Owns(&appsv1.Deployment{}, builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+// SetupWithManager sets up the controller with the Manager.
+func (r *MiddlewareOperatorReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	b := ctrl.NewControllerManagedBy(mgr)
+
+	b = b.For(&v1.MiddlewareOperator{}, builder.WithPredicates(middlewareOperatorUpdatePredicate()))
+
+	// Owns: Deployment — skip Deployment status-only updates while enqueueing spec, label, annotation, finalizer, and deletion updates
+	b = b.Owns(&appsv1.Deployment{}, builder.WithPredicates(operatorDeploymentUpdatePredicate()))
 
 	return b.Named("middlewareoperator").WithOptions(concurrency.ControllerOptions("MIDDLEWAREOPERATOR", 1)).Complete(r)
 }

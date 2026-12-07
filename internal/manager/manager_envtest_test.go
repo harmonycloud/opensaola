@@ -27,11 +27,13 @@ import (
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/k8s/kubeclient"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/packages"
 	"github.com/harmonycloud/opensaola/internal/service/synchronizer"
 	"github.com/harmonycloud/opensaola/internal/service/watcher"
 	"github.com/harmonycloud/opensaola/internal/testutil"
+	"github.com/harmonycloud/opensaola/pkg/tools"
 	"github.com/spf13/viper"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -70,6 +72,8 @@ func TestManagerRuntimeWiringAndSecretTransformEnvtest(t *testing.T) {
 		k8s.ConfigureManagedResources(nil)
 		k8s.ConfigureIntentSchemaArchive("", nil)
 		k8s.ConfigureResourceIntents(nil)
+		kubeclient.SetRestConfig(nil)
+		tools.ResetCapabilitiesCache()
 		watcher.StopAllCRWatchers()
 		synchronizer.StopAllSyncCustomResources()
 	})
@@ -92,6 +96,14 @@ func TestManagerRuntimeWiringAndSecretTransformEnvtest(t *testing.T) {
 	}
 	if err := WireRuntimeDependencies(bizCfg, mgr); err != nil {
 		t.Fatalf("WireRuntimeDependencies() error = %v", err)
+	}
+	restCfg, err := kubeclient.GetRestConfig()
+	if err != nil {
+		t.Fatalf("kubeclient.GetRestConfig() error = %v", err)
+	}
+	if restCfg.Host != bizCfg.Host || restCfg.QPS != bizCfg.QPS || restCfg.Burst != bizCfg.Burst {
+		t.Fatalf("unexpected injected kubeclient config: got (%s, qps=%.0f, burst=%d), want (%s, qps=%.0f, burst=%d)",
+			restCfg.Host, restCfg.QPS, restCfg.Burst, bizCfg.Host, bizCfg.QPS, bizCfg.Burst)
 	}
 	if err := RegisterControllers(mgr); err != nil {
 		t.Fatalf("RegisterControllers() error = %v", err)

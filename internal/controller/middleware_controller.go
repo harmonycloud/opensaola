@@ -329,15 +329,14 @@ func (r *MiddlewareReconciler) deleteMiddleware(ctx context.Context, mid *v1.Mid
 	if err != nil && !apiErrors.IsNotFound(err) {
 		return err
 	}
+	k8s.MiddlewareCache.Delete(client.ObjectKeyFromObject(mid).String())
 	r.Recorder.Event(mid, "Normal", "Deleted", "Middleware cleanup completed")
 	logger.Info("Middleware deletion cleanup completed", "finalizer_action", "remove", "cleanup_result", cleanupResult)
 	return nil
 }
 
-// SetupWithManager sets up the controller with the Manager.
-func (r *MiddlewareReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// Define predicate filter
-	pred := predicate.Funcs{
+func middlewareUpdatePredicate() predicate.Predicate {
+	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			// Skip status-only update events
 			oldObj, ok := e.ObjectOld.(*v1.Middleware)
@@ -352,21 +351,24 @@ func (r *MiddlewareReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			// observer even when this update also carries a status change.
 			synchronizer.NotifyWorkloadReferenceChange(oldObj, newObj)
 
-			// Compare whether status has changed
-			if !equality.Semantic.DeepEqual(oldObj.Status, newObj.Status) {
-				return false // Skip status updates
+			// Allow updates when spec or metadata fields changed even if status also changed in the same event.
+			if metadataChanged(oldObj, newObj) || !equality.Semantic.DeepEqual(oldObj.Spec, newObj.Spec) {
+				return true
 			}
 
-			// Allow metadata or other field update events
-			return true
+			// Skip status-only updates; allow unchanged-status updates.
+			return equality.Semantic.DeepEqual(oldObj.Status, newObj.Status)
 		},
 	}
+}
 
+// SetupWithManager sets up the controller with the Manager.
+func (r *MiddlewareReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1.Middleware{}).
 		WatchesRawSource(source.Channel(watcher.MiddlewareReconcileEvents(), &handler.EnqueueRequestForObject{})).
 		Named("middleware").
-		WithEventFilter(pred).
+		WithEventFilter(middlewareUpdatePredicate()).
 		WithOptions(concurrency.ControllerOptions("MIDDLEWARE", 1)).
 		Complete(r)
 }

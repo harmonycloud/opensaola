@@ -197,7 +197,11 @@ func finalizePackageSecret(ctx context.Context, cli client.Client, secret *corev
 		delete(secret.Annotations, v1.AnnotationUninstallError)
 	}
 	controllerutil.RemoveFinalizer(secret, v1.FinalizerPackageSecret)
-	return cli.Patch(ctx, secret, patch)
+	if err := cli.Patch(ctx, secret, patch); err != nil {
+		return err
+	}
+	packages.InvalidatePackageCache(secret.Name)
+	return nil
 }
 
 func Check(ctx context.Context, cli client.Client, mp *v1.MiddlewarePackage) error {
@@ -396,6 +400,7 @@ func HandleSecret(ctx context.Context, cli client.Client, secret *corev1.Secret,
 				log.FromContext(ctx).Error(err, "failed to update package resource", "name", secret.Name)
 				return err
 			}
+			packages.InvalidatePackageCache(secret.Name)
 		}
 
 	case consts.HandleActionDelete:
@@ -417,7 +422,11 @@ func HandleSecret(ctx context.Context, cli client.Client, secret *corev1.Secret,
 		if len(usages) != 0 {
 			return fmt.Errorf("%s", formatPackageUsageMessage(mp.Name, usages))
 		}
-		return client.IgnoreNotFound(k8s.DeleteMiddlewarePackage(ctx, cli, mp))
+		if err := client.IgnoreNotFound(k8s.DeleteMiddlewarePackage(ctx, cli, mp)); err != nil {
+			return err
+		}
+		packages.InvalidatePackageCache(secret.Name)
+		return nil
 	}
 
 	return nil

@@ -807,8 +807,11 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 			}
 		}
 
-		if _, ok := nowMid.GetAnnotations()[v1.AnnotationOppositeClusterId]; ok {
-			nowMid.Status.CustomResources.Disaster.Data.OppositeClusterId = nowMid.GetAnnotations()[v1.AnnotationOppositeClusterId]
+		if oppID, ok := nowMid.GetAnnotations()[v1.AnnotationOppositeClusterId]; ok {
+			if nowMid.Status.CustomResources.Disaster.Data == nil {
+				nowMid.Status.CustomResources.Disaster.Data = new(v1.Data)
+			}
+			nowMid.Status.CustomResources.Disaster.Data.OppositeClusterId = oppID
 		}
 	}
 

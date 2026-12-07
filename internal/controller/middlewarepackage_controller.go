@@ -21,13 +21,13 @@ import (
 	"strings"
 	"time"
 
-	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/middlewarepackage"
+	"github.com/harmonycloud/opensaola/internal/service/packages"
 	corev1 "k8s.io/api/core/v1"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -175,6 +175,9 @@ func (r *MiddlewarePackageReconciler) secretPredicate() predicate.Predicate {
 			return r.isOpenSaolaSecret(e.Object)
 		},
 		DeleteFunc: func(e event.DeleteEvent) bool {
+			if s, ok := e.Object.(*corev1.Secret); ok {
+				packages.ForgetSecretDataDigest(s)
+			}
 			return r.isOpenSaolaSecret(e.Object)
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
@@ -190,8 +193,8 @@ func (r *MiddlewarePackageReconciler) secretPredicate() predicate.Predicate {
 				return true
 			}
 
-			// Only enqueue on meaningful content changes; skip metadata-only (labels/resourceVersion) updates to avoid unnecessary reconciles
-			if !equality.Semantic.DeepEqual(oldSecret.Data, newSecret.Data) {
+			// Only enqueue on meaningful content changes (checking recorded Data digests when Transform stripped Secret.Data); skip metadata-only updates
+			if packages.SecretDataDigestChanged(oldSecret, newSecret) {
 				return true
 			}
 			if annotationChanged(oldSecret, newSecret, v1.LabelInstall) {

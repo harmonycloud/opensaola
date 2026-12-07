@@ -21,6 +21,7 @@ import (
 
 	"github.com/harmonycloud/opensaola/internal/controller"
 	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/k8s/kubeclient"
 	"github.com/harmonycloud/opensaola/internal/service/packages"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -30,6 +31,8 @@ import (
 
 // WireRuntimeDependencies configures package/k8s APIReaders and intent schema resolution.
 func WireRuntimeDependencies(cfg *rest.Config, mgr ctrl.Manager) error {
+	kubeclient.SetRestConfig(cfg)
+
 	// Set APIReader so packages.Get() bypasses the cache (which strips Secret.Data).
 	packages.SetAPIReader(mgr.GetAPIReader())
 

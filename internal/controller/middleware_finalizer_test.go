@@ -200,8 +200,12 @@ func TestMiddlewareFinalizerRetriesPrimaryDeletion(t *testing.T) {
 	g.Expect(metav1.IsControlledBy(live, mid)).To(BeTrue())
 
 	f.r.Client = f.cli
+	k8s.MiddlewareCache.Set(key.String(), *mid.DeepCopy())
+	t.Cleanup(func() { k8s.MiddlewareCache.Delete(key.String()) })
 	_, err = f.r.Reconcile(ctx, req)
 	g.Expect(err).NotTo(HaveOccurred())
+	_, stillCached := k8s.MiddlewareCache.Get(key.String())
+	g.Expect(stillCached).To(BeFalse(), "MiddlewareCache entry should be evicted after deletion")
 	g.Expect(apierrors.IsNotFound(f.cli.Get(ctx, key, live))).To(BeTrue(), "primary")
 	g.Expect(apierrors.IsNotFound(f.cli.Get(ctx, key, mid))).To(BeTrue(), "owner")
 	g.Expect(f.cli.Get(ctx, client.ObjectKeyFromObject(f.baseline), &v1.MiddlewareBaseline{})).To(Succeed())

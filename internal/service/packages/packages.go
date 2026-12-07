@@ -273,11 +273,23 @@ func Compress(data []byte) ([]byte, int, error) {
 	return buf.Bytes(), num, nil
 }
 
+const maxDecompressedPackageBytes = 64 << 20
+
+// DeCompress decompresses zstd-compressed package data, enforcing an upper
+// size bound to protect against compression bombs.
 func DeCompress(data []byte) ([]byte, error) {
 	buf := bytes.NewBuffer(data)
 	decoder, err := zstd.NewReader(buf, zstd.IgnoreChecksum(true))
 	if err != nil {
 		return nil, err
 	}
-	return io.ReadAll(decoder)
+	defer decoder.Close()
+	out, err := io.ReadAll(io.LimitReader(decoder, maxDecompressedPackageBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(out)) > maxDecompressedPackageBytes {
+		return nil, fmt.Errorf("decompressed package exceeds %d byte limit", maxDecompressedPackageBytes)
+	}
+	return out, nil
 }

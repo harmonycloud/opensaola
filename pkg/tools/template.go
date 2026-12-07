@@ -22,7 +22,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"text/template"
+	"time"
 
 	"github.com/Masterminds/sprig/v3"
 	"github.com/google/uuid"
@@ -229,6 +231,91 @@ const TemplateValuesPreActionNameKey = "PreActionName"
 
 var toolsLog = ctrl.Log.WithName("tools")
 
+const (
+	capabilitiesCacheTTL = 5 * time.Minute
+	capabilitiesErrorTTL = 30 * time.Second
+)
+
+type capabilitiesSnapshot struct {
+	kubeVersion KubeVersion
+	apiVersions *APIVersions
+	expiresAt   time.Time
+}
+
+var (
+	capabilitiesMu     sync.Mutex
+	cachedCapabilities *capabilitiesSnapshot
+	getDiscoveryClient = func() (discovery.DiscoveryInterface, error) {
+		return kubeclient.GetDiscoveryClient()
+	}
+	capabilitiesNow = time.Now
+)
+
+// ResetCapabilitiesCache clears cached Kubernetes version and API discovery metadata.
+func ResetCapabilitiesCache() {
+	capabilitiesMu.Lock()
+	cachedCapabilities = nil
+	capabilitiesMu.Unlock()
+}
+
+func getCachedCapabilities(ctx context.Context) (KubeVersion, *APIVersions) {
+	capabilitiesMu.Lock()
+	defer capabilitiesMu.Unlock()
+
+	now := capabilitiesNow()
+	if cachedCapabilities != nil && now.Before(cachedCapabilities.expiresAt) {
+		return cachedCapabilities.kubeVersion, cachedCapabilities.apiVersions
+	}
+
+	empty := &APIVersions{
+		versions:  make(map[string]bool),
+		resources: make(map[string]bool),
+	}
+
+	// Discovery is best-effort: environments without a kubeconfig (unit tests,
+	// CI) must still render templates. Mirror the tolerant behavior used for
+	// buildAPIVersions below instead of failing the whole render.
+	disCli, err := getDiscoveryClient()
+	if err != nil {
+		log.FromContext(ctx).Info("Failed to get discovery client, rendering with empty capabilities", "error", err)
+		cachedCapabilities = &capabilitiesSnapshot{
+			apiVersions: empty,
+			expiresAt:   now.Add(capabilitiesErrorTTL),
+		}
+		return KubeVersion{}, empty
+	}
+
+	var kv KubeVersion
+	healthy := true
+	if serverVersion, verr := disCli.ServerVersion(); verr != nil {
+		log.FromContext(ctx).Info("Failed to get server version, rendering with empty kube version", "error", verr)
+		healthy = false
+	} else {
+		kv.Version = serverVersion.String()
+		kv.Major = serverVersion.Major
+		kv.Minor = serverVersion.Minor
+		kv.GitVersion = serverVersion.GitVersion
+	}
+
+	apiVersions, err := buildAPIVersions(disCli)
+	if err != nil {
+		log.FromContext(ctx).Info("Failed to build API versions", "error", err)
+		apiVersions = empty
+		healthy = false
+	}
+
+	ttl := capabilitiesCacheTTL
+	if !healthy {
+		ttl = capabilitiesErrorTTL
+	}
+	cachedCapabilities = &capabilitiesSnapshot{
+		kubeVersion: kv,
+		apiVersions: apiVersions,
+		expiresAt:   now.Add(ttl),
+	}
+	return kv, apiVersions
+}
+
 // buildAPIVersions retrieves all API versions and resources from the Discovery Client.
 func buildAPIVersions(disCli discovery.DiscoveryInterface) (*APIVersions, error) {
 	av := &APIVersions{
@@ -315,39 +402,8 @@ func GetTemplateValues(ctx context.Context, quoter Quoter) (*TemplateValues, err
 
 	templateValues.Step = ctxkeys.StepFrom(ctx)
 
-	// Discovery is best-effort: environments without a kubeconfig (unit tests,
-	// CI) must still render templates. Mirror the tolerant behavior used for
-	// buildAPIVersions below instead of failing the whole render.
-	disCli, err := kubeclient.GetDiscoveryClient()
-	if err != nil {
-		log.FromContext(ctx).Info("Failed to get discovery client, rendering with empty capabilities", "error", err)
-		templateValues.Capabilities.APIVersions = &APIVersions{
-			versions:  make(map[string]bool),
-			resources: make(map[string]bool),
-		}
-		return templateValues, nil
-	}
-
-	if serverVersion, verr := disCli.ServerVersion(); verr != nil {
-		log.FromContext(ctx).Info("Failed to get server version, rendering with empty kube version", "error", verr)
-	} else {
-		templateValues.Capabilities.KubeVersion.Version = serverVersion.String()
-		templateValues.Capabilities.KubeVersion.Major = serverVersion.Major
-		templateValues.Capabilities.KubeVersion.Minor = serverVersion.Minor
-		templateValues.Capabilities.KubeVersion.GitVersion = serverVersion.GitVersion
-	}
-
-	// Build APIVersions
-	apiVersions, err := buildAPIVersions(disCli)
-	if err != nil {
-		// If building API versions fails, log but don't block the overall flow
-		log.FromContext(ctx).Info("Failed to build API versions", "error", err)
-		// Create an empty APIVersions to avoid nil pointer
-		apiVersions = &APIVersions{
-			versions:  make(map[string]bool),
-			resources: make(map[string]bool),
-		}
-	}
+	kv, apiVersions := getCachedCapabilities(ctx)
+	templateValues.Capabilities.KubeVersion = kv
 	templateValues.Capabilities.APIVersions = apiVersions
 
 	return templateValues, nil

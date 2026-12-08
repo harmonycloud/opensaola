@@ -20,16 +20,20 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.yaml.in/yaml/v3"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/managedfields"
 	"k8s.io/client-go/discovery"
@@ -59,25 +63,34 @@ type IntentSchemaResolver interface {
 	Resolve(context.Context, schema.GroupVersionKind) (managedfields.TypeConverter, string, error)
 }
 
+type intentSchemaIndexCache struct {
+	etag  string
+	paths map[string]handler3.OpenAPIV3DiscoveryGroupVersion
+}
+
 type intentSchemaCacheEntry struct {
 	version   string // discovery URL, or a body digest for unversioned documents
+	etag      string // HTTP ETag for conditional revalidation
 	converter managedfields.TypeConverter
 	topology  *smdschema.Schema
 	roots     map[schema.GroupVersionKind][]string
+	modelsMu  sync.RWMutex
 	models    map[schema.GroupVersionKind]*resolvedIntentModel
 }
 
 type intentSchemaGroup struct {
 	users int // protected by the resolver mutex
 	gate  chan struct{}
-	entry *intentSchemaCacheEntry
+	entry atomic.Pointer[intentSchemaCacheEntry]
 }
 
 // LiveIntentSchemaResolver provides schema lookup and manager startup preloading.
 type LiveIntentSchemaResolver struct {
-	client rest.Interface
-	mu     sync.Mutex
-	groups map[schema.GroupVersion]*intentSchemaGroup
+	client     rest.Interface
+	httpClient *http.Client
+	index      atomic.Pointer[intentSchemaIndexCache]
+	mu         sync.RWMutex
+	groups     map[schema.GroupVersion]*intentSchemaGroup
 }
 
 // NewIntentSchemaResolver creates a cache scoped to one API server.
@@ -114,7 +127,11 @@ func NewIntentSchemaResolver(config *rest.Config) (*LiveIntentSchemaResolver, er
 	if err != nil {
 		return nil, fmt.Errorf("create intent schema discovery client: %w", err)
 	}
-	return &LiveIntentSchemaResolver{client: client.RESTClient(), groups: make(map[schema.GroupVersion]*intentSchemaGroup)}, nil
+	return &LiveIntentSchemaResolver{
+		client:     client.RESTClient(),
+		httpClient: &discoveryHTTP,
+		groups:     make(map[schema.GroupVersion]*intentSchemaGroup),
+	}, nil
 }
 
 // NeedLeaderElection allows each replica to warm its own read-only cache at startup.
@@ -137,6 +154,13 @@ func (r *LiveIntentSchemaResolver) Start(ctx context.Context) error {
 	return nil
 }
 
+func (r *LiveIntentSchemaResolver) cachedGroup(gv schema.GroupVersion) *intentSchemaGroup {
+	r.mu.RLock()
+	group := r.groups[gv]
+	r.mu.RUnlock()
+	return group
+}
+
 // Serialize discovery and publication within one group so a delayed old
 // response cannot replace a newer converter. Failed lookups for unknown GVs
 // leave no cache entries. A canceled waiter does not cancel the active fetch.
@@ -153,7 +177,7 @@ func (r *LiveIntentSchemaResolver) acquire(ctx context.Context, gv schema.GroupV
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		group.users--
-		if group.users == 0 && group.entry == nil {
+		if group.users == 0 && group.entry.Load() == nil {
 			delete(r.groups, gv)
 		}
 	}
@@ -169,44 +193,122 @@ func (r *LiveIntentSchemaResolver) acquire(ctx context.Context, gv schema.GroupV
 	}
 }
 
+func (r *LiveIntentSchemaResolver) doGetWithETag(ctx context.Context, restReq *rest.Request, ifNoneMatch string) (int, []byte, string, error) {
+	reqURL := restReq.URL()
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL.String(), nil)
+	if err != nil {
+		return 0, nil, "", err
+	}
+	httpReq.Header.Set("Accept", "application/json")
+	if ifNoneMatch != "" {
+		httpReq.Header.Set("If-None-Match", ifNoneMatch)
+	}
+	resp, err := r.httpClient.Do(httpReq)
+	if err != nil {
+		var statusErr *apierrors.StatusError
+		if errors.As(err, &statusErr) {
+			return 0, nil, "", statusErr
+		}
+		return 0, nil, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	respETag := resp.Header.Get("ETag")
+	if resp.StatusCode == http.StatusNotModified {
+		return http.StatusNotModified, nil, respETag, nil
+	}
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp.StatusCode, nil, respETag, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var status metav1.Status
+		if jsonErr := json.Unmarshal(raw, &status); jsonErr == nil && status.Status != "" {
+			return resp.StatusCode, nil, respETag, &apierrors.StatusError{ErrStatus: status}
+		}
+		return resp.StatusCode, nil, respETag, &apierrors.StatusError{ErrStatus: metav1.Status{
+			Status:  metav1.StatusFailure,
+			Code:    int32(resp.StatusCode),
+			Reason:  intentStatusReasonForCode(resp.StatusCode),
+			Message: strings.TrimSpace(string(raw)),
+		}}
+	}
+	return resp.StatusCode, raw, respETag, nil
+}
+
+func intentStatusReasonForCode(code int) metav1.StatusReason {
+	switch code {
+	case http.StatusNotFound:
+		return metav1.StatusReasonNotFound
+	case http.StatusForbidden:
+		return metav1.StatusReasonForbidden
+	case http.StatusServiceUnavailable:
+		return metav1.StatusReasonServiceUnavailable
+	default:
+		return metav1.StatusReasonUnknown
+	}
+}
+
+func (r *LiveIntentSchemaResolver) loadOpenAPIV3Paths(ctx context.Context, gvk schema.GroupVersionKind) (map[string]handler3.OpenAPIV3DiscoveryGroupVersion, bool, error) {
+	cached := r.index.Load()
+	ifNoneMatch := ""
+	if cached != nil {
+		ifNoneMatch = cached.etag
+	}
+	statusCode, raw, respETag, err := r.doGetWithETag(ctx, r.client.Get().AbsPath("/openapi/v3"), ifNoneMatch)
+	if apierrors.IsNotFound(err) {
+		return nil, true, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("read OpenAPI index for %s: %w", gvk, err)
+	}
+	if statusCode == http.StatusNotModified && cached != nil {
+		if respETag != "" && respETag != cached.etag {
+			r.index.Store(&intentSchemaIndexCache{etag: respETag, paths: cached.paths})
+		}
+		return cached.paths, false, nil
+	}
+	var index handler3.OpenAPIV3Discovery
+	if err := json.Unmarshal(raw, &index); err != nil {
+		return nil, false, fmt.Errorf("decode OpenAPI index: %w", err)
+	}
+	if index.Paths == nil {
+		return nil, false, fmt.Errorf("OpenAPI index is missing paths")
+	}
+	if respETag != "" {
+		r.index.Store(&intentSchemaIndexCache{etag: respETag, paths: index.Paths})
+	} else {
+		r.index.Store(nil)
+	}
+	return index.Paths, false, nil
+}
+
 func (r *LiveIntentSchemaResolver) Resolve(ctx context.Context, gvk schema.GroupVersionKind) (managedfields.TypeConverter, string, error) {
 	if gvk.Version == "" || gvk.Kind == "" {
 		return nil, "", fmt.Errorf("intent schema requires a complete GVK: %s", gvk)
 	}
 	ctx, cancel := context.WithTimeout(ctx, intentSchemaTimeout)
 	defer cancel()
-	group, unlock, err := r.acquire(ctx, gvk.GroupVersion())
+
+	// client-go's OpenAPIV3 helpers use context.TODO. Keep caller deadlines.
+	paths, useV2, err := r.loadOpenAPIV3Paths(ctx, gvk)
 	if err != nil {
 		return nil, "", err
 	}
-	defer unlock()
-
-	// client-go's OpenAPIV3 helpers use context.TODO. Keep caller deadlines.
-	raw, err := r.client.Get().AbsPath("/openapi/v3").SetHeader("Accept", "application/json").DoRaw(ctx)
-	if apierrors.IsNotFound(err) {
+	if useV2 {
 		// v2 has a single cluster-wide document; retain only one converter.
 		v2, unlockV2, err := r.acquire(ctx, schema.GroupVersion{})
 		if err != nil {
 			return nil, "", err
 		}
 		defer unlockV2()
-		return v2.resolve(ctx, gvk, r.client.Get().AbsPath("/openapi/v2"), "", true)
-	}
-	if err != nil {
-		return nil, "", fmt.Errorf("read OpenAPI index for %s: %w", gvk, err)
-	}
-	var index handler3.OpenAPIV3Discovery
-	if err := json.Unmarshal(raw, &index); err != nil {
-		return nil, "", fmt.Errorf("decode OpenAPI index: %w", err)
-	}
-	if index.Paths == nil {
-		return nil, "", fmt.Errorf("OpenAPI index is missing paths")
+		return v2.resolve(ctx, r, gvk, r.client.Get().AbsPath("/openapi/v2"), "", true)
 	}
 	key := "api/" + gvk.Version
 	if gvk.Group != "" {
 		key = "apis/" + gvk.GroupVersion().String()
 	}
-	item, ok := index.Paths[key]
+	item, ok := paths[key]
 	if !ok {
 		return nil, "", apierrors.NewServiceUnavailable(fmt.Sprintf("OpenAPI v3 schema for %s is not published yet; retry after discovery catches up", gvk))
 	}
@@ -219,43 +321,102 @@ func (r *LiveIntentSchemaResolver) Resolve(ctx context.Context, gvk schema.Group
 	if prefix != "" && strings.HasPrefix(locator.Path, prefix+"/") {
 		locator.Path = strings.TrimPrefix(locator.Path, prefix)
 	}
-	request := r.client.Get().RequestURI(locator.RequestURI())
 	version := ""
 	if locator.Query().Get("hash") != "" {
 		version = item.ServerRelativeURL
 	}
-	return group.resolve(ctx, gvk, request, version, false)
+
+	// Lock-free fast path when the immutable discovery hash already matches a
+	// cached schema entry for this group.
+	if version != "" {
+		if group := r.cachedGroup(gvk.GroupVersion()); group != nil {
+			if entry := group.entry.Load(); entry != nil && entry.version == version {
+				return entry.lookup(gvk)
+			}
+		}
+	}
+
+	group, unlock, err := r.acquire(ctx, gvk.GroupVersion())
+	if err != nil {
+		return nil, "", err
+	}
+	defer unlock()
+
+	request := r.client.Get().RequestURI(locator.RequestURI())
+	return group.resolve(ctx, r, gvk, request, version, false)
 }
 
-func (g *intentSchemaGroup) resolve(ctx context.Context, gvk schema.GroupVersionKind, request *rest.Request, version string, v2 bool) (managedfields.TypeConverter, string, error) {
-	if version != "" && g.entry != nil && g.entry.version == version {
-		return g.entry.lookup(gvk)
+func (g *intentSchemaGroup) resolve(ctx context.Context, r *LiveIntentSchemaResolver, gvk schema.GroupVersionKind, request *rest.Request, version string, v2 bool) (managedfields.TypeConverter, string, error) {
+	current := g.entry.Load()
+	if version != "" && current != nil && current.version == version {
+		return current.lookup(gvk)
 	}
-	raw, err := request.SetHeader("Accept", "application/json").DoRaw(ctx)
+	ifNoneMatch := ""
+	if version == "" && current != nil && current.etag != "" {
+		ifNoneMatch = current.etag
+	}
+	statusCode, raw, respETag, err := r.doGetWithETag(ctx, request, ifNoneMatch)
 	if !v2 && apierrors.IsNotFound(err) {
 		return nil, "", apierrors.NewServiceUnavailable(fmt.Sprintf("OpenAPI v3 schema for %s is not published yet; retry after discovery catches up", gvk))
 	}
 	if err != nil {
 		return nil, "", fmt.Errorf("read intent schema for %s: %w", gvk, err)
 	}
+	if statusCode == http.StatusNotModified && current != nil {
+		if respETag != "" && respETag != current.etag {
+			updated := &intentSchemaCacheEntry{
+				version:   current.version,
+				etag:      respETag,
+				converter: current.converter,
+				topology:  current.topology,
+				roots:     current.roots,
+				models:    make(map[schema.GroupVersionKind]*resolvedIntentModel),
+			}
+			g.entry.Store(updated)
+			return updated.lookup(gvk)
+		}
+		return current.lookup(gvk)
+	}
 	if version == "" {
 		version = fmt.Sprintf("sha256:%x", sha256.Sum256(raw))
-		if g.entry != nil && g.entry.version == version {
-			return g.entry.lookup(gvk)
+		if current != nil && current.version == version {
+			if respETag != current.etag {
+				updated := &intentSchemaCacheEntry{
+					version:   current.version,
+					etag:      respETag,
+					converter: current.converter,
+					topology:  current.topology,
+					roots:     current.roots,
+					models:    make(map[schema.GroupVersionKind]*resolvedIntentModel),
+				}
+				g.entry.Store(updated)
+				return updated.lookup(gvk)
+			}
+			return current.lookup(gvk)
 		}
 	}
 	entry, err := parseIntentSchema(raw, version, v2)
 	if err != nil {
 		return nil, "", fmt.Errorf("parse intent schema for %s: %w", gvk, err)
 	}
+	entry.etag = respETag
 	converter, hash, err := entry.lookup(gvk)
 	if err == nil {
-		g.entry = entry
+		g.entry.Store(entry)
 	}
 	return converter, hash, err
 }
 
 func (e *intentSchemaCacheEntry) lookup(gvk schema.GroupVersionKind) (managedfields.TypeConverter, string, error) {
+	e.modelsMu.RLock()
+	model := e.models[gvk]
+	e.modelsMu.RUnlock()
+	if model != nil {
+		return model, model.hash, nil
+	}
+
+	e.modelsMu.Lock()
+	defer e.modelsMu.Unlock()
 	if model := e.models[gvk]; model != nil {
 		return model, model.hash, nil
 	}
@@ -267,7 +428,7 @@ func (e *intentSchemaCacheEntry) lookup(gvk schema.GroupVersionKind) (managedfie
 	if err != nil {
 		return nil, "", err
 	}
-	model := &resolvedIntentModel{TypeConverter: e.converter, topology: e.topology, root: roots[0], gvk: gvk, raw: raw, hash: topologyDigest(raw)}
+	model = &resolvedIntentModel{TypeConverter: e.converter, topology: e.topology, root: roots[0], gvk: gvk, raw: raw, hash: topologyDigest(raw)}
 	e.models[gvk] = model
 	return model, model.hash, nil
 }

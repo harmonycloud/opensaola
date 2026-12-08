@@ -41,6 +41,35 @@ type runtimeObjectSnapshot struct {
 	err         error
 }
 
+func deploymentSelectorListOption(deployment *appsv1.Deployment) []client.ListOption {
+	opts := []client.ListOption{client.InNamespace(deployment.Namespace)}
+	if deployment.Spec.Selector != nil {
+		if selector, err := metav1.LabelSelectorAsSelector(deployment.Spec.Selector); err == nil && !selector.Empty() {
+			opts = append(opts, client.MatchingLabelsSelector{Selector: selector})
+		}
+	}
+	return opts
+}
+
+func deploymentNeedsPVCList(deployment *appsv1.Deployment, pods []corev1.Pod, podListErr error) bool {
+	if podListErr != nil {
+		return true
+	}
+	for _, vol := range deployment.Spec.Template.Spec.Volumes {
+		if vol.PersistentVolumeClaim != nil && vol.PersistentVolumeClaim.ClaimName != "" {
+			return true
+		}
+	}
+	for _, pod := range pods {
+		for _, vol := range pod.Spec.Volumes {
+			if vol.PersistentVolumeClaim != nil && vol.PersistentVolumeClaim.ClaimName != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (r *MiddlewareOperatorRuntimeReconciler) collectRuntimeObjects(ctx context.Context, reader client.Reader, deployment *appsv1.Deployment) runtimeObjectSnapshot {
 	if reader == nil {
 		reader = r.Client
@@ -51,8 +80,10 @@ func (r *MiddlewareOperatorRuntimeReconciler) collectRuntimeObjects(ctx context.
 		"deploymentName", deployment.Name,
 	)
 
+	scopedOpts := deploymentSelectorListOption(deployment)
+
 	var replicaSets appsv1.ReplicaSetList
-	if err := reader.List(ctx, &replicaSets, client.InNamespace(deployment.Namespace)); err != nil {
+	if err := reader.List(ctx, &replicaSets, scopedOpts...); err != nil {
 		logger.Error(err, "list ReplicaSets for runtime diagnostics failed")
 		snapshot.err = errors.Join(snapshot.err, fmt.Errorf("list ReplicaSets for runtime diagnostics: %w", err))
 	} else {
@@ -60,19 +91,24 @@ func (r *MiddlewareOperatorRuntimeReconciler) collectRuntimeObjects(ctx context.
 	}
 
 	var pods corev1.PodList
-	if err := reader.List(ctx, &pods, client.InNamespace(deployment.Namespace)); err != nil {
-		logger.Error(err, "list Pods for runtime diagnostics failed")
-		snapshot.err = errors.Join(snapshot.err, fmt.Errorf("list Pods for runtime diagnostics: %w", err))
+	podListErr := reader.List(ctx, &pods, scopedOpts...)
+	if podListErr != nil {
+		logger.Error(podListErr, "list Pods for runtime diagnostics failed")
+		snapshot.err = errors.Join(snapshot.err, fmt.Errorf("list Pods for runtime diagnostics: %w", podListErr))
 	} else {
 		snapshot.pods = pods.Items
 	}
 
-	var pvcs corev1.PersistentVolumeClaimList
-	if err := reader.List(ctx, &pvcs, client.InNamespace(deployment.Namespace)); err != nil {
-		logger.Error(err, "list PVCs for runtime diagnostics failed")
-		snapshot.err = errors.Join(snapshot.err, fmt.Errorf("list PVCs for runtime diagnostics: %w", err))
-	} else {
-		snapshot.pvcs = pvcs.Items
+	relatedReplicaSets := filterRuntimeReplicaSets(deployment, snapshot.replicaSets)
+	relatedPods := filterRuntimePods(deployment, relatedReplicaSets, snapshot.pods)
+	if deploymentNeedsPVCList(deployment, relatedPods, podListErr) {
+		var pvcs corev1.PersistentVolumeClaimList
+		if err := reader.List(ctx, &pvcs, client.InNamespace(deployment.Namespace)); err != nil {
+			logger.Error(err, "list PVCs for runtime diagnostics failed")
+			snapshot.err = errors.Join(snapshot.err, fmt.Errorf("list PVCs for runtime diagnostics: %w", err))
+		} else {
+			snapshot.pvcs = pvcs.Items
+		}
 	}
 
 	var events corev1.EventList
@@ -335,12 +371,29 @@ func warningEventDiagnostic(moName string, deployment *appsv1.Deployment, events
 	})
 }
 
+func deploymentScaledToZero(deployment *appsv1.Deployment) bool {
+	return deployment != nil &&
+		deployment.Spec.Replicas != nil &&
+		*deployment.Spec.Replicas == 0 &&
+		deployment.Status.Replicas == 0
+}
+
 func deploymentRuntimeReady(deployment *appsv1.Deployment) bool {
-	status := deployment.Status
-	if deployment.Generation > 0 && status.ObservedGeneration > 0 && status.ObservedGeneration < deployment.Generation {
+	if deployment == nil {
 		return false
 	}
-	return status.Replicas > 0 &&
+	desired := int32(1)
+	if deployment.Spec.Replicas != nil {
+		desired = *deployment.Spec.Replicas
+	}
+	if desired <= 0 {
+		return false
+	}
+	status := deployment.Status
+	if status.ObservedGeneration < deployment.Generation {
+		return false
+	}
+	return status.Replicas >= desired &&
 		status.ReadyReplicas == status.Replicas &&
 		status.AvailableReplicas == status.Replicas &&
 		status.UpdatedReplicas == status.Replicas &&

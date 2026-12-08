@@ -655,3 +655,82 @@ func TestIntentSchemaConcurrentRevisionChange(t *testing.T) {
 		t.Fatalf("revision change: old=%q new=%q cached=%q downloads=%d err=%v", oldHash, newHash, latest, downloads.Load(), err)
 	}
 }
+
+func TestIntentSchemaResolverETag304AndConcurrentReads(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: "example.test", Version: "v1", Kind: "Example"}
+	doc := intentSchemaDocument(t, gvk, false)
+	var etag atomic.Value
+	etag.Store(`"idx-v1"`)
+	var docETag atomic.Value
+	docETag.Store(`"doc-v1"`)
+
+	var index200s, index304s, doc200s, doc304s atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/openapi/v3":
+			current, _ := etag.Load().(string)
+			w.Header().Set("ETag", current)
+			if r.Header.Get("If-None-Match") == current {
+				index304s.Add(1)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			index200s.Add(1)
+			// Serve unhashed URL to also exercise document-level ETag revalidation.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"paths":{"apis/example.test/v1":{"serverRelativeURL":"/openapi/v3/apis/example.test/v1"}}}`))
+		case "/openapi/v3/apis/example.test/v1":
+			current, _ := docETag.Load().(string)
+			w.Header().Set("ETag", current)
+			if r.Header.Get("If-None-Match") == current {
+				doc304s.Add(1)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			doc200s.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(doc)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	resolver, err := NewIntentSchemaResolver(&rest.Config{Host: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, baselineHash, err := resolver.Resolve(t.Context(), gvk)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const readers = 8
+	errs := make(chan error, readers)
+	for range readers {
+		go func() {
+			_, hash, err := resolver.Resolve(t.Context(), gvk)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if hash != baselineHash {
+				errs <- fmt.Errorf("hash mismatch: got %q want %q", hash, baselineHash)
+				return
+			}
+			errs <- nil
+		}()
+	}
+	for range readers {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if index200s.Load() != 1 || doc200s.Load() != 1 {
+		t.Fatalf("expected 1 initial 200 index/doc download, got index200=%d doc200=%d", index200s.Load(), doc200s.Load())
+	}
+	if index304s.Load() < 1 || doc304s.Load() < 1 {
+		t.Fatalf("expected ETag 304 cache hits, got index304=%d doc304=%d", index304s.Load(), doc304s.Load())
+	}
+}

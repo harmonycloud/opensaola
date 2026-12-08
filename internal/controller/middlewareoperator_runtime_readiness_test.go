@@ -366,3 +366,41 @@ func TestDeriveRuntimeDiagnostic_DeploymentNotReadyIncludesConditionAndCounters(
 		t.Fatal("expected deployment diagnostic, got bare Progressing")
 	}
 }
+
+func TestDeploymentRuntimeReady_ChecksSpecReplicas(t *testing.T) {
+	two := int32(2)
+	zero := int32(0)
+
+	scalingUp := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Generation: 3},
+		Spec:       appsv1.DeploymentSpec{Replicas: &two},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 3,
+			Replicas:           1,
+			UpdatedReplicas:    1,
+			ReadyReplicas:      1,
+			AvailableReplicas:  1,
+		},
+	}
+	if deploymentRuntimeReady(scalingUp) {
+		t.Fatal("expected deployment scaling from 1 to 2 replicas not to be Ready")
+	}
+
+	scaledZero := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Generation: 3},
+		Spec:       appsv1.DeploymentSpec{Replicas: &zero},
+		Status:     appsv1.DeploymentStatus{ObservedGeneration: 3},
+	}
+	if deploymentRuntimeReady(scaledZero) {
+		t.Fatal("expected deployment scaled to 0 replicas not to be Ready")
+	}
+
+	readyTwo := scalingUp.DeepCopy()
+	readyTwo.Status.Replicas = 2
+	readyTwo.Status.UpdatedReplicas = 2
+	readyTwo.Status.ReadyReplicas = 2
+	readyTwo.Status.AvailableReplicas = 2
+	if !deploymentRuntimeReady(readyTwo) {
+		t.Fatal("expected deployment matching desired 2 replicas to be Ready")
+	}
+}

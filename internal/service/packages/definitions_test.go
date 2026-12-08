@@ -111,7 +111,7 @@ func TestDefinitionGettersPreserveTypedContentAndMatchExactNames(t *testing.T) {
 	}}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: DataNamespace, ResourceVersion: "12"}}
 	cli := fake.NewClientBuilder().WithObjects(secret).Build()
-	packageCache.Set(name, &cacheEntry{resourceVersion: secret.ResourceVersion, pkg: p})
+	packageCache.Set(packageCacheKey(DataNamespace, name), &cacheEntry{uid: secret.UID, resourceVersion: secret.ResourceVersion, pkg: p})
 	t.Cleanup(func() { InvalidatePackageCache(name) })
 	ctx := t.Context()
 	bs, err := GetMiddlewareBaselines(ctx, cli, name)
@@ -169,7 +169,7 @@ spec:
 `
 	wrapped := definitionYAML("MiddlewareConfiguration", "crd-widgets") + "spec:\n  template: |\n    " + strings.ReplaceAll(raw, "\n", "\n    ")
 	pkg := &Package{Files: map[string][]byte{"crds/raw.yaml": []byte(raw), "configurations/wrapped.yaml": []byte(wrapped)}}
-	packageCache.Set(name, &cacheEntry{resourceVersion: secret.ResourceVersion, pkg: pkg})
+	packageCache.Set(packageCacheKey(DataNamespace, name), &cacheEntry{uid: secret.UID, resourceVersion: secret.ResourceVersion, pkg: pkg})
 	t.Cleanup(func() { InvalidatePackageCache(name) })
 	cli := fake.NewClientBuilder().WithObjects(secret).Build()
 	var visits int

@@ -140,6 +140,8 @@ func (r *MiddlewareOperatorRuntimeReconciler) Reconcile(ctx context.Context, req
 					summary = &k8s.OperatorRuntimeSummary{Available: available, Ready: false, Runtime: "DeploymentTerminating"}
 				} else if deploymentRuntimeReady(deployment) {
 					summary = &k8s.OperatorRuntimeSummary{Available: available, Ready: true, Runtime: "Ready"}
+				} else if deploymentScaledToZero(deployment) {
+					summary = &k8s.OperatorRuntimeSummary{Available: available, Ready: false, Runtime: deriveRuntimePhase(&deployment.Status)}
 				} else {
 					snapshot := r.collectRuntimeObjects(ctx, reader, deployment)
 					diagnostic := deriveRuntimeDiagnostic(mo.Name, deployment, snapshot.replicaSets, snapshot.pods, snapshot.pvcs, snapshot.events, snapshot.err)

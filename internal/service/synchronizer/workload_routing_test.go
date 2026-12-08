@@ -107,6 +107,12 @@ func assertRoutingEvent(t *testing.T, view routeView, ready bool, event func(cac
 		}
 		return
 	}
+	if len(want) == 0 {
+		if broadcasts != 0 || notifications != 0 {
+			t.Fatalf("broadcasts=%d, targeted deliveries=%d, recipients=%v; want silent drop", broadcasts, notifications, sets.List(got))
+		}
+		return
+	}
 	if broadcasts != 0 || notifications != 1 || !got.Equal(sets.New(want...)) {
 		t.Fatalf("broadcasts=%d, targeted deliveries=%d, recipients=%v; want %v", broadcasts, notifications, sets.List(got), want)
 	}
@@ -166,8 +172,8 @@ func TestPodRoutingEvents(t *testing.T) {
 		{name: "same_name_old_primary_uid", event: add(podRoutingPod("mid-a", oldPrimary)), broadcast: true},
 		{name: "unknown_owner_despite_known_label", event: add(podRoutingPod("mid-a", podRoutingOwner("example.test/v1", "Unknown", "unknown", "unknown-uid"))), broadcast: true},
 		{name: "workload_missing_from_cache", event: add(podRoutingPod("", podRoutingOwner("apps/v1", "StatefulSet", "missing", "missing-uid"))), broadcast: true},
-		{name: "new_side_loses_identity", event: update(a, podRoutingPod("")), broadcast: true},
-		{name: "old_side_unresolved", event: update(podRoutingPod(""), b), broadcast: true},
+		{name: "new_side_loses_identity", event: update(a, podRoutingPod("")), want: []string{"mid-a"}},
+		{name: "old_side_unresolved", event: update(podRoutingPod(""), b), want: []string{"mid-b"}},
 		{name: "cold_cache", event: add(a), cold: true, broadcast: true},
 		{name: "different_namespace", event: add(wrongNS), broadcast: true},
 		{name: "unknown_event_object", event: add(&corev1.ConfigMap{}), broadcast: true},
@@ -221,11 +227,11 @@ func TestDeploymentAndReplicaSetRouting(t *testing.T) {
 		{name: "deployment_changes_owner", old: dep("aux", "uid", "", primary), new: dep("aux", "uid", "", midB), want: []string{"mid-a", "mid-b"}},
 		{name: "evicted_deployment_delete", old: cache.DeletedFinalStateUnknown{Obj: a}, want: []string{"mid-a"}},
 		{name: "replaced_deployment_delete", old: dep("exporter", "replaced-uid", "mid-b"), broadcast: true},
-		{name: "unresolved_new_deployment", old: a, new: dep("label-only", "uid", ""), broadcast: true},
+		{name: "unresolved_new_deployment", old: a, new: dep("label-only", "uid", ""), want: []string{"mid-a"}},
 		{name: "replicaset_follows_parent_despite_own_label", new: rs("rollout", parentA), want: []string{"mid-a"}},
 		{name: "replicaset_changes_deployment", old: rs("rollout", parentA), new: rs("rollout", parentB), want: []string{"mid-a", "mid-b"}},
 		{name: "evicted_replicaset_delete", old: &cache.DeletedFinalStateUnknown{Obj: rs("rollout", parentA)}, want: []string{"mid-a"}},
-		{name: "replicaset_without_known_parent", new: rs("rollout"), broadcast: true},
+		{name: "replicaset_without_known_parent", new: rs("rollout")},
 		{name: "replicaset_parent_replaced", new: rs("rollout", oldParent), broadcast: true},
 		{name: "deployment_owner_and_explicit_observer", new: dep("shared-dep", "uid", "mid-a"), want: []string{"mid-a", "mid-b"}},
 		{name: "replicaset_owner_and_explicit_observer", new: rs("shared-rs", parentA), want: []string{"mid-a", "mid-b"}},
@@ -262,6 +268,31 @@ func TestDeploymentAndReplicaSetRouting(t *testing.T) {
 			}, []string{"mid-a"}, false)
 		})
 	}
+
+	// Unrelated workloads with complete owner chains in the same namespace must drop cleanly
+	// without triggering a namespace-wide broadcast, while uncertain owners still broadcast.
+	unrelatedDep := dep("unrelated-web", "unrelated-dep-uid", "")
+	unrelatedRS := &appsv1.ReplicaSet{ObjectMeta: podRoutingMeta("unrelated-web-rs", "unrelated-rs-uid", "", podRoutingOwner("apps/v1", "Deployment", "unrelated-web", "unrelated-dep-uid"))}
+	unrelatedPod := &corev1.Pod{ObjectMeta: podRoutingMeta("unrelated-web-pod", "unrelated-pod-uid", "", podRoutingOwner("apps/v1", "ReplicaSet", "unrelated-web-rs", "unrelated-rs-uid"))}
+	if err := factory.Apps().V1().Deployments().Informer().GetStore().Add(unrelatedDep); err != nil {
+		t.Fatal(err)
+	}
+	if err := factory.Apps().V1().ReplicaSets().Informer().GetStore().Add(unrelatedRS); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("unrelated_deployment_replicaset_pod_chain_drops_cleanly", func(t *testing.T) {
+		for _, ev := range []any{unrelatedDep, unrelatedRS, unrelatedPod} {
+			assertRoutingEvent(t, view, ready, func(h cache.ResourceEventHandlerFuncs) {
+				h.OnAdd(ev, false)
+			}, nil, false)
+		}
+	})
+	t.Run("missing_intermediate_owner_falls_back_to_broadcast", func(t *testing.T) {
+		uncertainPod := &corev1.Pod{ObjectMeta: podRoutingMeta("uncertain-pod", "uncertain-pod-uid", "", podRoutingOwner("apps/v1", "ReplicaSet", "missing-rs", "missing-rs-uid"))}
+		assertRoutingEvent(t, view, ready, func(h cache.ResourceEventHandlerFuncs) {
+			h.OnAdd(uncertainPod, false)
+		}, nil, true)
+	})
 }
 
 func TestPodRoutingNativePrimary(t *testing.T) {

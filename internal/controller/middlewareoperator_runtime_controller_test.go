@@ -351,4 +351,116 @@ func TestRuntimeReconcile_OnDemandAPIReaderAndRequeue(t *testing.T) {
 			t.Fatalf("unexpected terminating MO status: %#v", updated.Status)
 		}
 	})
+
+	t.Run("scaled to zero primary sets Scaled to Zero without List or requeue", func(t *testing.T) {
+		t.Parallel()
+		mo, dep, pod, req := newFixtures(false, false)
+		zero := int32(0)
+		dep.Spec.Replicas = &zero
+		dep.Status.Replicas = 0
+		dep.Status.UnavailableReplicas = 0
+
+		cli := noListClient(t, mo, dep, pod)
+		r := &MiddlewareOperatorRuntimeReconciler{Client: cli, APIReader: cli, Scheme: scheme}
+		res, err := r.Reconcile(t.Context(), req)
+		if err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Fatalf("expected RequeueAfter=0 for scaled-to-zero deployment, got %v", res.RequeueAfter)
+		}
+		var updated v1.MiddlewareOperator
+		if err := cli.Get(t.Context(), client.ObjectKeyFromObject(mo), &updated); err != nil {
+			t.Fatal(err)
+		}
+		if updated.Status.Ready || updated.Status.Runtime != "Scaled to Zero" || updated.Status.OperatorAvailable != "0/0" {
+			t.Fatalf("unexpected scaled-to-zero MO status: %#v", updated.Status)
+		}
+	})
+
+	t.Run("unready primary uses selector on RS/Pod lists and skips unnecessary PVC list", func(t *testing.T) {
+		t.Parallel()
+		mo, dep, pod, req := newFixtures(false, false)
+		cachedCli := noListClient(t, mo, dep)
+
+		var rsListOpts, podListOpts client.ListOptions
+		var rsLists, podLists, pvcLists int
+		backing := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mo, dep, pod).Build()
+		apiReader := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					return backing.Get(ctx, key, obj, opts...)
+				},
+				List: func(ctx context.Context, _ client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					switch list.(type) {
+					case *appsv1.ReplicaSetList:
+						rsLists++
+						for _, opt := range opts {
+							opt.ApplyToList(&rsListOpts)
+						}
+					case *corev1.PodList:
+						podLists++
+						for _, opt := range opts {
+							opt.ApplyToList(&podListOpts)
+						}
+					case *corev1.PersistentVolumeClaimList:
+						pvcLists++
+					}
+					return backing.List(ctx, list, opts...)
+				},
+			}).
+			Build()
+
+		r := &MiddlewareOperatorRuntimeReconciler{Client: cachedCli, APIReader: apiReader, Scheme: scheme}
+		if _, err := r.Reconcile(t.Context(), req); err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+		if rsLists != 1 || rsListOpts.LabelSelector == nil || rsListOpts.LabelSelector.Empty() {
+			t.Fatalf("expected selector-filtered ReplicaSet List, got count=%d selector=%v", rsLists, rsListOpts.LabelSelector)
+		}
+		if podLists != 1 || podListOpts.LabelSelector == nil || podListOpts.LabelSelector.Empty() {
+			t.Fatalf("expected selector-filtered Pod List, got count=%d selector=%v", podLists, podListOpts.LabelSelector)
+		}
+		if pvcLists != 0 {
+			t.Fatalf("expected PVC List to be skipped when no PVC volumes exist, got %d", pvcLists)
+		}
+	})
+
+	t.Run("unready primary lists PVCs when pod references PVC", func(t *testing.T) {
+		t.Parallel()
+		mo, dep, pod, req := newFixtures(false, false)
+		pod.Spec.Volumes = []corev1.Volume{{
+			Name: "data",
+			VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "op-data"},
+			},
+		}}
+		cachedCli := noListClient(t, mo, dep)
+
+		var pvcLists int
+		backing := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mo, dep, pod).Build()
+		apiReader := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					return backing.Get(ctx, key, obj, opts...)
+				},
+				List: func(ctx context.Context, _ client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*corev1.PersistentVolumeClaimList); ok {
+						pvcLists++
+					}
+					return backing.List(ctx, list, opts...)
+				},
+			}).
+			Build()
+
+		r := &MiddlewareOperatorRuntimeReconciler{Client: cachedCli, APIReader: apiReader, Scheme: scheme}
+		if _, err := r.Reconcile(t.Context(), req); err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+		if pvcLists != 1 {
+			t.Fatalf("expected 1 PVC List when pod references PVC, got %d", pvcLists)
+		}
+	})
 }

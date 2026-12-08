@@ -24,6 +24,7 @@ import (
 
 	"github.com/harmonycloud/opensaola/internal/k8s/kubeclient"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -61,7 +62,7 @@ func CreateCustomResource(ctx context.Context, cli client.Client, cr *unstructur
 
 // DeleteCustomResource deletes a CustomResource.
 func DeleteCustomResource(ctx context.Context, cli client.Client, cr *unstructured.Unstructured) error {
-	return cli.Delete(ctx, cr)
+	return cli.Delete(ctx, cr, client.PropagationPolicy(metav1.DeletePropagationBackground))
 }
 
 // GetCustomResource retrieves a CustomResource.

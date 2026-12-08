@@ -26,6 +26,8 @@ import (
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/k8s/kubeclient"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -147,4 +149,92 @@ func TestRetireInventoryAfterCRDVersionChange(t *testing.T) {
 		t.Fatalf("replacement changed: %s", retained.GetUID())
 	}
 	t.Logf("%s to %s: removed published UID %s; retained replacement UID %s", oldGVK, newGVK, records[0].ResourceUID, retained.GetUID())
+}
+
+func TestDeleteConfigurationJobDoesNotOrphanDependents(t *testing.T) {
+	shared := getSharedConfigEnv(t)
+	ctx := t.Context()
+	cli, err := client.New(shared.Config, client.Options{Scheme: shared.Scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "job-propagation-"}}
+	if err := cli.Create(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cli.Delete(context.Background(), ns) })
+
+	owner := inventoryTestOwner()
+	owner.Namespace = ns.Name
+
+	createLiveJob := func(name string) v1.RenderedConfigurationResource {
+		record := v1.RenderedConfigurationResource{
+			ConfigurationName: "setup-job",
+			ConfigurationUID:  "configuration-uid",
+			OwnerUID:          owner.UID,
+			Group:             "batch",
+			Version:           "v1",
+			Kind:              "Job",
+			Namespaced:        true,
+			Namespace:         ns.Name,
+			Name:              name,
+			DisablePolicy:     v1.ConfigurationDisablePolicyDelete,
+		}
+		controller := true
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: ns.Name,
+				Labels:    map[string]string{v1.LabelApp: owner.Name},
+				Annotations: map[string]string{
+					v1.LabelConfigurations:             record.ConfigurationName,
+					v1.AnnotationConfigurationOwnerUID: string(owner.UID),
+					v1.AnnotationConfigurationUID:      string(record.ConfigurationUID),
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: v1.GroupVersion.String(),
+					Kind:       "Middleware",
+					Name:       owner.Name,
+					UID:        owner.UID,
+					Controller: &controller,
+				}},
+			},
+			Spec: batchv1.JobSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						RestartPolicy: corev1.RestartPolicyOnFailure,
+						Containers:    []corev1.Container{{Name: "job", Image: "busybox:1.0", Command: []string{"true"}}},
+					},
+				},
+			},
+		}
+		if err := cli.Create(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		record.ResourceUID = job.UID
+		return record
+	}
+
+	retiredRecord := createLiveJob("retired-setup")
+	disabledRecord := createLiveJob("disabled-setup")
+	owner.Status.RenderedConfigurationResources = []v1.RenderedConfigurationResource{retiredRecord}
+
+	handled, err := retireRecordedConfiguration(ctx, cli, owner, &v1.MiddlewareConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: retiredRecord.ConfigurationName},
+	})
+	if err != nil || !handled {
+		t.Fatalf("retireRecordedConfiguration() handled=%t err=%v", handled, err)
+	}
+	if err := DeleteDisabledRenderedConfigurationResources(ctx, cli, owner, []v1.RenderedConfigurationResource{disabledRecord}, nil); err != nil {
+		t.Fatalf("DeleteDisabledRenderedConfigurationResources() err=%v", err)
+	}
+
+	for _, name := range []string{"retired-setup", "disabled-setup"} {
+		got := new(batchv1.Job)
+		err := cli.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: name}, got)
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("expected Job %s/%s to be deleted immediately without orphan finalizer, got err=%v finalizers=%v", ns.Name, name, err, got.GetFinalizers())
+		}
+	}
 }

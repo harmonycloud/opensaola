@@ -94,7 +94,7 @@ func retireConfigurationResource(ctx context.Context, cli client.Client, owner m
 		return deleteByNameSkipped, nil
 	}
 	uid, rv := live.GetUID(), live.GetResourceVersion()
-	if err := cli.Delete(ctx, live, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil {
+	if err := cli.Delete(ctx, live, client.Preconditions{UID: &uid, ResourceVersion: &rv}, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
 		if apierrors.IsNotFound(err) {
 			// The observed target is already gone. Do not broaden this into a list cleanup.
 			return deleteByNameDeleted, nil

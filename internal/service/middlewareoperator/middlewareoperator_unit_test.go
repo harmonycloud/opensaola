@@ -760,4 +760,164 @@ func TestHandleRBACAndDeployment(t *testing.T) {
 		}
 		_ = fmt.Sprintf("verified %s", badDeployMO.Name)
 	})
+
+	t.Run("upgrade sets pending receipt, clears LabelBaseline, and acknowledges on completion", func(t *testing.T) {
+		setupIsolatedOperatorPackageGlobals(t, "opensaola-data")
+		pkgName := "redis-pkg-receipt"
+		t.Cleanup(func() { packages.InvalidatePackageCache(pkgName) })
+
+		archive := buildCompressedPackageData(t, pkgName, map[string]string{
+			"metadata.yaml": "name: redis\nversion: 2.0.0\n",
+			"baselines/operator.yaml": "apiVersion: middleware.cn/v1\nkind: MiddlewareOperatorBaseline\n" +
+				"metadata:\n  name: redis-op-v2\nspec:\n  gvks:\n  - name: redis\n    group: apps\n    version: v1\n    kind: Deployment\n",
+		})
+		pkgSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            pkgName,
+				Namespace:       "opensaola-data",
+				ResourceVersion: "10",
+				Labels: map[string]string{
+					v1.LabelProject:        consts.ProjectOpenSaola,
+					v1.LabelComponent:      "redis",
+					v1.LabelPackageVersion: "2.0.0",
+					v1.LabelEnabled:        "true",
+				},
+			},
+			Data: map[string][]byte{packages.Release: archive},
+		}
+		mp := &v1.MiddlewarePackage{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: pkgName,
+				Labels: map[string]string{
+					v1.LabelProject:        consts.ProjectOpenSaola,
+					v1.LabelComponent:      "redis",
+					v1.LabelPackageVersion: "2.0.0",
+				},
+			},
+		}
+		mo := &v1.MiddlewareOperator{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "mo-receipt",
+				Namespace: "app-ns",
+				Labels: map[string]string{
+					v1.LabelComponent:      "redis",
+					v1.LabelPackageName:    "redis-pkg-v1",
+					v1.LabelPackageVersion: "1.0.0",
+				},
+				Annotations: map[string]string{
+					v1.LabelUpdate:   "2.0.0",
+					v1.LabelBaseline: "redis-op-v2",
+					"keep.io/user":   "yes",
+				},
+			},
+			Spec: v1.MiddlewareOperatorSpec{Baseline: "redis-op-v1"},
+			Status: v1.MiddlewareOperatorStatus{
+				Conditions: []metav1.Condition{{Type: v1.CondTypeChecked, Status: metav1.ConditionTrue}},
+			},
+		}
+		cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pkgSecret, mp, mo).WithStatusSubresource(mo).Build()
+		if err := ReplacePackage(t.Context(), cli, mo); err != nil {
+			t.Fatalf("ReplacePackage() error = %v", err)
+		}
+
+		var got v1.MiddlewareOperator
+		if err := cli.Get(t.Context(), client.ObjectKeyFromObject(mo), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Annotations[v1.AnnotationPendingUpgrade] == "" {
+			t.Fatalf("expected %s receipt after ReplacePackage", v1.AnnotationPendingUpgrade)
+		}
+		if _, hasBaseline := got.Annotations[v1.LabelBaseline]; hasBaseline {
+			t.Fatalf("expected %s cleared on upgrade start, got %v", v1.LabelBaseline, got.Annotations)
+		}
+		if got.Annotations["keep.io/user"] != "yes" {
+			t.Fatalf("user annotation lost: %v", got.Annotations)
+		}
+
+		failed := mo.DeepCopy()
+		meta.SetStatusCondition(&failed.Status.Conditions, metav1.Condition{
+			Type:               v1.CondTypeApplyOperator,
+			Status:             metav1.ConditionFalse,
+			Reason:             "Failed",
+			ObservedGeneration: failed.Generation,
+		})
+		if err := CompleteUpgradePublication(t.Context(), cli, failed); err == nil {
+			t.Fatal("expected CompleteUpgradePublication to reject clearing receipt when ApplyOperator is False")
+		}
+
+		meta.SetStatusCondition(&mo.Status.Conditions, metav1.Condition{
+			Type:               v1.CondTypeApplyOperator,
+			Status:             metav1.ConditionTrue,
+			Reason:             "Ready",
+			ObservedGeneration: mo.Generation,
+		})
+		if err := CompleteUpgradePublication(t.Context(), cli, mo); err != nil {
+			t.Fatalf("CompleteUpgradePublication() error = %v", err)
+		}
+		if err := cli.Get(t.Context(), client.ObjectKeyFromObject(mo), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Annotations[v1.AnnotationPendingUpgrade] != "" {
+			t.Fatalf("expected %s cleared after completion, got %v", v1.AnnotationPendingUpgrade, got.Annotations)
+		}
+	})
+
+	t.Run("CompareDeployment renders baseline without mutating caller and handleRBAC propagates cluster delete error", func(t *testing.T) {
+		setupIsolatedOperatorPackageGlobals(t, "opensaola-data")
+		mob := &v1.MiddlewareOperatorBaseline{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "mob-cmp",
+				Labels: map[string]string{v1.LabelPackageName: "pkg-cmp"},
+			},
+			Spec: v1.MiddlewareOperatorBaselineSpec{
+				Deployment: &runtime.RawExtension{Raw: []byte(`{"spec":{"replicas":2,"selector":{"matchLabels":{"app":"op"}},"template":{"metadata":{"labels":{"app":"op"}},"spec":{"containers":[{"name":"mgr","image":"op:2"}]}}}}`)},
+			},
+		}
+		mo := &v1.MiddlewareOperator{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "mo-cmp",
+				Namespace: "op-ns",
+				Labels:    map[string]string{v1.LabelPackageName: "pkg-cmp"},
+			},
+			Spec: v1.MiddlewareOperatorSpec{
+				Baseline:        "mob-cmp",
+				PermissionScope: v1.PermissionScopeCluster,
+				Permissions:     []v1.Permission{{ServiceAccountName: "op-sa"}},
+			},
+		}
+		liveDep := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "mo-cmp", Namespace: "op-ns"},
+			Spec:       appsv1.DeploymentSpec{Replicas: new(int32(1)), Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "op"}}, Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "op"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "mgr", Image: "op:1"}}}}},
+		}
+		existingCR := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "op-sa"}}
+		deleteErr := errors.New("clusterrole delete denied")
+		cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mob, mo, liveDep, existingCR).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, isCR := obj.(*rbacv1.ClusterRole); isCR {
+						return deleteErr
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			}).Build()
+
+		if err := CompareDeployment(t.Context(), cli, liveDep, mo); err != nil {
+			t.Fatalf("CompareDeployment() error = %v", err)
+		}
+		if mo.Spec.Deployment != nil {
+			t.Fatal("CompareDeployment mutated caller's MiddlewareOperator.Spec.Deployment")
+		}
+		var updatedDep appsv1.Deployment
+		if err := cli.Get(t.Context(), client.ObjectKeyFromObject(liveDep), &updatedDep); err != nil {
+			t.Fatal(err)
+		}
+		if updatedDep.Spec.Replicas == nil || *updatedDep.Spec.Replicas != 2 {
+			t.Fatalf("expected drifted replicas reconciled to 2, got %v", updatedDep.Spec.Replicas)
+		}
+
+		// Delete RBAC without scheme in context still works and surfaces ClusterRole delete errors.
+		if err := handleRBAC(t.Context(), cli, consts.HandleActionDelete, mo); err == nil || !strings.Contains(err.Error(), deleteErr.Error()) {
+			t.Fatalf("handleRBAC(Delete) error = %v, want %v", err, deleteErr)
+		}
+	})
 }

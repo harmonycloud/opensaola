@@ -245,3 +245,18 @@ func parametersMap(t *testing.T, mid *v1.Middleware) map[string]any {
 	}
 	return result
 }
+
+func TestExecutePreAction_UnsupportedKindReturnsError(t *testing.T) {
+	t.Parallel()
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": "demo", "namespace": "default"},
+	}}
+	mad := &v1.MiddlewareActionBaseline{}
+	ma := &v1.MiddlewareAction{}
+	err := ExecutePreAction(t.Context(), fake.NewClientBuilder().Build(), obj, mad, ma)
+	if err == nil || !strings.Contains(err.Error(), "unsupported pre-action resource kind") {
+		t.Fatalf("ExecutePreAction() error = %v, want unsupported kind error", err)
+	}
+}

@@ -112,13 +112,18 @@ func targetUpgradeBaseline(m *v1.MiddlewareOperator) string {
 
 func clearUpgradeAnnotation(ctx context.Context, cli client.Client, live, current *v1.MiddlewareOperator) {
 	if live != nil && live.Annotations != nil {
-		delete(live.Annotations, v1.LabelUpdate)
-		if err := k8s.UpdateMiddlewareOperator(ctx, cli, live); err != nil {
+		if err := patchUpgradeOwner(ctx, cli, live, func(target *v1.MiddlewareOperator) {
+			delete(target.Annotations, v1.LabelUpdate)
+			delete(target.Annotations, v1.LabelBaseline)
+			delete(target.Annotations, v1.AnnotationPendingUpgrade)
+		}); err != nil {
 			log.FromContext(ctx).Info("failed to clear upgrade annotation on MiddlewareOperator", "warning", true, "namespace", live.Namespace, "name", live.Name, "err", err)
 		}
 	}
 	if current != nil && current.Annotations != nil {
 		delete(current.Annotations, v1.LabelUpdate)
+		delete(current.Annotations, v1.LabelBaseline)
+		delete(current.Annotations, v1.AnnotationPendingUpgrade)
 	}
 }
 
@@ -160,7 +165,7 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.MiddlewareOper
 			if len(m.Annotations) > 0 {
 				cleaned := make(map[string]string, len(m.Annotations))
 				for k, v := range m.Annotations {
-					if k != v1.LabelUpdate {
+					if k != v1.LabelUpdate && k != v1.LabelBaseline {
 						cleaned[k] = v
 					}
 				}
@@ -262,21 +267,23 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.MiddlewareOper
 
 			oldGlobe := m.Spec.Globe
 			oldPreActions := m.Spec.PreActions
-			m.Spec = v1.MiddlewareOperatorSpec{}
-			m.Spec.Globe = oldGlobe
-			m.Spec.PreActions = oldPreActions
-			m.Spec.Baseline = targetBaseline
+			nextSpec := v1.MiddlewareOperatorSpec{
+				Globe:      oldGlobe,
+				PreActions: oldPreActions,
+				Baseline:   targetBaseline,
+			}
 			// Copy maps before modification to avoid mutating origLabels/origAnnotations references
 			newLabels := make(map[string]string, len(m.Labels))
 			for k, v := range m.Labels {
 				newLabels[k] = v
 			}
-			newLabels[v1.LabelPackageVersion] = m.Annotations[v1.LabelUpdate]
+			newLabels[v1.LabelPackageVersion] = targetVersion
 			newLabels[v1.LabelPackageName] = mp[0].Name
+			m.Spec = nextSpec
 			m.Labels = newLabels
 			newAnnotations := make(map[string]string, len(m.Annotations))
 			for k, v := range m.Annotations {
-				if k != v1.LabelUpdate {
+				if k != v1.LabelUpdate && k != v1.LabelBaseline {
 					newAnnotations[k] = v
 				}
 			}
@@ -301,7 +308,14 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.MiddlewareOper
 				return err
 			}
 
-			err = k8s.UpdateMiddlewareOperator(ctx, cli, m)
+			publication := upgradePublication{
+				Target: upgradeTarget{
+					Package:  mp[0].Name,
+					Version:  targetVersion,
+					Baseline: targetBaseline,
+				},
+			}
+			err = startUpgradePublication(ctx, cli, m, nextSpec, newLabels, publication)
 			if err != nil {
 				rollback()
 				return err
@@ -354,65 +368,70 @@ func HandleResource(ctx context.Context, cli client.Client, action consts.Handle
 	if m == nil {
 		return fmt.Errorf("middleware operator is nil")
 	}
-	if action != consts.HandleActionDelete && v1.IsReconcileSuspended(m.GetAnnotations()) {
+	rendered := m.DeepCopy()
+	rendered.SetGroupVersionKind(v1.GroupVersion.WithKind("MiddlewareOperator"))
+	defer func() {
+		m.Status = rendered.Status
+	}()
+	if action != consts.HandleActionDelete && v1.IsReconcileSuspended(rendered.GetAnnotations()) {
 		log.FromContext(ctx).Info("skipping MiddlewareOperator child-resource reconciliation because it is suspended",
-			"name", m.Name,
-			"namespace", m.Namespace,
+			"name", rendered.Name,
+			"namespace", rendered.Namespace,
 			"annotation", v1.AnnotationSuspendReconcile,
 		)
 		return nil
 	}
-	if action == consts.HandleActionDelete && IsNoOperatorResource(m) {
+	if action == consts.HandleActionDelete && IsNoOperatorResource(rendered) {
 		return nil
 	}
-	if err := skipNoOperatorResource(ctx, cli, m); err != nil {
+	if err := skipNoOperatorResource(ctx, cli, rendered); err != nil {
 		return err
 	}
 
 	if action == consts.HandleActionDelete {
-		if err := hydrateDeleteContext(ctx, cli, m); err != nil {
+		if err := hydrateDeleteContext(ctx, cli, rendered); err != nil {
 			return fmt.Errorf("hydrate delete context error: %w", err)
 		}
 		// Delete path: avoid relying on full template rendering (only need to locate name/namespace)
-		if err := handleExtraResource(ctx, cli, action, m); err != nil {
+		if err := handleExtraResource(ctx, cli, action, rendered); err != nil {
 			return err
 		}
 		// RBAC deletion is best-effort (historical behavior: delete does not report condition)
-		if err := handleRBAC(ctx, cli, action, m); err != nil {
+		if err := handleRBAC(ctx, cli, action, rendered); err != nil {
 			log.FromContext(ctx).Info("MiddlewareOperator failed to delete RBAC, continuing with subsequent cleanup",
 				"warning", true,
-				"name", m.Name,
-				"namespace", m.Namespace,
-				"packageName", m.GetLabels()[v1.LabelPackageName],
-				"permissionScope", m.Spec.PermissionScope,
-				"permissions", len(m.Spec.Permissions),
+				"name", rendered.Name,
+				"namespace", rendered.Namespace,
+				"packageName", rendered.GetLabels()[v1.LabelPackageName],
+				"permissionScope", rendered.Spec.PermissionScope,
+				"permissions", len(rendered.Spec.Permissions),
 				"err", err.Error(),
 			)
 		}
 		// Deployment deletion only needs name/namespace
-		if err := k8s.DeleteDeployment(ctx, cli, m.Name, m.Namespace); err != nil && !apiErrors.IsNotFound(err) {
+		if err := k8s.DeleteDeployment(ctx, cli, rendered.Name, rendered.Namespace); err != nil && !apiErrors.IsNotFound(err) {
 			return fmt.Errorf("delete deployment error: %w", err)
 		}
 		return nil
 	}
 
-	conditionChecked := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeChecked)
+	conditionChecked := status.GetCondition(ctx, &rendered.Status.Conditions, v1.CondTypeChecked)
 	if conditionChecked.Status != metav1.ConditionTrue {
 		return nil
 	}
-	if err := TemplateParseWithBaseline(ctx, cli, m); err != nil {
+	if err := TemplateParseWithBaseline(ctx, cli, rendered); err != nil {
 		log.FromContext(ctx).Error(err, "template parse with baseline error")
 		return err
 	}
-	if err := handleExtraResource(ctx, cli, action, m); err != nil {
+	if err := handleExtraResource(ctx, cli, action, rendered); err != nil {
 		log.FromContext(ctx).Error(err, "publish extra resource error")
 		return err
 	}
-	if err := handleRBAC(ctx, cli, action, m); err != nil {
+	if err := handleRBAC(ctx, cli, action, rendered); err != nil {
 		log.FromContext(ctx).Error(err, "build rbac error")
 		return err
 	}
-	if err := buildDeployment(ctx, cli, action, m); err != nil {
+	if err := buildDeployment(ctx, cli, action, rendered); err != nil {
 		return fmt.Errorf("build deployment error: %w", err)
 	}
 	return nil

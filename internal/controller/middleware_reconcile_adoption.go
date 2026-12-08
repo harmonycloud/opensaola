@@ -18,16 +18,48 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/middleware"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
+
+func isTransientPauseError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if apierrors.IsTimeout(err) ||
+		apierrors.IsServerTimeout(err) ||
+		apierrors.IsTooManyRequests(err) ||
+		apierrors.IsServiceUnavailable(err) ||
+		apierrors.IsInternalError(err) ||
+		apierrors.IsUnexpectedServerError(err) ||
+		apierrors.IsConflict(err) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
+func (r *MiddlewareReconciler) handlePauseActionError(ctx context.Context, mid *v1.Middleware, reason, message string, actionErr error) (bool, ctrl.Result, error) {
+	recordErr := r.recordMiddlewarePauseFailure(ctx, mid, reason, message)
+	if !isTransientPauseError(actionErr) {
+		return true, ctrl.Result{}, recordErr
+	}
+	if recordErr != nil {
+		log.FromContext(ctx).Error(recordErr, "record paused reconcile failure status")
+	}
+	return true, ctrl.Result{}, actionErr
+}
 
 const (
 	reconcilePauseSnapshotMessage  = "primary custom resource actual spec snapshot captured for suspend-reconcile"
@@ -91,7 +123,7 @@ func (r *MiddlewareReconciler) handleMiddlewareReconcilePause(ctx context.Contex
 func (r *MiddlewareReconciler) captureMiddlewarePause(ctx context.Context, mid *v1.Middleware) (bool, ctrl.Result, error) {
 	if mid.Status.ReconcilePause != nil {
 		if err := middleware.ValidateReconcilePauseSnapshot(ctx, r.Client, mid, mid.Status.ReconcilePause); err != nil {
-			return true, ctrl.Result{}, r.recordMiddlewarePauseFailure(ctx, mid, v1.CondReasonReconcileSnapshotFailed, err.Error())
+			return r.handlePauseActionError(ctx, mid, v1.CondReasonReconcileSnapshotFailed, err.Error(), err)
 		}
 		if err := r.patchMiddlewarePauseStatus(ctx, mid, func(status *v1.MiddlewareStatus) {
 			markReconcilePaused(ctx, &status.Conditions, mid.Generation)
@@ -104,7 +136,7 @@ func (r *MiddlewareReconciler) captureMiddlewarePause(ctx context.Context, mid *
 
 	snapshot, err := middleware.BuildReconcilePauseSnapshot(ctx, r.Client, mid)
 	if err != nil {
-		return true, ctrl.Result{}, r.recordMiddlewarePauseFailure(ctx, mid, v1.CondReasonReconcileSnapshotFailed, fmt.Sprintf("capture reconcile pause snapshot: %v", err))
+		return r.handlePauseActionError(ctx, mid, v1.CondReasonReconcileSnapshotFailed, fmt.Sprintf("capture reconcile pause snapshot: %v", err), err)
 	}
 	if err := apply.NewManagedResourceWriter(r.Client).PublishReconcilePauseSnapshot(ctx, mid, snapshot, func(status *v1.MiddlewareStatus) {
 		markReconcilePaused(ctx, &status.Conditions, mid.Generation)
@@ -129,8 +161,8 @@ func (r *MiddlewareReconciler) mergePausedMiddleware(ctx context.Context, mid *v
 	}
 	adoption, err := middleware.AdoptPausedPrimaryCustomResource(ctx, r.Client, mid, snapshot)
 	if err != nil {
-		return true, ctrl.Result{}, r.recordMiddlewarePauseFailure(ctx, mid, v1.CondReasonReconcileAdoptionFailed,
-			fmt.Sprintf("adopt actual primary custom resource changes: %v", err))
+		return r.handlePauseActionError(ctx, mid, v1.CondReasonReconcileAdoptionFailed,
+			fmt.Sprintf("adopt actual primary custom resource changes: %v", err), err)
 	}
 	if err := apply.CompleteMiddlewareReconcileResume(ctx, r.Client, mid, snapshot.Hash, v1.ReconcileResumePolicyMerge, adoption.Overrides); err != nil {
 		return true, ctrl.Result{}, err
@@ -155,6 +187,8 @@ func (r *MiddlewareReconciler) mergePausedMiddleware(ctx context.Context, mid *v
 
 func (r *MiddlewareReconciler) recordMiddlewarePauseFailure(ctx context.Context, mid *v1.Middleware, reason, message string) error {
 	return r.patchMiddlewarePauseStatus(ctx, mid, func(status *v1.MiddlewareStatus) {
+		status.State = v1.StateUnavailable
+		status.Reason = message
 		markReconcilePaused(ctx, &status.Conditions, mid.Generation)
 		setReconcileAdoptionCondition(ctx, &status.Conditions, metav1.ConditionFalse, reason, message, mid.Generation)
 	})

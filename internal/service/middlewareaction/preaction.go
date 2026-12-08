@@ -189,6 +189,8 @@ func executePreAction(ctx context.Context, cli client.Client, obj *unstructured.
 			return err
 		}
 		quoter = middlewareOperator
+	default:
+		return fmt.Errorf("unsupported pre-action resource kind %q", obj.GetKind())
 	}
 
 	var templateValues *tools.TemplateValues

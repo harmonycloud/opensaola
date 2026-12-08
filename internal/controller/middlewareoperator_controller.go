@@ -168,7 +168,8 @@ func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Cont
 		noOperator := middlewareoperator.IsNoOperatorResource(mo) || errors.Is(retErr, consts.NoOperator)
 		if !noOperator {
 			_, upgrading := mo.Annotations[v1.LabelUpdate]
-			if !upgrading {
+			pendingUpgrade := mo.Annotations[v1.AnnotationPendingUpgrade] != ""
+			if !upgrading && !pendingUpgrade {
 				clearCompletedUpgradeCondition(&mo.Status.Conditions)
 			}
 
@@ -183,8 +184,8 @@ func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Cont
 				reason = retErr.Error()
 			}
 
-			// If the update annotation (middleware.cn/update) exists, prefer showing Updating (unless already Unavailable).
-			if upgrading && state == v1.StateAvailable {
+			// If an upgrade request or pending upgrade receipt is active, keep Updating until convergence.
+			if (upgrading || pendingUpgrade) && state == v1.StateAvailable {
 				state = v1.StateUpdating
 				reason = ""
 			}
@@ -224,24 +225,40 @@ func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Cont
 		log.FromContext(ctx).Error(err, "failed to replace package for MiddlewareOperator", "namespace", mo.Namespace, "name", mo.Name)
 		return fmt.Errorf("upgrade failed: %w", err)
 	}
+	if mo.Generation != generation {
+		generation = mo.Generation
+		if err = middlewareoperator.Check(ctx, r.Client, mo); err != nil {
+			r.Recorder.Event(mo, "Warning", "ValidationFailed", err.Error())
+			log.FromContext(ctx).Error(err, "failed to validate MiddlewareOperator", "namespace", mo.Namespace, "name", mo.Name)
+			return fmt.Errorf("failed to validate middlewareOperatorBaseline: %w", err)
+		}
+	}
 	if middlewareoperator.IsNoOperatorResource(mo) {
 		return consts.NoOperator
 	}
 	ctx = apply.WithResourceIntentEvents(ctx, r.Recorder)
+	mo.SetGroupVersionKind(v1.GroupVersion.WithKind("MiddlewareOperator"))
 	// Compare generation
 	// observedGeneration == 0 means initial publish
 	// generation > observedGeneration or State == Updating means update is needed
+	pendingUpgrade := mo.Annotations[v1.AnnotationPendingUpgrade] != ""
 	if observedGeneration == 0 {
 		if err = middlewareoperator.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, consts.HandleActionPublish, mo); err != nil {
 			return fmt.Errorf("failed to generate resources: %w", err)
+		}
+		if err = middlewareoperator.CompleteUpgradePublication(ctx, r.Client, mo); err != nil {
+			return fmt.Errorf("complete upgrade publication: %w", err)
 		}
 		if wasReconcilePaused && status.GetCondition(ctx, &mo.Status.Conditions, v1.CondTypeChecked).Status == metav1.ConditionTrue {
 			removeCondition(&mo.Status.Conditions, v1.CondTypeReconcilePaused)
 		}
 		r.Recorder.Event(mo, "Normal", "Published", "MiddlewareOperator published successfully")
-	} else if generation > observedGeneration || mo.Status.State == v1.StateUpdating || wasReconcilePaused || mo.Status.PendingConfigurationWrite != nil || needsFieldTopologyRetry(mo.Status.Conditions, generation, false) { // actual > observed means update needed
+	} else if generation > observedGeneration || mo.Status.State == v1.StateUpdating || pendingUpgrade || wasReconcilePaused || mo.Status.PendingConfigurationWrite != nil || needsFieldTopologyRetry(mo.Status.Conditions, generation, false) { // actual > observed means update needed
 		if err = middlewareoperator.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, consts.HandleActionUpdate, mo); err != nil {
 			return fmt.Errorf("failed to update resources: %w", err)
+		}
+		if err = middlewareoperator.CompleteUpgradePublication(ctx, r.Client, mo); err != nil {
+			return fmt.Errorf("complete upgrade publication: %w", err)
 		}
 		if wasReconcilePaused && status.GetCondition(ctx, &mo.Status.Conditions, v1.CondTypeChecked).Status == metav1.ConditionTrue {
 			removeCondition(&mo.Status.Conditions, v1.CondTypeReconcilePaused)
@@ -270,7 +287,8 @@ func (r *MiddlewareOperatorReconciler) deleteMiddlewareOperator(ctx context.Cont
 		logger.Error(err, "MiddlewareOperator delete context resolution failed", "finalizer_action", "pending", "cleanup_result", "error")
 		return err
 	}
-	if err := middlewareoperator.HandleResource(ctx, r.Client, consts.HandleActionDelete, resolved); err != nil {
+	resolved.SetGroupVersionKind(v1.GroupVersion.WithKind("MiddlewareOperator"))
+	if err := middlewareoperator.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, consts.HandleActionDelete, resolved); err != nil {
 		logger.Error(err, "MiddlewareOperator cleanup failed", "finalizer_action", "pending", "cleanup_result", "error")
 		return err
 	}

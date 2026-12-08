@@ -19,8 +19,11 @@ package k8s
 import (
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -73,5 +76,58 @@ func TestCreateRoleBindingInTargetNamespace(t *testing.T) {
 	conflict.RoleRef.Name = "other"
 	if err := CreateRoleBinding(t.Context(), cli, conflict); err == nil {
 		t.Fatal("accepted conflicting role reference")
+	}
+}
+
+func TestUpdateServiceAccount_PreservesClusterManagedFields(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	automount := false
+	existing := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "op-sa",
+			Namespace: "ns-sa",
+			Labels:    map[string]string{"old": "label"},
+			Annotations: map[string]string{
+				"eks.amazonaws.com/role-arn": "arn:aws:iam::123:role/op",
+				"managed.io/override":        "old",
+			},
+		},
+		AutomountServiceAccountToken: &automount,
+		ImagePullSecrets:             []corev1.LocalObjectReference{{Name: "cluster-pull"}},
+		Secrets:                      []corev1.ObjectReference{{Name: "op-sa-token-123"}},
+	}
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).Build()
+
+	desired := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "op-sa",
+			Namespace:   "ns-sa",
+			Labels:      map[string]string{"new": "label"},
+			Annotations: map[string]string{"managed.io/override": "new"},
+		},
+		ImagePullSecrets: []corev1.LocalObjectReference{{Name: "app-pull"}, {Name: "cluster-pull"}},
+	}
+	if err := UpdateServiceAccount(t.Context(), cli, desired); err != nil {
+		t.Fatalf("UpdateServiceAccount() error = %v", err)
+	}
+
+	var stored corev1.ServiceAccount
+	if err := cli.Get(t.Context(), client.ObjectKeyFromObject(existing), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Annotations["eks.amazonaws.com/role-arn"] != "arn:aws:iam::123:role/op" || stored.Annotations["managed.io/override"] != "new" {
+		t.Fatalf("annotations = %v, want preserved role-arn and updated override", stored.Annotations)
+	}
+	if stored.AutomountServiceAccountToken == nil || *stored.AutomountServiceAccountToken != false {
+		t.Fatalf("AutomountServiceAccountToken = %v, want preserved false", stored.AutomountServiceAccountToken)
+	}
+	if len(stored.ImagePullSecrets) != 2 {
+		t.Fatalf("ImagePullSecrets = %v, want merged cluster-pull + app-pull", stored.ImagePullSecrets)
+	}
+	if len(stored.Secrets) != 1 || stored.Secrets[0].Name != "op-sa-token-123" {
+		t.Fatalf("Secrets = %v, want preserved token secret", stored.Secrets)
 	}
 }

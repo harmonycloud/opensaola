@@ -150,7 +150,10 @@ func (w *ManagedResourceWriter) loadReconcilePauseSnapshot(ctx context.Context, 
 	}
 	secret := &corev1.Secret{}
 	if err := w.Reader.Get(ctx, client.ObjectKey{Namespace: mid.Namespace, Name: snapshot.SnapshotSecret}, secret); err != nil {
-		return nil, nil, fmt.Errorf("%w: read Secret %s: %w", ErrReconcilePauseSnapshotInvalid, snapshot.SnapshotSecret, err)
+		if apierrors.IsNotFound(err) {
+			return nil, nil, fmt.Errorf("%w: read Secret %s: %w", ErrReconcilePauseSnapshotInvalid, snapshot.SnapshotSecret, err)
+		}
+		return nil, nil, fmt.Errorf("read reconcile pause snapshot Secret %s: %w", snapshot.SnapshotSecret, err)
 	}
 	expected, err := intentOwnerReference(mid)
 	if err != nil {

@@ -58,3 +58,43 @@ func Test_toCue(t *testing.T) {
 		})
 	}
 }
+
+func TestToCueHardening(t *testing.T) {
+	t.Parallel()
+	strVal := "hello\n\"world\"\\slash\t!"
+	var nilPtr *string
+	tests := []struct {
+		name string
+		in   any
+		want string
+	}{
+		{
+			name: "special string escaping",
+			in:   strVal,
+			want: `"hello\n\"world\"\\slash\t!"`,
+		},
+		{
+			name: "deterministic sorted map keys",
+			in:   map[string]any{"z": 1, "a": true, "m": uint64(42)},
+			want: `{"a": true, "m": 42, "z": 1}`,
+		},
+		{
+			name: "pointers and nil",
+			in:   map[string]any{"ptr": &strVal, "nilPtr": nilPtr, "rawNil": nil},
+			want: `{"nilPtr": null, "ptr": "hello\n\"world\"\\slash\t!", "rawNil": null}`,
+		},
+		{
+			name: "uint and float formatting",
+			in:   []any{uint8(7), uint64(100), float32(1.5), float64(2.25)},
+			want: `[7, 100, 1.5, 2.25]`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := toCue(tc.in); got != tc.want {
+				t.Fatalf("toCue(%#v) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}

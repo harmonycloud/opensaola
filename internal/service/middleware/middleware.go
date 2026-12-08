@@ -211,6 +211,7 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.Middleware) (r
 					err = fmt.Errorf("%w: %s", consts.ErrPackageInstallFailed, installErr)
 					if patchErr := patchUpgradeOwner(ctx, cli, m, func(live *v1.Middleware) {
 						delete(live.Annotations, v1.LabelUpdate)
+						delete(live.Annotations, v1.LabelBaseline)
 					}); patchErr != nil {
 						return patchErr
 					}

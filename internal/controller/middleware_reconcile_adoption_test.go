@@ -18,18 +18,23 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/apply"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/managedfields"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestMiddlewarePauseMergeStateMachine(t *testing.T) {
@@ -225,5 +230,68 @@ func TestMiddlewareInvalidPauseSnapshotStaysProtectedUntilExplicitApply(t *testi
 				t.Fatal("explicit apply did not release the annotation")
 			}
 		})
+	}
+}
+
+func TestMiddlewarePauseTransientErrorRecordsUnavailableAndRequeues(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	mid := &v1.Middleware{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "test-transient",
+			UID:         "mid-uid",
+			Namespace:   "default",
+			Annotations: map[string]string{v1.AnnotationSuspendReconcile: "true"},
+		},
+		Status: v1.MiddlewareStatus{ReconcilePause: &v1.ReconcilePauseStatus{
+			SnapshotSecret: "pause-secret",
+			Hash:           "hash-1",
+			ResourceUID:    "actual-uid",
+			Name:           "test-transient",
+			Namespace:      "default",
+			GVK:            v1.GVK{Group: "test.io", Version: "v1", Kind: "Database"},
+		}},
+	}
+	transientErr := apierrors.NewServerTimeout(corev1.Resource("secrets"), "get", 1)
+	backing := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(mid).WithObjects(mid).Build()
+	cli := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(mid).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, isSecret := obj.(*corev1.Secret); isSecret {
+					return transientErr
+				}
+				return backing.Get(ctx, key, obj, opts...)
+			},
+			SubResourceUpdate: func(ctx context.Context, _ client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				return backing.Status().Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	r := &MiddlewareReconciler{Client: cli, Scheme: scheme}
+	handled, _, err := r.handleMiddlewareReconcilePause(context.Background(), mid)
+	if !handled || !errors.Is(err, transientErr) {
+		t.Fatalf("pause result: handled=%v err=%v, want handled=true and transientErr", handled, err)
+	}
+	var updated v1.Middleware
+	if getErr := backing.Get(context.Background(), client.ObjectKeyFromObject(mid), &updated); getErr != nil {
+		t.Fatal(getErr)
+	}
+	if updated.Status.State != v1.StateUnavailable {
+		t.Fatalf("State = %q, want Unavailable", updated.Status.State)
+	}
+	if !strings.Contains(updated.Status.Reason, transientErr.Error()) {
+		t.Fatalf("Reason = %q, want %q", updated.Status.Reason, transientErr.Error())
+	}
+	cond := middlewareReconcileAdoptionCondition(updated.Status.Conditions, v1.CondTypeReconcileAdoption)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != v1.CondReasonReconcileSnapshotFailed {
+		t.Fatalf("unexpected adoption condition: %#v", cond)
 	}
 }

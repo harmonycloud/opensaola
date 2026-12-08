@@ -84,7 +84,10 @@ func buildDeployment(ctx context.Context, cli client.Client, action consts.Handl
 
 // CompareDeployment compares the Deployment
 func CompareDeployment(ctx context.Context, cli client.Client, deployment *appsv1.Deployment, m *v1.MiddlewareOperator) error {
-	if m != nil && v1.IsReconcileSuspended(m.GetAnnotations()) {
+	if m == nil {
+		return fmt.Errorf("middleware operator is nil")
+	}
+	if v1.IsReconcileSuspended(m.GetAnnotations()) {
 		log.FromContext(ctx).Info("skipping MiddlewareOperator deployment drift reconciliation because it is suspended",
 			"name", m.Name,
 			"namespace", m.Namespace,
@@ -92,14 +95,16 @@ func CompareDeployment(ctx context.Context, cli client.Client, deployment *appsv
 		)
 		return nil
 	}
-	err := TemplateParseWithBaseline(ctx, cli, m)
+	rendered := m.DeepCopy()
+	rendered.SetGroupVersionKind(v1.GroupVersion.WithKind("MiddlewareOperator"))
+	err := TemplateParseWithBaseline(ctx, cli, rendered)
 	if err != nil {
 		return err
 	}
 
 	// Get the Deployment as it was at publish time
 	var published *appsv1.Deployment
-	err = json.Unmarshal(m.Spec.Deployment.Raw, &published)
+	err = json.Unmarshal(rendered.Spec.Deployment.Raw, &published)
 	if err != nil {
 		return fmt.Errorf("unmarshal old deployment error: %w", err)
 	}

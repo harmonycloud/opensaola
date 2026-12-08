@@ -95,6 +95,7 @@ func startUpgradePublication(ctx context.Context, cli client.Client, mid *v1.Mid
 		}
 		live.Spec.Baseline = publication.Target.Baseline
 		delete(live.Annotations, v1.LabelUpdate)
+		delete(live.Annotations, v1.LabelBaseline)
 		live.Annotations[v1.AnnotationPendingUpgrade] = string(raw)
 	})
 }

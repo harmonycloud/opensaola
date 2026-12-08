@@ -19,6 +19,7 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
@@ -100,16 +101,69 @@ func UpdateServiceAccount(ctx context.Context, cli client.Client, serviceAccount
 			return err
 		}
 		now.Labels = serviceAccount.Labels
-		now.Annotations = serviceAccount.Annotations
-		now.AutomountServiceAccountToken = serviceAccount.AutomountServiceAccountToken
-		now.ImagePullSecrets = serviceAccount.ImagePullSecrets
-		now.Secrets = serviceAccount.Secrets
+		if len(serviceAccount.Annotations) > 0 {
+			merged := maps.Clone(now.Annotations)
+			if merged == nil {
+				merged = make(map[string]string, len(serviceAccount.Annotations))
+			}
+			maps.Copy(merged, serviceAccount.Annotations)
+			now.Annotations = merged
+		}
+		if serviceAccount.AutomountServiceAccountToken != nil {
+			now.AutomountServiceAccountToken = serviceAccount.AutomountServiceAccountToken
+		}
+		if len(serviceAccount.ImagePullSecrets) > 0 {
+			now.ImagePullSecrets = mergeLocalObjectReferences(now.ImagePullSecrets, serviceAccount.ImagePullSecrets)
+		}
+		if len(serviceAccount.Secrets) > 0 {
+			now.Secrets = mergeObjectReferences(now.Secrets, serviceAccount.Secrets)
+		}
 		if err := cli.Update(ctx, now); err != nil {
 			return fmt.Errorf("update service account error: %w", err)
 		}
 		log.FromContext(ctx).Info("Update ServiceAccount succeeded", "name", serviceAccount.Name, "namespace", serviceAccount.Namespace)
 		return nil
 	})
+}
+
+func mergeLocalObjectReferences(existing, desired []corev1.LocalObjectReference) []corev1.LocalObjectReference {
+	out := make([]corev1.LocalObjectReference, 0, len(existing)+len(desired))
+	seen := make(map[string]struct{}, len(existing)+len(desired))
+	for _, ref := range existing {
+		if _, ok := seen[ref.Name]; ok {
+			continue
+		}
+		seen[ref.Name] = struct{}{}
+		out = append(out, ref)
+	}
+	for _, ref := range desired {
+		if _, ok := seen[ref.Name]; ok {
+			continue
+		}
+		seen[ref.Name] = struct{}{}
+		out = append(out, ref)
+	}
+	return out
+}
+
+func mergeObjectReferences(existing, desired []corev1.ObjectReference) []corev1.ObjectReference {
+	out := make([]corev1.ObjectReference, 0, len(existing)+len(desired))
+	seen := make(map[string]struct{}, len(existing)+len(desired))
+	for _, ref := range existing {
+		if _, ok := seen[ref.Name]; ok {
+			continue
+		}
+		seen[ref.Name] = struct{}{}
+		out = append(out, ref)
+	}
+	for _, ref := range desired {
+		if _, ok := seen[ref.Name]; ok {
+			continue
+		}
+		seen[ref.Name] = struct{}{}
+		out = append(out, ref)
+	}
+	return out
 }
 
 // CreateOrUpdateRole creates or updates a Role.

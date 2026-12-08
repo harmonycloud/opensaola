@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/packages"
@@ -94,7 +95,7 @@ func findPackageUsages(ctx context.Context, cli client.Client, packageName strin
 	selector := client.MatchingLabels{v1.LabelPackageName: packageName}
 	var usages []packageUsage
 
-	reader := k8s.NewManagedResourceWriter(cli).Reader
+	reader := apply.NewManagedResourceWriter(cli).Reader
 	var middlewares v1.MiddlewareList
 	if err := reader.List(ctx, &middlewares, selector); err != nil {
 		return nil, fmt.Errorf("list Middleware by package %q: %w", packageName, err)
@@ -197,7 +198,11 @@ func finalizePackageSecret(ctx context.Context, cli client.Client, secret *corev
 		delete(secret.Annotations, v1.AnnotationUninstallError)
 	}
 	controllerutil.RemoveFinalizer(secret, v1.FinalizerPackageSecret)
-	return cli.Patch(ctx, secret, patch)
+	if err := cli.Patch(ctx, secret, patch); err != nil {
+		return err
+	}
+	packages.InvalidatePackageCache(secret.Name)
+	return nil
 }
 
 func Check(ctx context.Context, cli client.Client, mp *v1.MiddlewarePackage) error {
@@ -227,7 +232,7 @@ func HandleSecret(ctx context.Context, cli client.Client, secret *corev1.Secret,
 		defer unlock()
 		if secret.DeletionTimestamp == nil {
 			fresh := new(corev1.Secret)
-			if err := k8s.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKeyFromObject(secret), fresh); err != nil {
+			if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKeyFromObject(secret), fresh); err != nil {
 				return client.IgnoreNotFound(err)
 			}
 			if fresh.UID != secret.UID || packageComponent(fresh) != component {
@@ -244,7 +249,7 @@ func HandleSecret(ctx context.Context, cli client.Client, secret *corev1.Secret,
 	// 1. Get MiddlewarePackage
 	reader := client.Reader(cli)
 	if secret.DeletionTimestamp != nil || act == consts.HandleActionDelete {
-		reader = k8s.NewManagedResourceWriter(cli).Reader
+		reader = apply.NewManagedResourceWriter(cli).Reader
 	}
 	mp := new(v1.MiddlewarePackage)
 	err := reader.Get(ctx, client.ObjectKey{Name: secret.Name}, mp)
@@ -396,6 +401,7 @@ func HandleSecret(ctx context.Context, cli client.Client, secret *corev1.Secret,
 				log.FromContext(ctx).Error(err, "failed to update package resource", "name", secret.Name)
 				return err
 			}
+			packages.InvalidatePackageCache(secret.Name)
 		}
 
 	case consts.HandleActionDelete:
@@ -417,7 +423,11 @@ func HandleSecret(ctx context.Context, cli client.Client, secret *corev1.Secret,
 		if len(usages) != 0 {
 			return fmt.Errorf("%s", formatPackageUsageMessage(mp.Name, usages))
 		}
-		return client.IgnoreNotFound(k8s.DeleteMiddlewarePackage(ctx, cli, mp))
+		if err := client.IgnoreNotFound(k8s.DeleteMiddlewarePackage(ctx, cli, mp)); err != nil {
+			return err
+		}
+		packages.InvalidatePackageCache(secret.Name)
+		return nil
 	}
 
 	return nil
@@ -426,7 +436,7 @@ func HandleSecret(ctx context.Context, cli client.Client, secret *corev1.Secret,
 func HandleResource(ctx context.Context, cli client.Client, act consts.HandleAction, secretName string) error {
 	if act == consts.HandleActionPublish {
 		secret := new(corev1.Secret)
-		if err := k8s.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Namespace: packages.DataNamespace, Name: secretName}, secret); err != nil {
+		if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Namespace: packages.DataNamespace, Name: secretName}, secret); err != nil {
 			return err
 		}
 		before := secret.DeepCopy()
@@ -440,7 +450,7 @@ func HandleResource(ctx context.Context, cli client.Client, act consts.HandleAct
 		return HandleSecret(ctx, cli, secret, act)
 	}
 	mp := new(v1.MiddlewarePackage)
-	if err := k8s.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Name: secretName}, mp); err != nil {
+	if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Name: secretName}, mp); err != nil {
 		return err
 	}
 	return handlePackageResources(ctx, cli, act, mp)
@@ -449,7 +459,7 @@ func HandleResource(ctx context.Context, cli client.Client, act consts.HandleAct
 // The archive supplies the name only. Ownership and delete preconditions must
 // come from the current API object, which may have been replaced by a newer package.
 func deletePackageResource(ctx context.Context, cli client.Client, mp *v1.MiddlewarePackage, name string, live client.Object) error {
-	if err := k8s.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Name: name}, live); err != nil {
+	if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Name: name}, live); err != nil {
 		return client.IgnoreNotFound(err)
 	}
 	return retireDefinition(ctx, cli, mp, live, false)
@@ -481,7 +491,7 @@ func retireDefinition(ctx context.Context, cli client.Client, mp *v1.MiddlewareP
 		}
 		current := new(metav1.PartialObjectMetadata)
 		current.SetGroupVersionKind(gvk)
-		if err := k8s.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKeyFromObject(live), current); err != nil {
+		if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKeyFromObject(live), current); err != nil {
 			return client.IgnoreNotFound(err)
 		}
 		if current.UID == uid {

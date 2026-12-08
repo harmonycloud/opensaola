@@ -91,6 +91,7 @@ spec:
                     name:
                       description: Name is the unique name identifying this configuration
                         entry.
+                      minLength: 1
                       type: string
                     values:
                       description: |-
@@ -123,6 +124,10 @@ spec:
               permissionScope:
                 description: PermissionScope defines whether RBAC resources are created
                   at Cluster or Namespace scope.
+                enum:
+                - Unknown
+                - Cluster
+                - Namespace
                 type: string
               permissions:
                 description: Permissions is the list of RBAC permission definitions
@@ -186,6 +191,7 @@ spec:
                     serviceAccountName:
                       description: ServiceAccountName is the name of the service account
                         to bind these RBAC rules to.
+                      minLength: 1
                       type: string
                   type: object
                 type: array
@@ -207,6 +213,7 @@ spec:
                     name:
                       description: Name is the name of the MiddlewareActionBaseline
                         to execute.
+                      minLength: 1
                       type: string
                     parameters:
                       description: |-
@@ -282,6 +289,7 @@ spec:
               observedGeneration:
                 description: The generation observed by the deployment controller.
                 format: int64
+                minimum: 0
                 type: integer
               operatorAvailable:
                 description: OperatorAvailable reports available/total replicas of
@@ -387,6 +395,7 @@ spec:
                   id:
                     description: ID identifies this attempt on the rendered object's
                       metadata.
+                    minLength: 1
                     type: string
                   observedUID:
                     description: ObservedUID is the target incarnation seen before
@@ -415,6 +424,9 @@ spec:
                           Valid values are delete and orphan; without an explicit policy, PVC and PV
                           resources default to orphan while all other resource types default to delete.
                           CustomResourceDefinitions always resolve to orphan.
+                        enum:
+                        - delete
+                        - orphan
                         type: string
                       group:
                         description: Group, Version and Kind identify the rendered
@@ -485,6 +497,9 @@ spec:
                         Valid values are delete and orphan; without an explicit policy, PVC and PV
                         resources default to orphan while all other resource types default to delete.
                         CustomResourceDefinitions always resolve to orphan.
+                      enum:
+                      - delete
+                      - orphan
                       type: string
                     group:
                       description: Group, Version and Kind identify the rendered Kubernetes
@@ -519,6 +534,7 @@ spec:
                   RenderedConfigurationResourcesGeneration is the generation that last successfully reconciled the inventory.
                   It prevents an older status writer from overwriting a newer inventory snapshot.
                 format: int64
+                minimum: 0
                 type: integer
               runtime:
                 description: Runtime describes the primary operator Deployment for
@@ -527,6 +543,10 @@ spec:
               state:
                 description: 'State is the high-level state of the operator. Valid
                   values: Available, Unavailable, Updating.'
+                enum:
+                - Available
+                - Unavailable
+                - Updating
                 type: string
             type: object
         type: object

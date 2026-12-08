@@ -24,11 +24,11 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -82,7 +82,7 @@ func StartNsInformerManager(ctx context.Context, cfg *rest.Config) (*NsInformerM
 		}
 	}
 
-	cs, err := kubernetes.NewForConfig(cfg)
+	cs, err := kubernetes.NewForConfig(watchRestConfig(cfg))
 	if err != nil {
 		return nil, fmt.Errorf("NsInformerManager: build clientset: %w", err)
 	}
@@ -91,11 +91,21 @@ func StartNsInformerManager(ctx context.Context, cfg *rest.Config) (*NsInformerM
 		clientset: cs,
 		entries:   sync.Map{},
 	}
+	m.UseStatusDebouncers()
 	m.rootCtx, m.rootCancel = context.WithCancel(ctx)
 	globalManager = m
 
 	log.FromContext(ctx).Info("NsInformerManager started")
 	return m, nil
+}
+
+func watchRestConfig(cfg *rest.Config) *rest.Config {
+	if cfg == nil {
+		return nil
+	}
+	cp := rest.CopyConfig(cfg)
+	cp.Timeout = 0
+	return cp
 }
 
 // StopNsInformerManager shuts down the global NsInformerManager and all its
@@ -156,7 +166,8 @@ type nsEntry struct {
 
 	// midKeys tracks which SyncV2 registrations are active. Session lease keys
 	// make leader handover registrations distinct even for the same Middleware.
-	midKeys map[string]struct{}
+	midKeys map[string]routeSources
+	routing *routeView
 
 	// factory is the shared informer factory scoped to this namespace.
 	factory informers.SharedInformerFactory
@@ -174,7 +185,8 @@ func (e *nsEntry) addRegistration(midKey string) (added, active bool, refCount i
 	if _, exists := e.midKeys[midKey]; exists {
 		return false, true, e.refCount
 	}
-	e.midKeys[midKey] = struct{}{}
+	e.midKeys[midKey] = routeSources{}
+	e.routing = nil
 	e.refCount++
 	return true, true, e.refCount
 }
@@ -186,6 +198,7 @@ func (e *nsEntry) removeRegistration(midKey string) (removed, shouldStop bool, r
 		return false, false, e.refCount
 	}
 	delete(e.midKeys, midKey)
+	e.routing = nil
 	e.refCount--
 	if e.refCount <= 0 {
 		e.refCount = 0
@@ -221,20 +234,37 @@ type NsInformerManager struct {
 	// entries maps namespace string to *nsEntry.
 	entries sync.Map
 
-	// eventCallback is invoked on any Add/Update/Delete event in a namespace.
-	eventCallback func(ns string)
-	callbackMu    sync.RWMutex
+	// targetCallback handles events whose affected sessions are all known.
+	targetCallback func(string, sets.Set[string]) bool
+	eventCallback  func(ns string)
+	callbackMu     sync.RWMutex
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 }
 
 // SetEventCallback registers a callback that is invoked whenever any resource
-// event fires within a namespace. Intended for use by the debouncer layer.
+// event fires within a namespace.
 func (m *NsInformerManager) SetEventCallback(fn func(ns string)) {
 	m.callbackMu.Lock()
 	defer m.callbackMu.Unlock()
 	m.eventCallback = fn
+	m.targetCallback = nil
+}
+
+// UseStatusDebouncers routes attributable workload events to the affected sync sessions.
+func (m *NsInformerManager) UseStatusDebouncers() {
+	m.callbackMu.Lock()
+	defer m.callbackMu.Unlock()
+	m.eventCallback = globalDebounceRegistry.NotifyNamespace
+	m.targetCallback = globalDebounceRegistry.notifyRegisteredMIDs
+}
+
+func (m *NsInformerManager) notifyTargets(ns string, targets sets.Set[string]) bool {
+	m.callbackMu.RLock()
+	fn := m.targetCallback
+	m.callbackMu.RUnlock()
+	return fn != nil && fn(ns, targets)
 }
 
 // notifyNamespace calls the registered event callback for the given namespace.
@@ -250,8 +280,11 @@ func (m *NsInformerManager) notifyNamespace(ns string) {
 
 // Register ensures informers for ns are running and increments the reference count
 // for midKey. If this is the first registration for ns, it starts 7 typed informers
-// and blocks until their caches are synced or ctx is canceled.
+// and notifies the namespace once their shared cache is ready.
 func (m *NsInformerManager) Register(ctx context.Context, ns, midKey string) error {
+	if m.rootCtx != nil && m.rootCtx.Err() != nil {
+		return m.rootCtx.Err()
+	}
 	for {
 		// Fast path: join a live entry. addRegistration and final teardown share
 		// nsEntry.mu, so a caller never attaches to an entry being canceled.
@@ -284,7 +317,7 @@ func (m *NsInformerManager) Register(ctx context.Context, ns, midKey string) err
 			cancel:   nsCancel,
 			factory:  factory,
 			refCount: 1,
-			midKeys:  map[string]struct{}{midKey: {}},
+			midKeys:  map[string]routeSources{midKey: {}},
 		}
 
 		actual, loaded := m.entries.LoadOrStore(ns, entry)
@@ -306,26 +339,25 @@ func (m *NsInformerManager) Register(ctx context.Context, ns, midKey string) err
 		}
 
 		// Register event handlers for all 7 resource types.
-		handler := m.buildHandler(ns)
-		m.registerHandlers(factory, handler)
+		m.registerHandlers(ns, entry)
 
 		// Start the factory and all registered informers.
 		factory.Start(nsCtx.Done())
 
 		log.FromContext(ctx).Info("NsInformerManager: started informers, waiting for cache sync...", "ns", ns)
 
-		// WaitForCacheSync with timeout derived from ctx.
-		syncCtx, syncCancel := context.WithTimeout(ctx, 60*time.Second)
-		synced := factory.WaitForCacheSync(syncCtx.Done())
-		syncCancel()
-		for resType, ok := range synced {
-			if !ok {
-				log.FromContext(ctx).Info("NsInformerManager: informer not synced (ctx canceled or timed out)", "warning", true, "ns", ns, "resType", resType)
+		// The cache belongs to the namespace, even if the first MID leaves.
+		go func() {
+			for _, synced := range factory.WaitForCacheSync(nsCtx.Done()) {
+				if !synced {
+					return
+				}
 			}
-		}
-
-		entry.synced.Store(true)
-		log.FromContext(ctx).Info("NsInformerManager: registered (cache synced)", "ns", ns, "midKey", midKey, "refCount", 1)
+			if nsCtx.Err() == nil {
+				entry.synced.Store(true)
+				m.notifyNamespace(ns)
+			}
+		}()
 		return nil
 	}
 }
@@ -375,6 +407,9 @@ func (m *NsInformerManager) GetCache(ns string) NsResourceCache {
 
 // stopAll cancels all namespace contexts and clears the entries map.
 func (m *NsInformerManager) stopAll() {
+	if m.rootCancel != nil {
+		m.rootCancel()
+	}
 	m.entries.Range(func(key, value any) bool {
 		if e, ok := value.(*nsEntry); ok {
 			e.stop()
@@ -382,9 +417,6 @@ func (m *NsInformerManager) stopAll() {
 		}
 		return true
 	})
-	if m.rootCancel != nil {
-		m.rootCancel()
-	}
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -402,22 +434,32 @@ func (m *NsInformerManager) buildHandler(ns string) cache.ResourceEventHandlerFu
 	}
 }
 
-// registerHandlers adds the unified event handler to all 7 informers.
-func (m *NsInformerManager) registerHandlers(factory informers.SharedInformerFactory, handler cache.ResourceEventHandlerFuncs) {
-	mustAdd := func(informer cache.SharedIndexInformer) {
+func (m *NsInformerManager) registerHandlers(ns string, entry *nsEntry) {
+	factory := entry.factory
+	handler := m.buildHandler(ns)
+	workloads := newWorkloadEventHandler(ns, func() (routeView, bool) {
+		m.callbackMu.RLock()
+		targeted := m.targetCallback != nil
+		m.callbackMu.RUnlock()
+		if !targeted {
+			return routeView{}, false
+		}
+		return entry.routeSnapshot(ns)
+	}, m.notifyTargets, m.notifyNamespace)
+	mustAdd := func(informer cache.SharedIndexInformer, handler cache.ResourceEventHandlerFuncs) {
 		if _, err := informer.AddEventHandler(handler); err != nil {
 			// Non-fatal: log and continue; cache still works without callback.
 			ctrl.Log.WithName("synchronizer").Info("NsInformerManager: AddEventHandler failed", "warning", true, "error", err)
 		}
 	}
 
-	mustAdd(factory.Apps().V1().StatefulSets().Informer())
-	mustAdd(factory.Apps().V1().Deployments().Informer())
-	mustAdd(factory.Apps().V1().DaemonSets().Informer())
-	mustAdd(factory.Apps().V1().ReplicaSets().Informer())
-	mustAdd(factory.Core().V1().Pods().Informer())
-	mustAdd(factory.Core().V1().Services().Informer())
-	mustAdd(factory.Core().V1().PersistentVolumeClaims().Informer())
+	mustAdd(factory.Apps().V1().StatefulSets().Informer(), handler)
+	mustAdd(factory.Apps().V1().Deployments().Informer(), workloads)
+	mustAdd(factory.Apps().V1().DaemonSets().Informer(), handler)
+	mustAdd(factory.Apps().V1().ReplicaSets().Informer(), workloads)
+	mustAdd(factory.Core().V1().Pods().Informer(), workloads)
+	mustAdd(factory.Core().V1().Services().Informer(), handler)
+	mustAdd(factory.Core().V1().PersistentVolumeClaims().Informer(), handler)
 }
 
 // ────────────────────────────────────────────────────────────────────────────

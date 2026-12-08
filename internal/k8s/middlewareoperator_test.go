@@ -334,3 +334,60 @@ func TestOperatorRuntimeStatusIgnoresRetiredOwnerDuringWrite(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateMiddlewareOperatorStatus_DoesNotMutateCallerInput(t *testing.T) {
+	ctx := t.Context()
+	serverMO := &v1.MiddlewareOperator{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "op-status-immut",
+			Namespace:  "default",
+			UID:        "owner-immut-1",
+			Generation: 2,
+		},
+		Status: v1.MiddlewareOperatorStatus{
+			State:                                    v1.StateUpdating,
+			ObservedGeneration:                       1,
+			OperatorAvailable:                        "1/1",
+			Ready:                                    true,
+			Runtime:                                  "Ready",
+			OperatorStatus:                           map[string]appsv1.DeploymentStatus{"op-status-immut": {ReadyReplicas: 1}},
+			RenderedConfigurationResources:           []v1.RenderedConfigurationResource{{Name: "cfg-a", ConfigurationName: "cfg-a", Kind: "ConfigMap", Version: "v1"}},
+			RenderedConfigurationResourcesGeneration: 2,
+			PendingConfigurationWrite:                &v1.PendingConfigurationWrite{ID: "w-1", Resource: v1.RenderedConfigurationResource{Name: "cfg-a", ConfigurationName: "cfg-a", Kind: "ConfigMap", Version: "v1"}},
+		},
+	}
+	cli := newMiddlewareOperatorTestClient(t, serverMO)
+
+	callerMO := &v1.MiddlewareOperator{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "op-status-immut",
+			Namespace:  "default",
+			UID:        "owner-immut-1",
+			Generation: 2,
+		},
+		Status: v1.MiddlewareOperatorStatus{
+			State:              v1.StateAvailable,
+			ObservedGeneration: 2,
+		},
+	}
+
+	if err := UpdateMiddlewareOperatorStatus(ctx, cli, callerMO); err != nil {
+		t.Fatalf("UpdateMiddlewareOperatorStatus() error = %v", err)
+	}
+
+	if callerMO.Status.OperatorAvailable != "" || callerMO.Status.Ready || callerMO.Status.Runtime != "" ||
+		callerMO.Status.RenderedConfigurationResourcesGeneration != 0 || callerMO.Status.PendingConfigurationWrite != nil ||
+		len(callerMO.Status.OperatorStatus) != 0 || len(callerMO.Status.RenderedConfigurationResources) != 0 {
+		t.Fatalf("callerMO.Status was mutated in place: %+v", callerMO.Status)
+	}
+
+	var stored v1.MiddlewareOperator
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(serverMO), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.State != v1.StateAvailable || stored.Status.ObservedGeneration != 2 ||
+		stored.Status.OperatorAvailable != "1/1" || !stored.Status.Ready || stored.Status.Runtime != "Ready" ||
+		stored.Status.RenderedConfigurationResourcesGeneration != 2 || stored.Status.PendingConfigurationWrite == nil {
+		t.Fatalf("persisted status missing merged fields: %+v", stored.Status)
+	}
+}

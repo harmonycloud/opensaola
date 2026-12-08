@@ -59,26 +59,20 @@ make run              # 本地运行 controller
 
 ### 运行 E2E 测试
 
-**方式 A — 冒烟测试（自动创建和销毁临时 Kind 集群）：**
+每次运行都会创建专属 Kind 集群，构建并加载本次控制器镜像，结束后清理集群。
 
 ```bash
-make docker-build IMG=controller:latest
-kind load docker-image controller:latest --name opensaola-e2e
-make test-e2e-smoke
-```
-
-**方式 B — 在已有的 Kind 集群上运行：**
-
-```bash
-make kind-create
-make docker-build IMG=controller:latest
-kind load docker-image controller:latest --name opensaola-e2e
-make test-e2e
+make test-e2e-smoke   # 冒烟套件
+make test-e2e         # 同一套件，并安装 CertManager
 ```
 
 ## 项目架构
 
-OpenSaola 是一个 Kubernetes Operator，用于管理中间件生命周期。采用三层架构设计。
+OpenSaola 是一个 Kubernetes Operator，用于管理中间件生命周期。采用分层架构设计。
+
+### 管理器装配层（`internal/manager/`）
+
+负责 controller-runtime Manager 初始化、客户端/缓存选项配置、Leader 选举配置及后台生命周期装配。
 
 ### Controller 层（`internal/controller/`）
 
@@ -127,6 +121,10 @@ OpenSaola 是一个 Kubernetes Operator，用于管理中间件生命周期。�
 
 所有资源类型的 Kubernetes API 封装。提供带缓存的类型化访问器，覆盖 Deployment、StatefulSet、DaemonSet、Secret、Service、PVC、Pod、RBAC 资源以及所有 OpenSaola 自定义资源。
 
+### 字段意图与受管资源引擎（`internal/apply/`）
+
+提供基于 Schema 的三方字段意图合并、受管资源共享写入、Configuration 生命周期接管与垃圾回收、OpenAPI Schema 缓存以及持久化暂停恢复快照。
+
 ### CRD 类型（`api/v1/`）
 
 所有 CRD 类型定义：
@@ -160,7 +158,7 @@ OpenSaola 是一个 Kubernetes Operator，用于管理中间件生命周期。�
 | `make test-envtest` | 运行 controller envtest 集成测试 |
 | `make coverage` | 运行测试并在浏览器中打开覆盖率报告 |
 | `make bench` | 运行 Go 基准测试 |
-| `make test-e2e` | 在已有 Kind 集群上运行 e2e 测试 |
+| `make test-e2e` | 在专属临时 Kind 集群上运行 E2E 测试 |
 | `make test-e2e-smoke` | 在临时 Kind 集群上运行 e2e 冒烟测试 |
 | `make kind-create` | 创建 Kind 集群 |
 | `make kind-delete` | 删除 Kind 集群 |

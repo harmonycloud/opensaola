@@ -26,11 +26,13 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/concurrency"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/middleware"
 	"github.com/harmonycloud/opensaola/internal/service/status"
+	"github.com/harmonycloud/opensaola/internal/service/synchronizer"
 	"github.com/harmonycloud/opensaola/internal/service/watcher"
 	"github.com/harmonycloud/opensaola/pkg/tools/ctxkeys"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -67,6 +69,27 @@ func currentFalseCondition(conditions []metav1.Condition, generation int64) (met
 	return metav1.Condition{}, false
 }
 
+// Keep an upgrade failure visible until all other conditions have recovered.
+func clearCompletedUpgradeCondition(conditions *[]metav1.Condition) {
+	for _, c := range *conditions {
+		if c.Type != v1.CondTypeUpdating && c.Status != metav1.ConditionTrue {
+			return
+		}
+	}
+	removeCondition(conditions, v1.CondTypeUpdating)
+}
+
+// A package switch can change the published resources without changing the
+// owner's generation. Old controllers persisted these failures as plain text.
+func needsFieldTopologyRetry(conditions []metav1.Condition, generation int64, primary bool) bool {
+	for _, c := range conditions {
+		if (primary || c.Type == v1.CondTypeBuildExtraResource) && status.FieldTopologyRetry(c, generation) {
+			return true
+		}
+	}
+	return false
+}
+
 //+kubebuilder:rbac:groups=middleware.cn,resources=middlewares,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=middleware.cn,resources=middlewares/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=middleware.cn,resources=middlewares/finalizers,verbs=update
@@ -85,104 +108,7 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	if !mid.DeletionTimestamp.IsZero() {
-		log.FromContext(ctx).Info("Middleware entering deletion branch",
-			"name", mid.Name,
-			"namespace", mid.Namespace,
-			"hasFinalizer", controllerutil.ContainsFinalizer(mid, v1.FinalizerMiddleware),
-			"deletionTimestamp", mid.GetDeletionTimestamp(),
-			"packageName", mid.GetLabels()[v1.LabelPackageName],
-			"configurationsCount", len(mid.Spec.Configurations),
-		)
-		if controllerutil.ContainsFinalizer(mid, v1.FinalizerMiddleware) {
-			resolved, usedLegacy, legacyReason, resolveErr := middleware.ResolveDeleteContext(ctx, r.Client, mid)
-			path := "mainline"
-			if usedLegacy {
-				path = "legacy"
-			}
-			cleanupResult := "success"
-			if resolveErr != nil {
-				if !middleware.CanSkipDeleteCleanup(mid) {
-					log.FromContext(ctx).Error(resolveErr, "Middleware delete context resolution failed",
-						"name", mid.Name,
-						"namespace", mid.Namespace,
-						"path", path,
-						"finalizer_action", "keep",
-						"legacy_reason", legacyReason,
-						"cleanup_result", "error",
-					)
-					return ctrl.Result{}, resolveErr
-				}
-				cleanupResult = "skipped"
-				log.FromContext(ctx).Info("Middleware delete cleanup skipped because no managed resources were created",
-					"warning", true,
-					"name", mid.Name,
-					"namespace", mid.Namespace,
-					"path", path,
-					"finalizer_action", "remove",
-					"legacy_reason", legacyReason,
-					"cleanup_result", cleanupResult,
-					"resolve_error", resolveErr.Error(),
-				)
-			} else if cleanErr := middleware.HandleResource(ctx, r.Client, consts.HandleActionDelete, resolved); cleanErr != nil {
-				if !middleware.CanSkipDeleteCleanup(resolved) {
-					log.FromContext(ctx).Error(cleanErr, "Middleware cleanup failed",
-						"name", mid.Name,
-						"namespace", mid.Namespace,
-						"path", path,
-						"finalizer_action", "keep",
-						"legacy_reason", legacyReason,
-						"cleanup_result", "error",
-					)
-					return ctrl.Result{}, cleanErr
-				}
-				cleanupResult = "skipped"
-				log.FromContext(ctx).Info("Middleware delete cleanup skipped after cleanup error because no managed resources were created",
-					"warning", true,
-					"name", mid.Name,
-					"namespace", mid.Namespace,
-					"path", path,
-					"finalizer_action", "remove",
-					"legacy_reason", legacyReason,
-					"cleanup_result", cleanupResult,
-					"cleanup_error", cleanErr.Error(),
-				)
-			}
-			if updateErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				latest, getErr := k8s.GetMiddleware(ctx, r.Client, req.Name, req.Namespace)
-				if getErr != nil {
-					return getErr
-				}
-				if latest.UID != mid.UID {
-					return nil // The finalizer belonged to the previous owner.
-				}
-				controllerutil.RemoveFinalizer(latest, v1.FinalizerMiddleware)
-				return r.Update(ctx, latest)
-			}); updateErr != nil {
-				if !apiErrors.IsNotFound(updateErr) {
-					return ctrl.Result{}, updateErr
-				}
-			}
-			r.Recorder.Event(mid, "Normal", "Deleted", "Middleware cleanup completed")
-			log.FromContext(ctx).Info("Middleware deletion cleanup completed",
-				"name", mid.Name,
-				"namespace", mid.Namespace,
-				"path", path,
-				"finalizer_action", "remove",
-				"legacy_reason", legacyReason,
-				"cleanup_result", cleanupResult,
-			)
-		} else {
-			log.FromContext(ctx).Info("Middleware has no finalizer on deletion, skipping cleanup",
-				"warning", true,
-				"name", mid.Name,
-				"namespace", mid.Namespace,
-				"path", "mainline",
-				"finalizer_action", "missing",
-				"legacy_reason", "",
-				"cleanup_result", "skipped",
-			)
-		}
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.deleteMiddleware(ctx, mid)
 	}
 	if !controllerutil.ContainsFinalizer(mid, v1.FinalizerMiddleware) {
 		controllerutil.AddFinalizer(mid, v1.FinalizerMiddleware)
@@ -203,14 +129,16 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err := migrateConfigurationReferences(ctx, r.Client, r.Recorder, mid); err != nil {
 		defer retryConfigurationMigration(&result, &retErr)
 	}
+	if err := apply.SyncMiddlewareReconcileOverrides(ctx, r.Client, mid); err != nil {
+		r.Recorder.Event(mid, "Warning", "ReconcileOverridesUnavailable", err.Error())
+		return ctrl.Result{}, err
+	}
 	if handled, pauseResult, pauseErr := r.handleMiddlewareReconcilePause(ctx, mid); handled {
 		return pauseResult, pauseErr
 	}
 
-	var (
-		generation         = mid.Generation
-		observedGeneration = mid.Status.ObservedGeneration
-	)
+	observedGeneration := mid.Status.ObservedGeneration
+	trackUpgrade := mid.Annotations[v1.LabelUpdate] != "" || mid.Annotations[v1.AnnotationPendingUpgrade] != ""
 	wasReconcilePaused := hasReconcilePaused(mid.Status.Conditions)
 
 	defer func() {
@@ -220,26 +148,11 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		state := v1.StateAvailable
 		reason := ""
 
-		// Remove stale Updating condition only when:
-		// 1. No upgrade is in progress (no update annotation), AND
-		// 2. All other conditions are True (the issue has been resolved)
-		if _, hasUpdate := mid.GetAnnotations()[v1.LabelUpdate]; !hasUpdate {
-			allOtherTrue := true
-			for _, c := range mid.Status.Conditions {
-				if c.Type != "Updating" && c.Status != metav1.ConditionTrue {
-					allOtherTrue = false
-					break
-				}
-			}
-			if allOtherTrue {
-				filtered := mid.Status.Conditions[:0]
-				for _, c := range mid.Status.Conditions {
-					if c.Type != "Updating" {
-						filtered = append(filtered, c)
-					}
-				}
-				mid.Status.Conditions = filtered
-			}
+		// Keep the upgrade condition until selection and publication both finish.
+		_, requested := mid.Annotations[v1.LabelUpdate]
+		upgrading := requested || mid.Annotations[v1.AnnotationPendingUpgrade] != ""
+		if !upgrading {
+			clearCompletedUpgradeCondition(&mid.Status.Conditions)
 		}
 
 		if condition, ok := currentFalseCondition(mid.Status.Conditions, mid.Generation); ok {
@@ -247,14 +160,13 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			reason = condition.Message
 		}
 
-		// If this reconcile failed but no condition is marked False yet, fall back to writing the error as reason.
-		if retErr != nil && state == v1.StateAvailable {
+		// For an active upgrade report the failing stage of this attempt.
+		if retErr != nil && (state == v1.StateAvailable || upgrading) {
 			state = v1.StateUnavailable
 			reason = retErr.Error()
 		}
 
-		// If the update annotation (middleware.cn/update) exists, prefer showing Updating (unless already Unavailable).
-		if _, ok := mid.GetAnnotations()[v1.LabelUpdate]; ok && state == v1.StateAvailable {
+		if upgrading && state == v1.StateAvailable {
 			state = v1.StateUpdating
 			reason = ""
 		}
@@ -274,7 +186,11 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			}
 		}
 
-		statusErr := k8s.UpdateMiddlewareStatus(ctx, r.Client, mid)
+		statusCtx := ctx
+		if trackUpgrade {
+			statusCtx = apply.WithMiddlewareUpgrade(ctx, mid)
+		}
+		statusErr := k8s.UpdateMiddlewareStatus(statusCtx, r.Client, mid)
 		if statusErr != nil {
 			log.FromContext(ctx).Error(statusErr, "failed to update middleware status", "namespace", mid.Namespace, "name", mid.Name)
 			if retErr == nil {
@@ -288,7 +204,11 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}()
 
-	if err = middleware.Check(ctx, r.Client, mid); err != nil {
+	checkCtx := ctx
+	if trackUpgrade {
+		checkCtx = apply.WithMiddlewareUpgrade(ctx, mid)
+	}
+	if err = middleware.Check(checkCtx, r.Client, mid); err != nil {
 		r.Recorder.Event(mid, "Warning", "ValidationFailed", err.Error())
 		log.FromContext(ctx).Error(err, "middleware check failed", "namespace", mid.Namespace, "name", mid.Name)
 		return ctrl.Result{}, err
@@ -308,33 +228,15 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, fmt.Errorf("upgrade failed: %w", err)
 	}
 
-	ctx = k8s.WithResourceIntentEvents(ctx, r.Recorder)
-	// Compare generation with observedGeneration
-	// observedGeneration == 0 means initial publish
-	// generation > observedGeneration or State == Updating means update is needed
-	if observedGeneration == 0 {
-		if err = middleware.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, consts.HandleActionPublish, mid); err != nil {
-			log.FromContext(ctx).Error(err, "middleware build failed", "namespace", mid.Namespace, "name", mid.Name)
-			return ctrl.Result{}, err
-		}
-		if wasReconcilePaused {
-			if err = r.finalizeMiddlewareReconcileResume(ctx, mid); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		r.Recorder.Event(mid, "Normal", "Published", "Middleware published successfully")
-	} else if generation > observedGeneration || mid.Status.State == v1.StateUpdating || wasReconcilePaused || mid.Status.PendingConfigurationWrite != nil {
-		if err = middleware.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, consts.HandleActionUpdate, mid); err != nil {
-			log.FromContext(ctx).Error(err, "middleware update failed", "namespace", mid.Namespace, "name", mid.Name)
-			return ctrl.Result{}, err
-		}
-		if wasReconcilePaused {
-			if err = r.finalizeMiddlewareReconcileResume(ctx, mid); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		r.Recorder.Event(mid, "Normal", "Updated", "Middleware updated successfully")
-	} else {
+	if err := middleware.RecoverLegacyUpgrade(ctx, r.Client, mid); err != nil {
+		return ctrl.Result{}, err
+	}
+	pendingUpgrade := mid.Annotations[v1.AnnotationPendingUpgrade] != ""
+	trackUpgrade = trackUpgrade || pendingUpgrade
+	ctx = apply.WithResourceIntentEvents(ctx, r.Recorder)
+	needsPublication := observedGeneration == 0 || mid.Generation > observedGeneration || pendingUpgrade ||
+		wasReconcilePaused || mid.Status.PendingConfigurationWrite != nil || needsFieldTopologyRetry(mid.Status.Conditions, mid.Generation, true)
+	if !needsPublication {
 		recovered, rebuildErr := middleware.RebuildMissingPrimaryCustomResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, mid)
 		if rebuildErr != nil {
 			condition := status.GetCondition(ctx, &mid.Status.Conditions, v1.CondTypeApplyCluster)
@@ -350,13 +252,92 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
 	}
 
+	action := consts.HandleActionUpdate
+	if observedGeneration == 0 {
+		action = consts.HandleActionPublish
+	}
+	if err := middleware.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, action, mid); err != nil {
+		log.FromContext(ctx).Error(err, "middleware publication failed", "action", action, "namespace", mid.Namespace, "name", mid.Name)
+		return ctrl.Result{}, err
+	}
+	if wasReconcilePaused {
+		if err := r.finalizeMiddlewareReconcileResume(ctx, mid); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if pendingUpgrade {
+		if err := middleware.CompleteUpgradePublication(ctx, r.Client, mid); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if action == consts.HandleActionPublish {
+		r.Recorder.Event(mid, "Normal", "Published", "Middleware published successfully")
+	} else {
+		r.Recorder.Event(mid, "Normal", "Updated", "Middleware updated successfully")
+	}
+
 	return ctrl.Result{}, nil
 }
 
-// SetupWithManager sets up the controller with the Manager.
-func (r *MiddlewareReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// Define predicate filter
-	pred := predicate.Funcs{
+func (r *MiddlewareReconciler) deleteMiddleware(ctx context.Context, mid *v1.Middleware) error {
+	logger := log.FromContext(ctx).WithValues("name", mid.Name, "namespace", mid.Namespace)
+	hasFinalizer := controllerutil.ContainsFinalizer(mid, v1.FinalizerMiddleware)
+	logger.Info("Middleware entering deletion branch", "hasFinalizer", hasFinalizer,
+		"deletionTimestamp", mid.GetDeletionTimestamp(), "packageName", mid.GetLabels()[v1.LabelPackageName],
+		"configurationsCount", len(mid.Spec.Configurations))
+	if !hasFinalizer {
+		logger.Info("Middleware has no finalizer on deletion, skipping cleanup", "warning", true,
+			"path", "mainline", "finalizer_action", "missing", "legacy_reason", "", "cleanup_result", "skipped")
+		return nil
+	}
+
+	resolved, usedLegacy, legacyReason, err := middleware.ResolveDeleteContext(ctx, r.Client, mid)
+	path := "mainline"
+	if usedLegacy {
+		path = "legacy"
+	}
+	logger = logger.WithValues("path", path, "legacy_reason", legacyReason)
+	cleanupResult := "success"
+	if err != nil {
+		if !middleware.CanSkipDeleteCleanup(mid) {
+			logger.Error(err, "Middleware delete context resolution failed", "finalizer_action", "keep", "cleanup_result", "error")
+			return err
+		}
+		cleanupResult = "skipped"
+		logger.Info("Middleware delete cleanup skipped because no managed resources were created",
+			"warning", true, "finalizer_action", "remove", "cleanup_result", cleanupResult, "resolve_error", err.Error())
+	} else if err := middleware.HandleResource(ctx, r.Client, consts.HandleActionDelete, resolved); err != nil {
+		if !middleware.CanSkipDeleteCleanup(resolved) {
+			logger.Error(err, "Middleware cleanup failed", "finalizer_action", "keep", "cleanup_result", "error")
+			return err
+		}
+		cleanupResult = "skipped"
+		logger.Info("Middleware delete cleanup skipped after cleanup error because no managed resources were created",
+			"warning", true, "finalizer_action", "remove", "cleanup_result", cleanupResult, "cleanup_error", err.Error())
+	}
+
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest, err := k8s.GetMiddleware(ctx, r.Client, mid.Name, mid.Namespace)
+		if err != nil {
+			return err
+		}
+		if latest.UID != mid.UID {
+			return nil // The finalizer belonged to the previous owner.
+		}
+		controllerutil.RemoveFinalizer(latest, v1.FinalizerMiddleware)
+		return r.Update(ctx, latest)
+	})
+	if err != nil && !apiErrors.IsNotFound(err) {
+		return err
+	}
+	k8s.MiddlewareCache.Delete(client.ObjectKeyFromObject(mid).String())
+	r.Recorder.Event(mid, "Normal", "Deleted", "Middleware cleanup completed")
+	logger.Info("Middleware deletion cleanup completed", "finalizer_action", "remove", "cleanup_result", cleanupResult)
+	return nil
+}
+
+func middlewareUpdatePredicate() predicate.Predicate {
+	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			// Skip status-only update events
 			oldObj, ok := e.ObjectOld.(*v1.Middleware)
@@ -367,22 +348,28 @@ func (r *MiddlewareReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			if !ok {
 				return true
 			}
+			// A referenced workload may already belong to another MID. Refresh its
+			// observer even when this update also carries a status change.
+			synchronizer.NotifyWorkloadReferenceChange(oldObj, newObj)
 
-			// Compare whether status has changed
-			if !equality.Semantic.DeepEqual(oldObj.Status, newObj.Status) {
-				return false // Skip status updates
+			// Allow updates when spec or metadata fields changed even if status also changed in the same event.
+			if metadataChanged(oldObj, newObj) || !equality.Semantic.DeepEqual(oldObj.Spec, newObj.Spec) {
+				return true
 			}
 
-			// Allow metadata or other field update events
-			return true
+			// Skip status-only updates; allow unchanged-status updates.
+			return equality.Semantic.DeepEqual(oldObj.Status, newObj.Status)
 		},
 	}
+}
 
+// SetupWithManager sets up the controller with the Manager.
+func (r *MiddlewareReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1.Middleware{}).
 		WatchesRawSource(source.Channel(watcher.MiddlewareReconcileEvents(), &handler.EnqueueRequestForObject{})).
 		Named("middleware").
-		WithEventFilter(pred).
+		WithEventFilter(middlewareUpdatePredicate()).
 		WithOptions(concurrency.ControllerOptions("MIDDLEWARE", 1)).
 		Complete(r)
 }

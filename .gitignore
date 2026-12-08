@@ -30,6 +30,8 @@ vendor/
 # Test
 *.test
 *.out
+__pycache__/
+/test-reports/lifecycle-*/
 
 # Local Superpowers design and execution artifacts
 /docs/superpowers/

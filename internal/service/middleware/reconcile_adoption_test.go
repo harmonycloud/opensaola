@@ -24,7 +24,7 @@ import (
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -58,7 +58,7 @@ func TestApplyReconcileOverridesPreservesDeletionAcrossFutureRenders(t *testing.
 	cr.SetGroupVersionKind(gvk)
 	cr.SetNamespace("middleware")
 	cr.SetName("demo")
-	if err := ApplyReconcileOverrides(mid, cr); err != nil {
+	if err := ApplyReconcileOverrides(t.Context(), nil, mid, cr); err != nil {
 		t.Fatalf("ApplyReconcileOverrides() error = %v", err)
 	}
 	spec, found, err := unstructured.NestedMap(cr.Object, "spec")
@@ -95,7 +95,7 @@ func TestApplyReconcileOverridesLetsLaterDesiredPathWin(t *testing.T) {
 	cr.SetGroupVersionKind(gvk)
 	cr.SetNamespace("middleware")
 	cr.SetName("demo")
-	if err := ApplyReconcileOverrides(mid, cr); err != nil {
+	if err := ApplyReconcileOverrides(t.Context(), nil, mid, cr); err != nil {
 		t.Fatalf("ApplyReconcileOverrides() error = %v", err)
 	}
 	spec, _, err := primarySpec(cr)
@@ -127,7 +127,7 @@ func TestApplyReconcileOverridesRejectsDifferentTarget(t *testing.T) {
 	cr.SetGroupVersionKind(schema.GroupVersionKind{Group: "dr.test.io", Version: "v1", Kind: "OtherDatabase"})
 	cr.SetNamespace("middleware")
 	cr.SetName("demo")
-	if err := ApplyReconcileOverrides(mid, cr); !errors.Is(err, ErrReconcileOverrideTargetChanged) {
+	if err := ApplyReconcileOverrides(t.Context(), nil, mid, cr); !errors.Is(err, ErrReconcileOverrideTargetChanged) {
 		t.Fatalf("ApplyReconcileOverrides() error = %v, want ErrReconcileOverrideTargetChanged", err)
 	}
 }
@@ -159,7 +159,7 @@ func TestVerifyPausedPrimaryCustomResourceForApply(t *testing.T) {
 		Namespace:           "middleware",
 		Name:                "demo",
 		ResourceUID:         "dr-resource-uid",
-		AdoptedLiveSpecHash: specHash(raw),
+		AdoptedLiveSpecHash: apply.ObservedSpecHash(gvk.Version, gvk, raw),
 	}
 	rendered := live.DeepCopy()
 	if err := VerifyPausedPrimaryCustomResourceForApply(context.Background(), cli, snapshot, rendered); err != nil {
@@ -492,8 +492,8 @@ func (pauseTestSchemas) Resolve(context.Context, schema.GroupVersionKind) (manag
 }
 func configurePauseTestSchemas(t *testing.T) {
 	t.Helper()
-	k8s.ConfigureResourceIntents(pauseTestSchemas{})
-	t.Cleanup(func() { k8s.ConfigureResourceIntents(nil) })
+	apply.ConfigureResourceIntents(pauseTestSchemas{})
+	t.Cleanup(func() { apply.ConfigureResourceIntents(nil) })
 }
 
 func pauseAdoptionFixture(t *testing.T, desired, actual string) (client.Client, *v1.Middleware, *unstructured.Unstructured) {
@@ -663,7 +663,7 @@ func TestPauseAdoptionRejectsLegacyCorruptAndReplacedSnapshots(t *testing.T) {
 
 func loadPauseActualSpec(t *testing.T, cli client.Client, mid *v1.Middleware, snapshot *v1.ReconcilePauseStatus) map[string]any {
 	t.Helper()
-	data, err := k8s.NewManagedResourceWriter(cli).LoadReconcilePauseSnapshot(context.Background(), mid, snapshot)
+	data, err := apply.NewManagedResourceWriter(cli).LoadReconcilePauseSnapshot(context.Background(), mid, snapshot)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -67,3 +67,15 @@ func TestProcessYAMLGoTemp_MultipleTemplates(t *testing.T) {
 		t.Errorf("ProcessYAMLGoTemp() =\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestProcessYAMLGoTemp_HyphenAndDottedKeys(t *testing.T) {
+	t.Parallel()
+
+	input := []byte("app-name: '{{ .Globe.Name }}'\nmy.setting.key: \"{{ .Values.setting }}\"\nnested-quoted: '\"{{ .Values.nested }}\"'")
+	want := "app-name: {{ .Globe.Name }}\nmy.setting.key: {{ .Values.setting }}\nnested-quoted: '{{ .Values.nested }}'"
+
+	got := string(ProcessYAMLGoTemp(input))
+	if got != want {
+		t.Errorf("ProcessYAMLGoTemp() =\n%s\nwant:\n%s", got, want)
+	}
+}

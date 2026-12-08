@@ -1,17 +1,42 @@
 # OpenSaola Testing Guide
 
+Use `make test-middleware-lifecycle` for Redis, PostgreSQL, MySQL, Kafka and Nacos (and optionally `python3 scripts/test-middleware-lifecycle.py --case qdrant` for a Direct-StatefulSet package without an Operator). The [package-by-workflow matrix](middleware-lifecycle_zh.md) lists the package revisions, prerequisites, protocol checks, supported recovery and cleanup assertions.
+
 > Chinese version: [testing-guide_zh.md](testing-guide_zh.md)
 
 This guide covers how to run every level of tests in the OpenSaola project, from fast unit tests to full end-to-end validation on a Kind cluster.
+
+## Choose a validation profile
+
+| Profile | Command | Coverage |
+|---|---|---|
+| PR | `bash scripts/test_all_gates.sh pr` | Units, race, lint, envtest, build, Helm, core Kind loop (`test-kind-core`), controller smoke, Redis fields and catalog retention |
+| Release | `make test-release` | PR checks with race-enabled envtest, an in-place Helm upgrade, six original-package cases and active fuzzing |
+| Performance | `make test-performance` | Go benchmarks and alternating baseline/candidate field writes against fresh API servers |
+| Full | `make test-full` | Release, five-package lifecycles and performance, sequentially |
+
+Run from the repository root with Go, Python 3, Docker, Kind, kubectl and Helm. Point `MIDDLEWARE_FIXTURES` to the [original-package fixtures](middleware-matrix.md) for release runs. Every attempt writes a fresh directory under `TEST_REPORT_DIR` (default: system temp) containing a per-gate log and `summary.tsv`. Direct script exit codes are 0 for all passed, 1 if any gate failed and 77 if blocked with no other failures. Make reports its own nonzero exit code; consult the summary for individual results.
+
+Helm upgrades use the latest stable local tag and the default CRD hook. Set `HELM_PREVIOUS_VERSION=1.5.1` to cross the Configuration checkpoint schema change, or run `make test-helm-upgrade-migration` (default `HELM_PREVIOUS_VERSION=1.4.0`) to exercise data-namespace keep-policy guards, `reconcileOverridesSecret` / active-pause migrations, v1→v2 intent ledgers, Operator updates, and Phase 3C CRD validations. Use `HELM_PREVIOUS_CHART` for an offline chart and `HELM_CANDIDATE_IMAGE` for a manager built from working-tree changes. To verify `kubeVersion >= 1.21` compatibility against an older Kubernetes API server, run `KIND_NODE_IMAGE=kindest/node:v1.24.17 make test-kind-core`.
+
+Performance inputs are `PERF_BASE_REF`, `PERF_PAIRS` and `KUBEBUILDER_ASSETS`. The same probe runs on both revisions, alternating order. Compare throughput and P95 for 1 KiB at 8 workers and 64 KiB at 32 workers on an idle host. Incorrect data, failed withdrawal and any write on unchanged input fail the test.
+
+`make test-envtest` also requires PASS events for named historical behavior checks, including both accepted API defaults on a 5Gi claim and rejected rewrites to 1Gi. Update the [behavior mapping](../hack/check-regression-events.py) alongside intentional changes to those tests.
+
+For topology-specific checks (in-flight `pending-upgrade` interruption & restart recovery, MinIO node loss and dual storage classes, ZooKeeper election and restart, and Kafka strict ZK ACLs + post-rollout exporter metrics), run `make test-periodic-runtime` (`hack/test-periodic-runtime.sh --case pending-upgrade|zookeeper|minio|kafka|all`) alongside the [periodic runtime checklist](periodic-runtime-checks_zh.md) and record their outcomes separately. Official Redis Sentinel / PostgreSQL / MySQL runs under `make test-middleware-lifecycle` require private Harbor images and report `BLOCKED` (exit `77`) when unavailable locally.
 
 ## Test Tiers Overview
 
 | Tier | Command | Scope | Dependencies |
 |------|---------|-------|--------------|
-| Unit | `make test` | All packages except controller + e2e | None |
-| Race | `make test-race` | Same as unit, with race detector | None |
-| Envtest | `make test-envtest` | Controller integration tests | envtest binaries |
-| E2E | `make test-e2e-smoke` | Manager deployment on Kind | Kind cluster + Docker |
+| L1 Unit | `make test` | Default tests (with kubeconfig isolation, predicates, synctest virtual clock) and coverage floor check | None |
+| L1 Race | `make test-race` | Same as unit, with `-race` detector | None |
+| L2 Envtest | `make test-envtest` | API server integration tests (supports `ENVTEST_FLAGS="-race"`, real Manager wiring & historical behavior receipts) | envtest binaries |
+| L3 Local Kind Core | `make test-kind-core` | Single Kind cluster running production Helm Chart (2-replica HA Lease failover, 10s unready polling diagnostic, sidecar/selector drift preservation, Configuration prune & `orphan`, `MiddlewareAction` CMD/HTTP, Phase 3C CRD admission, Redis + pause/resume; supports `KIND_NODE_IMAGE`) | Kind + Docker + Helm |
+| L3 Upgrade Migration | `make test-helm-upgrade-migration` | Cross-version upgrade migration rehearsal (default `HELM_PREVIOUS_VERSION=1.4.0` to working tree) covering guards, state migrations, and PVC preservation | Kind + Docker + Helm + CLI + packages |
+| L3/L4 Periodic Runtime | `make test-periodic-runtime` | Sequential multi-node/fault-injection checks: `pending-upgrade` interruption & restart recovery, ZooKeeper 3-worker leader failover + `restart` Action, MinIO 4-member degraded R/W + dual-AZ/dual-SC, Kafka strict ZK SASL/digest ACL + post-rollout exporter metrics | Kind + Docker + Helm + CLI + packages/images |
+| L3 E2E Smoke | `make test-e2e-smoke` | Basic manager deployment on Kind | Kind cluster + Docker |
+| L4 Full Packages | `make test-middleware-lifecycle` / `make test-release` | Five real middleware package lifecycles (plus optional `--case qdrant` Direct-StatefulSet mode) and full release gates | Kind + package fixtures |
 | Bench | `make bench` | Performance benchmarks | None |
 
 ## Running Unit Tests
@@ -20,7 +45,7 @@ This guide covers how to run every level of tests in the OpenSaola project, from
 make test
 ```
 
-This runs all packages except `internal/controller` (which requires envtest) and `test/e2e` (which requires a cluster). A `cover.out` file is generated automatically.
+This runs packages with default-tagged tests and writes `cover.out`. Run `make test-envtest` for API server integration cases.
 
 To run a specific package:
 
@@ -62,41 +87,33 @@ make undeploy
 make uninstall
 ```
 
-## E2E Tests
+## Isolated and Reusable Local Kind Clusters
 
-### Automated (creates and destroys a Kind cluster)
+`make test-e2e-smoke`, `make test-e2e`, `make test-kind-core`, and `make test-fields-redis` all use `hack/with-test-kind.sh` with a private temporary `KUBECONFIG` so your active kubectl context is never modified:
 
-```bash
-make test-e2e-smoke
-```
-
-This target creates a temporary Kind cluster named `opensaola-e2e`, runs the e2e suite, and deletes the cluster afterward.
-
-### Against an existing cluster
+- **Default disposable mode (CI recommended)**: creates a fresh cluster and deletes it on exit.
+- **Reusable local dev mode**: set `KIND_REUSE=1` to reuse an `opensaola-*` dev cluster (default `opensaola-dev-test`):
 
 ```bash
-# Create a Kind cluster (if you don't have one)
-make kind-create
+# Prepare and reuse a persistent local Kind dev cluster
+make kind-dev-up
+KIND_REUSE=1 make test-kind-core
+KIND_REUSE=1 make test-fields-redis
 
-# Run e2e tests
-make test-e2e
+# Optional local registry mirrors / certs.d host directory
+KIND_REUSE=1 KIND_CERTS_DIR="$HOME/.config/containerd/certs.d" make test-kind-core
 
-# Clean up
-make kind-delete
+# Clean up the reusable dev cluster when finished
+make kind-dev-down
 ```
 
-### Full E2E script
+## Writing Unit Tests and Envtest Suites
 
-A convenience script that builds, deploys, and validates the operator end-to-end:
-
-```bash
-./scripts/e2e-full-test.sh
-
-# Override the image tag:
-IMG=opensaola:dev ./scripts/e2e-full-test.sh
-```
-
-> **Note:** The E2E script (`scripts/e2e-full-test.sh`) automatically rebuilds the operator image and redeploys it as the first step, ensuring tests run against the latest code.
+- Reuse [internal/testutil](../internal/testutil) when adding tests:
+  - Call `testutil.IsolateKubeconfig()` in `TestMain` so unit tests never accidentally connect to `~/.kube/config`;
+  - Use `testutil.CaptureGoroutines()` and `testutil.VerifyNoGoroutineLeaks(t, before)` for goroutine lifecycle tests;
+  - Prefer Go's `testing/synctest` instead of real `time.Sleep`;
+  - Share envtest instances lazily per package via `testutil.StartEnvtest` for read-only CRD tests, keeping tests that dynamically mutate the same CRD/OpenAPI schema isolated.
 
 ## Code Coverage
 
@@ -156,7 +173,7 @@ These manual test scenarios verify the operator's behavior across the full resou
 
 ### Upgrade Lifecycle
 1. Create Middleware with version 24.8
-2. Annotate to trigger upgrade: `kubectl annotate mid <name> -n <ns> middleware.cn/update=true`
+2. Annotate to trigger upgrade: `kubectl annotate mid <name> -n <ns> middleware.cn/update=<target-version> middleware.cn/baseline=<target-baseline>`
 3. Verify state transitions: Available → Updating → Available
 4. Verify pods updated with new configuration
 
@@ -179,43 +196,3 @@ make lint                                      # golangci-lint
 make test                                      # unit tests
 make manifests generate && git diff --exit-code # CRD drift check
 ```
-
-## Package Coverage Matrix
-
-Packages **with** tests:
-
-| Package | Test Files |
-|---------|-----------|
-| `internal/controller` | 12 |
-| `pkg/tools` | 6 |
-| `internal/k8s` | 5 |
-| `internal/service/middlewareoperator` | 4 |
-| `internal/service/packages` | 3 |
-| `internal/service/middleware` | 2 |
-| `internal/service/synchronizer` | 2 |
-| `test/e2e` | 2 |
-| `api/v1` | 1 |
-| `internal/cache` | 1 |
-| `internal/concurrency` | 1 |
-| `internal/k8s/kubeclient` | 1 |
-| `internal/resource` | 1 |
-| `internal/resource/logger` | 1 |
-| `internal/service/consts` | 1 |
-| `internal/service/customresource` | 1 |
-| `internal/service/middlewareaction` | 1 |
-| `internal/service/middlewareactionbaseline` | 1 |
-| `internal/service/middlewarebaseline` | 1 |
-| `internal/service/middlewareconfiguration` | 1 |
-| `internal/service/middlewareoperatorbaseline` | 1 |
-| `internal/service/middlewarepackage` | 1 |
-| `internal/service/status` | 1 |
-| `internal/service/watcher` | 1 |
-| `pkg/config` | 1 |
-| `pkg/tools/ctxkeys` | 1 |
-
-Packages **without** tests:
-
-| Package | Notes |
-|---------|-------|
-| `cmd` | Main entrypoint; tested via e2e |
-| `test/utils` | Test utilities (not a testable package) |

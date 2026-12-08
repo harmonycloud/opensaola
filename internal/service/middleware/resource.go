@@ -33,6 +33,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/middlewareconfiguration"
@@ -148,10 +149,15 @@ func HandleResource(ctx context.Context, cli client.Client, action consts.Handle
 		)
 		// A dynamic Configuration with no recorded target may need the same
 		// parameters that were available to its baseline reference on publication.
-		prepareParameters := func(ctx context.Context, values *tools.TemplateValues) error {
+		prepareParameters := func(ctx context.Context, values *tools.TemplateValues, project middlewareconfiguration.DeleteParameterProjection) error {
 			rendered := m.DeepCopy()
 			if err := mergeMiddlewareParameters(ctx, cli, baseline, rendered); err != nil {
 				return err
+			}
+			if project != nil {
+				if err := project(&rendered.Spec.Parameters); err != nil {
+					return err
+				}
 			}
 			parameters, err := renderMiddlewareParameters(ctx, &rendered.Spec.Parameters, values)
 			values.Parameters = parameters
@@ -167,27 +173,32 @@ func HandleResource(ctx context.Context, cli client.Client, action consts.Handle
 		return nil
 	}
 
-	conditionChecked := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeChecked)
-	if conditionChecked.Status == metav1.ConditionTrue {
-		// Parse and merge templates
-		if err := TemplateParseWithBaseline(ctx, cli, m); err != nil {
-			return err
-		}
+	if m.Annotations[v1.AnnotationPendingUpgrade] != "" {
+		return publishUpgrade(ctx, cli, action, m)
+	}
 
-		// Handle preActions
-		if err := middlewareaction.HandlePreActions(ctx, cli, m); err != nil {
-			return fmt.Errorf("handle preActions error: %w", err)
-		}
+	rendered := m.DeepCopy()
+	rendered.SetGroupVersionKind(v1.GroupVersion.WithKind("Middleware"))
+	defer func() { m.Status = rendered.Status }()
 
-		// Publish extra resources
-		if err := handleExtraResource(ctx, cli, action, m); err != nil {
-			return fmt.Errorf("build extra resource error: %w", err)
-		}
+	conditionChecked := status.GetCondition(ctx, &rendered.Status.Conditions, v1.CondTypeChecked)
+	if conditionChecked.Status != metav1.ConditionTrue {
+		return nil
+	}
+	if err := TemplateParseWithBaseline(ctx, cli, rendered); err != nil {
+		return err
+	}
 
-		// Publish CR
-		if err := buildCustomResource(ctx, cli, action, m); err != nil {
-			return fmt.Errorf("build cr error: %w", err)
-		}
+	if err := middlewareaction.HandlePreActions(ctx, cli, rendered); err != nil {
+		return fmt.Errorf("handle preActions error: %w", err)
+	}
+
+	if err := handleExtraResource(ctx, cli, action, rendered); err != nil {
+		return fmt.Errorf("build extra resource error: %w", err)
+	}
+
+	if err := buildCustomResource(ctx, cli, action, rendered); err != nil {
+		return fmt.Errorf("build cr error: %w", err)
 	}
 	return nil
 }
@@ -223,7 +234,7 @@ func renderPrimaryCustomResource(ctx context.Context, cli client.Client, m *v1.M
 		return nil, err
 	}
 	if applyOverrides {
-		if err := ApplyReconcileOverrides(rendered, cr); err != nil {
+		if err := ApplyReconcileOverrides(ctx, cli, m, cr); err != nil {
 			return nil, err
 		}
 	}
@@ -240,12 +251,6 @@ func handleExtraResource(ctx context.Context, cli client.Client, act consts.Hand
 		} else {
 			log.FromContext(ctx).Info("extra resource finished", "action", act)
 			conditionBuildExtraResource.Success(ctx, m.Generation)
-		}
-		if updateErr := k8s.UpdateMiddlewareStatus(ctx, cli, m); updateErr != nil {
-			log.FromContext(ctx).Error(updateErr, "update middleware status error")
-			if err == nil {
-				err = updateErr
-			}
 		}
 	}()
 
@@ -301,12 +306,6 @@ func buildCustomResource(ctx context.Context, cli client.Client, action consts.H
 			} else {
 				conditionApplyCluster.Success(ctx, m.Generation)
 			}
-			if updateErr := k8s.UpdateMiddlewareStatus(ctx, cli, m); updateErr != nil {
-				log.FromContext(ctx).Error(updateErr, "update middleware status error")
-				if err == nil {
-					err = updateErr
-				}
-			}
 		}
 	}()
 
@@ -327,7 +326,7 @@ func buildCustomResource(ctx context.Context, cli client.Client, action consts.H
 		if err != nil {
 			return fmt.Errorf("parse cr error: %w", err)
 		}
-		if err = ApplyReconcileOverrides(m, cr); err != nil {
+		if err = ApplyReconcileOverrides(ctx, cli, m, cr); err != nil {
 			return fmt.Errorf("apply reconcile overrides: %w", err)
 		}
 	}
@@ -358,8 +357,8 @@ func buildCustomResource(ctx context.Context, cli client.Client, action consts.H
 			log.FromContext(ctx).Error(err, "CustomResource set controller reference error", status.DiagnosticLogValues(err)...)
 			return err
 		}
-		err = k8s.NewManagedResourceWriter(cli).Reconcile(ctx, m, cr, "")
-		if err != nil && !apiErrors.IsAlreadyExists(err) {
+		err = apply.NewManagedResourceWriter(cli).Reconcile(ctx, m, cr, "")
+		if err != nil {
 			// Stop watching
 			err = status.WrapDiagnostic(err, status.Diagnostic{
 				Phase:              status.PhaseRuntimeReconcile,
@@ -412,9 +411,8 @@ func buildCustomResource(ctx context.Context, cli client.Client, action consts.H
 		// Stop watching/syncing: after middleware deletion, CR delete events may not be received (or may be filtered by label).
 		// This is a fallback to close the in-process watcher & sync goroutines.
 		// Note: this is in-process state (Map + chan); each operator replica must execute this independently.
-		watcher.ReleaseCRWatcher(ctx, cr)
-		stopKey := fmt.Sprintf(synchronizer.SyncCustomResourceStopChanMapKey, cr.GroupVersionKind().String(), cr.GetNamespace(), cr.GetName())
-		synchronizer.StopSyncCustomResource(stopKey)
+		watcher.ReleaseCRWatcherForMiddleware(ctx, m.Namespace, m.Name, cr)
+		synchronizer.StopSyncCustomResource(synchronizer.SyncCustomResourceSessionKey(m.Namespace, m.Name))
 
 		// Delete CR
 		err = k8s.DeleteCustomResource(ctx, cli, cr)

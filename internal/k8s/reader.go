@@ -16,19 +16,35 @@ limitations under the License.
 
 package k8s
 
-import "sigs.k8s.io/controller-runtime/pkg/client"
+import (
+	"sync"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
 
 // statusAPIReader is the API reader used inside RetryOnConflict for status updates.
 // It bypasses the informer cache to always fetch the latest resourceVersion,
 // preventing stale-cache 409 loops under high concurrency.
 //
 // (see English comment above)
-var statusAPIReader client.Reader
+var (
+	statusAPIReaderMu sync.RWMutex
+	statusAPIReader   client.Reader
+)
 
 // SetStatusAPIReader sets the API reader for status update retries.
 // Call this once after the controller-runtime manager is created, passing mgr.GetAPIReader().
 //
 // (see English comment above)
 func SetStatusAPIReader(r client.Reader) {
+	statusAPIReaderMu.Lock()
 	statusAPIReader = r
+	statusAPIReaderMu.Unlock()
+}
+
+func getStatusAPIReader() client.Reader {
+	statusAPIReaderMu.RLock()
+	r := statusAPIReader
+	statusAPIReaderMu.RUnlock()
+	return r
 }

@@ -1,0 +1,9 @@
+{
+  "apiVersion": "middleware.cn/v1",
+  "kind": "MiddlewareOperator",
+  "metadata": {"name": "settings-operator", "namespace": "lifecycle"},
+  "spec": {
+    "baseline": "nacos-operator-standard",
+    "globe": {"repository": "harbor.middleware.com", "project": "middleware"}
+  }
+}

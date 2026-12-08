@@ -1,0 +1,35 @@
+{
+  "apiVersion": "middleware.cn/v1",
+  "kind": "Middleware",
+  "metadata": {
+    "name": "db-mysql",
+    "namespace": "lifecycle"
+  },
+  "spec": {
+    "baseline": "mysql-master-slave",
+    "necessary": {
+      "repository": "harbor.middleware.com/middleware",
+      "version": "8.0.39",
+      "password": "LifecycleOnly42",
+      "resource": {
+        "mysql": {
+          "requests": {
+            "cpu": "100m",
+            "memory": "256Mi"
+          },
+          "limits": {
+            "cpu": "1",
+            "memory": "1Gi"
+          },
+          "replicas": 2,
+          "volume": {
+            "size": "5Gi",
+            "storageClass": "standard"
+          }
+        }
+      },
+      "characterSet": "utf8mb4",
+      "collationServer": "utf8mb4_general_ci"
+    }
+  }
+}

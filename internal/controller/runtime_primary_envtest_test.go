@@ -320,6 +320,65 @@ var _ = Describe("MO primary runtime", func() {
 			g.Expect(status.Runtime).To(Equal("Ready"))
 		}).WithTimeout(15 * time.Second).Should(Succeed())
 	})
+
+	It("refreshes unready runtime diagnostics via requeue without pod/event watches", func() {
+		origRequeue := operatorRuntimeDiagnosticRequeueInterval
+		operatorRuntimeDiagnosticRequeueInterval = 150 * time.Millisecond
+		DeferCleanup(func() { operatorRuntimeDiagnosticRequeueInterval = origRequeue })
+
+		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+			Scheme: k8sClient.Scheme(), Metrics: metricsserver.Options{BindAddress: "0"}, HealthProbeBindAddress: "0",
+			Cache:      cache.Options{DefaultNamespaces: map[string]cache.Config{owner.Namespace: {}}},
+			Controller: controllerconfig.Controller{SkipNameValidation: ptr.To(true)},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		watched := &MiddlewareOperatorRuntimeReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}
+		Expect(watched.SetupWithManager(mgr)).To(Succeed())
+		runCtx, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- mgr.Start(runCtx) }()
+		DeferCleanup(func() {
+			stop()
+			Eventually(done).WithTimeout(10 * time.Second).Should(Receive(BeNil()))
+		})
+
+		primary := createRuntimeDeployment(owner, owner.Name, nil)
+		setRuntimeReplicas(primary, 1, 0)
+		Eventually(func(g Gomega) {
+			status := readStatus(g)
+			g.Expect(status.Ready).To(BeFalse())
+			g.Expect(status.Runtime).NotTo(BeEmpty())
+			g.Expect(status.Runtime).NotTo(Equal("Ready"))
+		}).WithTimeout(15 * time.Second).Should(Succeed())
+
+		// Create a failing Pod without modifying the Deployment; periodic RequeueAfter refreshes diagnostics via APIReader.
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "failing-pod", Namespace: owner.Namespace, Labels: map[string]string{"app": owner.Name}},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "registry.k8s.io/pause:3.10"}}},
+		}
+		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+		pod.Status = corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "main",
+				Image: "registry.k8s.io/pause:3.10",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff", Message: "pull failed"}},
+			}},
+		}
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			status := readStatus(g)
+			g.Expect(status.Ready).To(BeFalse())
+			g.Expect(status.Runtime).To(ContainSubstring("ImagePullBackOff"))
+		}).WithTimeout(15 * time.Second).Should(Succeed())
+
+		setRuntimeReplicas(primary, 1, 1)
+		Eventually(func(g Gomega) {
+			status := readStatus(g)
+			g.Expect(status.Ready).To(BeTrue())
+			g.Expect(status.Runtime).To(Equal("Ready"))
+		}).WithTimeout(15 * time.Second).Should(Succeed())
+	})
 })
 
 func createRuntimeOwner(namespace string) *v1.MiddlewareOperator {

@@ -20,6 +20,7 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/pkg/tools"
@@ -162,14 +163,88 @@ func DeleteDeployment(ctx context.Context, cli client.Client, name, namespace st
 	return nil
 }
 
-// CompareDeploymentSpec compares two DeploymentSpecs.
-func CompareDeploymentSpec(ctx context.Context, new, old *appsv1.Deployment) (isSame bool, err error) {
-	if (old == nil && new != nil) || (old != nil && new == nil) {
-		return false, nil
-	} else if old == nil {
-		return true, nil
+// ReconcileDeploymentSpec compares and, if needed, restores the same observed
+// Deployment version. On conflict the controller starts with a fresh observation.
+func ReconcileDeploymentSpec(ctx context.Context, cli client.Client, live *appsv1.Deployment, desired appsv1.DeploymentSpec) error {
+	expected := deploymentDriftTarget(live.Spec, desired)
+	same, err := deploymentSpecMatches(ctx, live.Spec, expected)
+	if err != nil {
+		return fmt.Errorf("compare deployment error: %w", err)
 	}
-	return tools.CompareJson(ctx, new.Spec, old.Spec)
+	if same {
+		return nil
+	}
+	target := live.DeepCopy()
+	target.Spec = expected
+	if err := cli.Update(ctx, target); err != nil {
+		return fmt.Errorf("update deployment error: %w", err)
+	}
+	return nil
+}
+
+func deploymentSpecMatches(ctx context.Context, live, expected appsv1.DeploymentSpec) (bool, error) {
+	actualPod, expectedPod := live.Template.Spec, expected.Template.Spec
+	if len(actualPod.InitContainers) != len(expectedPod.InitContainers) || len(actualPod.Containers) != len(expectedPod.Containers) {
+		return false, nil
+	}
+	for i, container := range expectedPod.InitContainers {
+		actual := actualPod.InitContainers[i]
+		if actual.Name != container.Name || !containerStartupMatches(actual, container) {
+			return false, nil
+		}
+	}
+	for _, container := range expectedPod.Containers {
+		i := slices.IndexFunc(actualPod.Containers, func(c corev1.Container) bool { return c.Name == container.Name })
+		if i < 0 || !containerStartupMatches(actualPod.Containers[i], container) {
+			return false, nil
+		}
+	}
+	return tools.CompareJson(ctx, live, expected)
+}
+
+func containerStartupMatches(actual, desired corev1.Container) bool {
+	return (desired.Command == nil || slices.Equal(actual.Command, desired.Command)) &&
+		(desired.Args == nil || slices.Equal(actual.Args, desired.Args))
+}
+
+func mergeDeclaredContainers(live, declared []corev1.Container) []corev1.Container {
+	names := make(map[string]bool, len(declared))
+	for _, container := range declared {
+		names[container.Name] = true
+	}
+	var merged []corev1.Container
+	next := 0
+	for _, container := range live {
+		if names[container.Name] && next < len(declared) {
+			container = declared[next]
+			next++
+		}
+		merged = append(merged, container)
+	}
+	return append(merged, declared[next:]...)
+}
+
+// Put declared init containers and application containers in template order,
+// keeping injected init steps and sidecars in their live slots alongside the
+// immutable selector and external pod template labels.
+func deploymentDriftTarget(live, desired appsv1.DeploymentSpec) appsv1.DeploymentSpec {
+	target := *desired.DeepCopy()
+	if live.Selector != nil {
+		target.Selector = live.Selector.DeepCopy()
+	}
+	if len(live.Template.Labels) > 0 {
+		mergedLabels := make(map[string]string, len(live.Template.Labels)+len(desired.Template.Labels))
+		for k, v := range live.Template.Labels {
+			mergedLabels[k] = v
+		}
+		for k, v := range desired.Template.Labels {
+			mergedLabels[k] = v
+		}
+		target.Template.Labels = mergedLabels
+	}
+	target.Template.Spec.InitContainers = mergeDeclaredContainers(live.Template.Spec.InitContainers, desired.Template.Spec.InitContainers)
+	target.Template.Spec.Containers = mergeDeclaredContainers(live.Template.Spec.Containers, desired.Template.Spec.Containers)
+	return target
 }
 
 // DeriveDeploymentPhase derives OpenSaola's lifecycle phase from the complete

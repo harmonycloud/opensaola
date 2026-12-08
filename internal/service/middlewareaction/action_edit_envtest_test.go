@@ -25,7 +25,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -49,12 +49,12 @@ func TestOneOffActionPreservesFieldOwnersAndRejectsStaleEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolver, err := k8s.NewIntentSchemaResolver(cfg)
+	resolver, err := apply.NewIntentSchemaResolver(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	k8s.ConfigureResourceIntents(resolver)
-	t.Cleanup(func() { k8s.ConfigureResourceIntents(nil) })
+	apply.ConfigureResourceIntents(resolver)
+	t.Cleanup(func() { apply.ConfigureResourceIntents(nil) })
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "action-edit-"}}
@@ -64,7 +64,7 @@ func TestOneOffActionPreservesFieldOwnersAndRejectsStaleEdit(t *testing.T) {
 	target := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "fixture", "namespace": ns.Name}}}
 	first := target.DeepCopy()
 	first.Object["data"] = map[string]any{"external": "keep", "setting": "before"}
-	first.SetAnnotations(map[string]string{k8s.AnnotationResourceIntent: "current"})
+	first.SetAnnotations(map[string]string{apply.AnnotationResourceIntent: "current"})
 	if err := cli.Patch(ctx, first, client.Apply, client.FieldOwner("external")); err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestOneOffActionPreservesFieldOwnersAndRejectsStaleEdit(t *testing.T) {
 	}
 	staleNew := stale.DeepCopy()
 	staleNew.Object["data"] = map[string]any{"external": "wrong", "setting": "before"}
-	if err := k8s.PatchActionResource(ctx, cli, stale, staleNew); err == nil {
+	if err := apply.PatchActionResource(ctx, cli, stale, staleNew); err == nil {
 		t.Fatal("stale action accepted")
 	}
 	current := target.DeepCopy()
@@ -82,7 +82,7 @@ func TestOneOffActionPreservesFieldOwnersAndRejectsStaleEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, _, err := unstructured.NestedStringMap(current.Object, "data")
-	if err != nil || data["external"] != "keep" || data["setting"] != "updated" || current.GetAnnotations()[k8s.AnnotationResourceIntent] != "current" {
+	if err != nil || data["external"] != "keep" || data["setting"] != "updated" || current.GetAnnotations()[apply.AnnotationResourceIntent] != "current" {
 		t.Fatalf("unexpected result: %v, %v", data, err)
 	}
 	actionFound, foreignFound := false, false

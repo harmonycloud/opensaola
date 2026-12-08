@@ -26,49 +26,28 @@ import (
 	"path/filepath"
 	"time"
 
-	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/controller"
-	"github.com/harmonycloud/opensaola/internal/k8s"
-	"github.com/harmonycloud/opensaola/internal/k8s/kubeclient"
+	"github.com/harmonycloud/opensaola/internal/manager"
 	"github.com/harmonycloud/opensaola/internal/resource"
 	"github.com/harmonycloud/opensaola/internal/resource/logger"
-	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/packages"
 	"github.com/harmonycloud/opensaola/internal/version"
 	"github.com/harmonycloud/opensaola/pkg/config"
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
-	"k8s.io/client-go/rest"
 
 	"github.com/go-logr/zerologr"
 	"github.com/spf13/viper"
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/healthz"
-	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	// +kubebuilder:scaffold:imports
 )
 
 var (
-	scheme   = runtime.NewScheme()
+	scheme   = manager.NewScheme()
 	setupLog = ctrl.Log.WithName("setup")
 )
-
-func init() {
-	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
-
-	utilruntime.Must(v1.AddToScheme(scheme))
-	utilruntime.Must(v1.AddToScheme(clientgoscheme.Scheme))
-	// +kubebuilder:scaffold:scheme
-}
 
 // nolint:gocyclo
 func main() {
@@ -171,32 +150,32 @@ func main() {
 		TLSOpts: webhookTLSOpts,
 	})
 
-	if enableLeaderElection {
-		if leaderElectionRenewDeadline >= leaderElectionLeaseDuration {
-			setupLog.Error(nil, "invalid leader election config: renew-deadline must be < lease-duration",
-				"leaseDuration", leaderElectionLeaseDuration, "renewDeadline", leaderElectionRenewDeadline)
-			os.Exit(1)
-		}
-		if leaderElectionRetryPeriod >= leaderElectionRenewDeadline {
-			setupLog.Error(nil, "invalid leader election config: retry-period must be < renew-deadline",
-				"retryPeriod", leaderElectionRetryPeriod, "renewDeadline", leaderElectionRenewDeadline)
-			os.Exit(1)
-		}
+	mgrCfg := manager.Config{
+		MetricsAddr:                   metricsAddr,
+		ProbeAddr:                     probeAddr,
+		WebhookServer:                 webhookServer,
+		EnableLeaderElection:          enableLeaderElection,
+		LeaderElectionLeaseDuration:   leaderElectionLeaseDuration,
+		LeaderElectionRenewDeadline:   leaderElectionRenewDeadline,
+		LeaderElectionRetryPeriod:     leaderElectionRetryPeriod,
+		LeaderElectionReleaseOnCancel: leaderElectionReleaseOnCancel,
+		KubeQPS:                       kubeQPS,
+		KubeBurst:                     kubeBurst,
+		KubeTimeout:                   kubeTimeout,
+	}
+	if err := manager.ValidateLeaderElection(mgrCfg); err != nil {
+		setupLog.Error(err, "invalid leader election config",
+			"leaseDuration", leaderElectionLeaseDuration, "renewDeadline", leaderElectionRenewDeadline, "retryPeriod", leaderElectionRetryPeriod)
+		os.Exit(1)
 	}
 
-	cfg := ctrl.GetConfigOrDie()
-	cfg.QPS = float32(kubeQPS)
-	cfg.Burst = kubeBurst
-	cfg.Timeout = kubeTimeout
-
-	// Use a dedicated REST config for leader election to avoid sharing rate-limiter/http client with business requests.
-	leaderCfg := rest.CopyConfig(cfg)
-	leaderCfg.QPS = 5
-	leaderCfg.Burst = 10
-	leaderCfg.Timeout = kubeTimeout
-	if enableLeaderElection && leaderCfg.Timeout < leaderElectionRenewDeadline {
-		leaderCfg.Timeout = leaderElectionRenewDeadline
+	cfg, leaderCfg := manager.BuildRESTConfigs(ctrl.GetConfigOrDie(), mgrCfg)
+	watchHTTPClient, err := manager.BuildWatchHTTPClient(cfg)
+	if err != nil {
+		setupLog.Error(err, "unable to build watch HTTP client")
+		os.Exit(1)
 	}
+	mgrCfg.WatchHTTPClient = watchHTTPClient
 
 	setupLog.Info("kube client config",
 		"qps", cfg.QPS, "burst", cfg.Burst, "timeout", cfg.Timeout,
@@ -204,47 +183,7 @@ func main() {
 		"leaderReleaseOnCancel", leaderElectionReleaseOnCancel,
 	)
 
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Scheme:         scheme,
-		MapperProvider: kubeclient.NewManagerRESTMapper,
-		// Metrics HTTP server exposes controller-runtime built-in metrics on metricsAddr over plain HTTP.
-		// Metrics HTTP 服务器在 metricsAddr 上以明文 HTTP 暴露 controller-runtime 内置指标。
-		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
-		WebhookServer:          webhookServer,
-		HealthProbeBindAddress: probeAddr,
-		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "5056ac73.middleware.cn",
-		// Optimize Secret informer: only cache operator-owned Secrets
-		// and strip Data field to reduce memory (~200MB savings).
-		Cache: cache.Options{
-			ByObject: map[client.Object]cache.ByObject{
-				&corev1.Secret{}: {
-					Label: consts.OpenSaolaProjectSelector(v1.LabelProject),
-					Transform: func(obj interface{}) (interface{}, error) {
-						if secret, ok := obj.(*corev1.Secret); ok {
-							secret.Data = nil
-						}
-						return obj, nil
-					},
-				},
-			},
-		},
-		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
-		// when the Manager ends. This requires the binary to immediately end when the
-		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
-		// speeds up voluntary leader transitions as the new leader don't have to wait
-		// LeaseDuration time first.
-		//
-		// In the default scaffold provided, the program ends immediately after
-		// the manager stops, so would be fine to enable this option. However,
-		// if you are doing or is intended to do any operation such as perform cleanups
-		// after the manager stops then its usage might be unsafe.
-		LeaderElectionConfig:          leaderCfg,
-		LeaderElectionReleaseOnCancel: leaderElectionReleaseOnCancel,
-		LeaseDuration:                 &leaderElectionLeaseDuration,
-		RenewDeadline:                 &leaderElectionRenewDeadline,
-		RetryPeriod:                   &leaderElectionRetryPeriod,
-	})
+	mgr, err := ctrl.NewManager(cfg, manager.BuildManagerOptions(scheme, leaderCfg, mgrCfg))
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
 		os.Exit(1)
@@ -263,124 +202,27 @@ func main() {
 		setupLog.Info("pprof server disabled")
 	}
 
-	// Set APIReader so packages.Get() bypasses the cache (which strips Secret.Data).
-	packages.SetAPIReader(mgr.GetAPIReader())
-
-	// Set APIReader for status update retries to bypass the informer cache,
-	// preventing stale-cache 409 loops under high concurrency.
-	k8s.SetStatusAPIReader(mgr.GetAPIReader())
-	k8s.ConfigureManagedResources(mgr.GetAPIReader())
-	intentSchemas, err := k8s.NewIntentSchemaResolver(cfg)
-	if err != nil {
-		setupLog.Error(err, "unable to configure resource intent schemas")
+	if err := manager.WireRuntimeDependencies(cfg, mgr); err != nil {
+		setupLog.Error(err, "unable to wire manager runtime dependencies")
 		os.Exit(1)
 	}
-	k8s.ConfigureResourceIntents(intentSchemas)
-	if err := mgr.Add(intentSchemas); err != nil {
-		setupLog.Error(err, "unable to register OpenAPI schema preload")
-		os.Exit(1)
-	}
-
-	if err = (&controller.MiddlewareOperatorBaselineReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("middlewareoperatorbaseline-controller"),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller", "controller", "MiddlewareOperatorBaseline")
-		os.Exit(1)
-	}
-	if err = (&controller.MiddlewareReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("middleware-controller"),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller", "controller", "Middleware")
-		os.Exit(1)
-	}
-	if err = (&controller.MiddlewareBaselineReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("middlewarebaseline-controller"),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller", "controller", "MiddlewareBaseline")
-		os.Exit(1)
-	}
-	if err = (&controller.MiddlewareOperatorReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("middleware-operator-controller"),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller", "controller", "MiddlewareOperator")
-		os.Exit(1)
-	}
-	if err = (&controller.MiddlewareOperatorRuntimeReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller", "controller", "MiddlewareOperatorRuntime")
-		os.Exit(1)
-	}
-	if err = (&controller.MiddlewareConfigurationReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("middlewareconfiguration-controller"),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller", "controller", "MiddlewareConfiguration")
-		os.Exit(1)
-	}
-	if err = (&controller.MiddlewareActionBaselineReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("middlewareactionbaseline-controller"),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller", "controller", "MiddlewareActionBaseline")
-		os.Exit(1)
-	}
-	if err = (&controller.MiddlewareActionReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("middlewareaction-controller"),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller", "controller", "MiddlewareAction")
-		os.Exit(1)
-	}
-	if err = (&controller.MiddlewarePackageReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("middlewarepackage-controller"),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller", "controller", "MiddlewarePackage")
+	if err := manager.RegisterControllers(mgr); err != nil {
+		setupLog.Error(err, "unable to register controllers")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder
 
 	if webhookCertWatcher != nil {
 		setupLog.Info("Adding webhook certificate watcher to manager")
-		if err := mgr.Add(webhookCertWatcher); err != nil {
-			setupLog.Error(err, "unable to add webhook certificate watcher to manager")
-			os.Exit(1)
-		}
 	}
 
-	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
-		setupLog.Error(err, "unable to set up health check")
-		os.Exit(1)
-	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
-		setupLog.Error(err, "unable to set up ready check")
+	if err := manager.AddHealthAndBackgroundRunnables(cfg, mgr, webhookCertWatcher); err != nil {
+		setupLog.Error(err, "unable to register manager runnables")
 		os.Exit(1)
 	}
 
 	setupLog.Info("starting manager")
 	ctx := ctrl.SetupSignalHandler()
-	if err := mgr.Add(k8s.NewResourceIntentCollector(mgr.GetClient(), mgr.GetAPIReader())); err != nil {
-		setupLog.Error(err, "unable to add resource intent collector")
-		os.Exit(1)
-	}
-	if err := mgr.Add(&leaderBackgroundTasks{cli: mgr.GetClient(), scheme: mgr.GetScheme(), cfg: cfg}); err != nil {
-		setupLog.Error(err, "unable to add leader background tasks")
-		os.Exit(1)
-	}
 	if err := mgr.Start(ctx); err != nil {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)

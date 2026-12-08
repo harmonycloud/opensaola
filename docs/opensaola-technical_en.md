@@ -38,7 +38,7 @@
   - [6.1 Service Responsibilities and Core Methods](#61-service-responsibilities-and-core-methods)
 - [7. Watcher / Syncer Mechanism](#7-watcher--syncer-mechanism)
   - [7.1 CR Watcher](#71-cr-watcherpkgservicewatchercustomresourcego)
-  - [7.2 Synchronizer](#72-synchronizerpkgservicesynchronizersynchronizergo)
+  - [7.2 Synchronizer](#72-synchronizer)
 - [8. Upgrade Trigger Mechanism](#8-upgrade-trigger-mechanism)
   - [8.1 Trigger Methods](#81-trigger-methods)
   - [8.2 Upgrade Flow (Using Middleware as an Example)](#82-upgrade-flow-using-middleware-as-an-example)
@@ -126,7 +126,7 @@ API Group: `middleware.cn`, Version: `v1`
           |
           v
    +------+------+
-   | Synchronizer |  (periodically syncs CR status to Middleware.Status.CustomResources)
+   | Synchronizer |  (syncs CR status to Middleware.Status.CustomResources on events)
    +-------------+
 ```
 
@@ -344,7 +344,7 @@ MiddlewareAction (Namespaced) -- references --> MiddlewareActionBaseline
 |-------|------|----------|---------|-------------|-------------------|
 | observedGeneration | int64 | No | 0 | Observed Generation | Used to determine whether an update is needed |
 | conditions | []metav1.Condition | No | nil | Condition list | patchMergeKey=type, patchStrategy=merge |
-| customResources | CustomResources | No | zero value | Status snapshot of associated CRs | Periodically synced by the Synchronizer |
+| customResources | CustomResources | No | zero value | Status snapshot of associated CRs | Updated by the Synchronizer on resource events |
 | state | State | No | `""` | Overall state | Set to Unavailable if any Condition is False |
 | reason | string | No | `""` | State reason | Takes the Message from the first False Condition |
 | renderedConfigurationResources | []RenderedConfigurationResource | No | nil | Lifecycle-managed Configuration resource inventory | Used for kind-aware cleanup after a template becomes empty or a reference is removed; controller-managed |
@@ -845,6 +845,7 @@ Condition initialization: Status=Unknown, Reason=Initing, Message="initializing"
 |-----|---------|----------|---------------|
 | `middleware.cn/update` | Upgrade target version | Set when user triggers an upgrade | `2.0.0` |
 | `middleware.cn/baseline` | Upgrade target baseline name | Set when user triggers an upgrade | `redis-baseline-v2` |
+| `middleware.cn/pending-upgrade` | Durable upgrade publication progress and receipt for MID/MO | Set by the controller on package switch and cleared after convergence | JSON payload |
 | `middleware.cn/install` | Install marker | Set when user triggers installation | Presence triggers installation |
 | `middleware.cn/uninstall` | Compatible soft-uninstall marker | Set by older clients when triggering uninstallation | Presence triggers soft uninstall |
 | `middleware.cn/uninstallError` | Uninstall failure reason | Set by the operator when uninstall is blocked by in-use resources | Error message |
@@ -862,9 +863,9 @@ Condition initialization: Status=Unknown, Reason=Initing, Message="initializing"
 
 > `middleware.cn/suspend-reconcile: "true"` pauses only child-resource writes for that MID/MO: the MID primary CR, Configuration resources, and CR delete self-healing; and the MO Configuration, RBAC, Deployment, and Deployment drift repair. Finalizer cleanup and runtime status synchronization continue. Before changing a MID's actual CR, confirm `.status.conditions[type=ReconcilePaused]=True`, a `.status.reconcilePause.snapshotSecret` reference to a valid Secret in the same namespace, and `ReconcileAdoption` absent or not `False`; do not modify the live primary CR when snapshot capture failed. An MO has no primary-CR snapshot, so confirming `ReconcilePaused=True` is sufficient. Disaster recovery is only one example use case for this general capability.
 >
-> A MID must explicitly choose `merge` or `apply`; deleting the pause annotation alone keeps protection active. `merge` compares the actual pause-start snapshot referenced by `.status.reconcilePause.snapshotSecret` with the current actual spec, applies only that interval’s changes to current desired state, and persists `.spec.reconcileOverrides`. Unchanged defaults, nulls and pre-existing drift are excluded. Observed changed paths use current CR values; unrelated desired inputs remain. Associative lists use API schema keys and atomic values are handled as a whole. Live spec is checked again before writing; further changes trigger recomputation from `previousOverrides`, retaining pre-pause overrides without stale intermediate adoption. Successful writes clear the status reference and recovery annotations, then delete the pause Secret. Failed cleanup is retried by the existing collector; MID deletion garbage-collects the owned Secret. Status holds no full spec or previous overrides, and no application snapshot size ceiling is imposed. `apply` explicitly discards paused changes. Identity, schema or snapshot failures keep protection active. Legacy `desiredSpec` snapshots are never treated as actual observations; finish old paused sessions before upgrading.
+> A MID must explicitly choose `merge` or `apply`; deleting the pause annotation alone keeps protection active. `merge` compares the actual pause-start snapshot referenced by `.status.reconcilePause.snapshotSecret` with the current actual spec, applies only that interval’s changes to current desired state, and persists the result in the Secret named by `.status.reconcileOverridesSecret` with a v1.4.0 mirror in `.spec.reconcileOverrides`. Unchanged defaults, nulls and pre-existing drift are excluded. Observed changed paths use current CR values; unrelated desired inputs remain. Associative lists use API schema keys and atomic values are handled as a whole. Live spec is checked again before writing; further changes trigger recomputation from `previousOverrides`, retaining pre-pause overrides without stale intermediate adoption. Successful writes clear the one-shot pause reference and recovery annotations, then delete the pause Secret. Failed cleanup is retried by the existing collector; MID deletion garbage-collects the owned Secret. Status holds no full spec or previous overrides, and no application snapshot size ceiling is imposed. `apply` explicitly discards paused changes. Identity, schema or snapshot failures keep protection active. Legacy `desiredSpec` snapshots are never treated as actual observations; finish old paused sessions before upgrading.
 >
-> An adopted live-state difference continues to protect the same field, but a later explicit MID/Baseline desired change at that path takes precedence while unrelated differences from the pause remain. If an upgrade changes the primary CR GVK, name, or namespace, the old override is rejected instead of being applied to a new target; after confirmation, remove `.spec.reconcileOverrides` and let the new desired state take effect.
+> An adopted live-state difference continues to protect the same field, but a later explicit MID/Baseline desired change at that path takes precedence while unrelated differences from the pause remain. If an upgrade changes the primary CR GVK, name, or namespace, the old override is rejected instead of being applied to a new target; before switching targets, pause the original target, restore adopted fields to their declared MID/Baseline values, then resume with `merge`. Confirm that both `.status.reconcileOverridesSecret` and the legacy mirror have cleared. Clearing only the mirror triggers repair.
 >
 > Automatic adoption currently covers only the primary live CR `spec` owned by a MID. CUE-only PreActions are replayed only as in-memory render input; direct changes to PreAction definitions, Configuration resources, CR metadata, or MiddlewareOperator resources are not adopted and must be put back into desired configuration separately. `resume-policy` applies only to a MID; resume an MO by removing `suspend-reconcile`, after which ordinary desired-state reconciliation resumes. Any related MID must be paused and resumed separately.
 >
@@ -963,12 +964,14 @@ HandleResource(Publish/Update/Delete)
 
 **HandleResource Call Chain**:
 ```
-HandleResource(Publish/Update/Delete)
+HandleResource(Publish/Update)
     -> TemplateParseWithBaseline  (get OperatorBaseline -> deep-merge Spec -> template-render entire Spec)
     -> HandlePreActions           (execute pre-actions)
     -> handleExtraResource        (publish extra resources - same as Middleware)
     -> handleRBAC                 (generate SA + Role/ClusterRole + RB/CRB)
-    -> buildDeployment            (create/update/delete Deployment, set ControllerReference)
+    -> buildDeployment            (create or update Deployment, set ControllerReference)
+HandleResource(Delete)
+    -> hydrateDeleteContext -> handleExtraResource -> handleRBAC -> k8s.DeleteDeployment
 ```
 
 ### 5.4 MiddlewareOperatorBaseline Controller
@@ -1088,7 +1091,7 @@ HandleResource(Publish)
 | `TemplateParseWithBaseline` | Get OperatorBaseline -> merge entire Spec -> render -> HandlePreActions |
 | `HandleResource` | Orchestrator: template parsing -> PreActions -> extra resources -> RBAC -> Deployment |
 | `handleRBAC` | Iterate permissions -> generate SA + Role/ClusterRole + RoleBinding/ClusterRoleBinding |
-| `buildDeployment` | Deserialize Deployment -> set name/namespace/labels/ownerRef -> create/update/delete |
+| `buildDeployment` | Deserialize Deployment -> set name/namespace/labels/ownerRef -> create or update |
 | `CompareDeployment` | Compare actual Deployment with expected, restore if inconsistent |
 
 #### middlewarepackage (pkg/service/middlewarepackage/)
@@ -1210,9 +1213,13 @@ Defines all constants:
    - Counter == 1: close(StopChan) -> remove from Map
    - Counter > 1: Counter--
 
-### 7.2 Synchronizer (pkg/service/synchronizer/synchronizer.go)
+### 7.2 Synchronizer
 
-**Function**: Periodically syncs CR status to Middleware.Status.CustomResources every second
+`SyncCustomResourceV2` computes `Middleware.status.customResources` on startup. Seven informers share a namespace cache. Each MID groups subsequent notifications into a debounce window (200 ms by default).
+
+- Pod, Deployment and ReplicaSet events notify the affected MIDs when their dependencies can be resolved. The resource may itself be a primary CR or may belong to a MID or its primary CR. Pod and Deployment labels can also identify MIDs. ReplicaSets are matched through the owner UID of their Deployment, and Pods can follow the same chain.
+- MIDs that name the resource in a disaster or data sync annotation are notified too. Updates notify the union of the old and new recipients. Deletes use the object carried by the event. Routing uses the local cache. Unresolved ownership, a conflicting UID, or an unavailable cache or registration causes a namespace-wide notification.
+- StatefulSet, DaemonSet, Service and PVC events also notify the entire namespace, as does the initial cache sync. Each notified MID runs its normal status calculation.
 
 **Sync Contents**:
 1. Get CR status -> deserialize into CustomResources

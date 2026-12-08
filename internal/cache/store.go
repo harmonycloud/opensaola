@@ -47,13 +47,13 @@ func (s *Store[K, V]) Get(key K) (V, bool) {
 		var zero V
 		return zero, false
 	}
-	e, ok := raw.(entry[V])
-	if !ok {
+	e, ok := raw.(*entry[V])
+	if !ok || e == nil {
 		var zero V
 		return zero, false
 	}
 	if !e.expiresAt.IsZero() && time.Now().After(e.expiresAt) {
-		s.data.Delete(key)
+		s.data.CompareAndDelete(key, e)
 		var zero V
 		return zero, false
 	}
@@ -66,7 +66,7 @@ func (s *Store[K, V]) Set(key K, val V) {
 	if s.ttl > 0 {
 		exp = time.Now().Add(s.ttl)
 	}
-	s.data.Store(key, entry[V]{value: val, expiresAt: exp})
+	s.data.Store(key, &entry[V]{value: val, expiresAt: exp})
 }
 
 // Delete removes a key from the store.
@@ -89,12 +89,12 @@ func (s *Store[K, V]) Range(fn func(key K, val V) bool) {
 		if !ok {
 			return true
 		}
-		e, ok := v.(entry[V])
-		if !ok {
+		e, ok := v.(*entry[V])
+		if !ok || e == nil {
 			return true
 		}
 		if !e.expiresAt.IsZero() && time.Now().After(e.expiresAt) {
-			s.data.Delete(k)
+			s.data.CompareAndDelete(k, e)
 			return true // skip expired, continue iteration
 		}
 		return fn(key, e.value)

@@ -29,11 +29,13 @@ import (
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/pkg/tools"
-	corev1 "k8s.io/api/core/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-
 	"github.com/klauspost/compress/zstd"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/yaml"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 var (
@@ -61,15 +63,26 @@ func SetAPIReader(r client.Reader) {
 // --- Package parse cache ---
 
 type cacheEntry struct {
+	uid             types.UID
 	resourceVersion string
 	pkg             *Package
 }
 
 var packageCache = cache.New[string, *cacheEntry](0)
 
+func packageCacheKey(namespace, name string) string {
+	return fmt.Sprintf("%s/%s", namespace, name)
+}
+
 // InvalidatePackageCache removes the cache entry for the specified package.
 func InvalidatePackageCache(name string) {
+	packageCache.Delete(packageCacheKey(DataNamespace, name))
 	packageCache.Delete(name)
+}
+
+// InvalidatePackageCacheInNamespace removes the cache entry for namespace/name.
+func InvalidatePackageCacheInNamespace(namespace, name string) {
+	packageCache.Delete(packageCacheKey(namespace, name))
 }
 
 type Metadata struct {
@@ -186,6 +199,28 @@ func List(ctx context.Context, cli client.Client, opt Option) ([]*Package, error
 var ErrInvalidArchive = errors.New("invalid package archive")
 
 func Get(ctx context.Context, cli client.Client, name string) (*Package, error) {
+	key := packageCacheKey(DataNamespace, name)
+	reader := client.Reader(cli)
+	if apiReader != nil {
+		reader = apiReader
+	}
+
+	// Precheck lightweight Secret metadata before pulling the compressed archive on cache hit.
+	if ce, ok := packageCache.Get(key); ok && reader != nil {
+		meta := &metav1.PartialObjectMetadata{}
+		meta.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Secret"))
+		metaErr := reader.Get(ctx, client.ObjectKey{Name: name, Namespace: DataNamespace}, meta)
+		if metaErr == nil {
+			if ce.uid == meta.UID && ce.resourceVersion == meta.ResourceVersion {
+				return ce.pkg, nil
+			}
+			packageCache.Delete(key)
+		} else if apierrors.IsNotFound(metaErr) {
+			packageCache.Delete(key)
+			return nil, fmt.Errorf("get secret failed: %w", metaErr)
+		}
+	}
+
 	// Use APIReader (direct API call) if available, because the informer
 	// cache strips Secret.Data via TransformFunc to save memory.
 	var s *corev1.Secret
@@ -200,9 +235,9 @@ func Get(ctx context.Context, cli client.Client, name string) (*Package, error) 
 		return nil, fmt.Errorf("get secret failed: %w", err)
 	}
 
-	// Use cache: skip decompress/parse if Secret resourceVersion is unchanged.
-	if ce, ok := packageCache.Get(name); ok {
-		if ce.resourceVersion == s.ResourceVersion {
+	// Re-check after fetch in case metadata precheck fell through.
+	if ce, ok := packageCache.Get(key); ok {
+		if ce.uid == s.UID && ce.resourceVersion == s.ResourceVersion {
 			return ce.pkg, nil
 		}
 	}
@@ -232,7 +267,8 @@ func Get(ctx context.Context, cli client.Client, name string) (*Package, error) 
 		Enabled:   s.Labels[v1.LabelEnabled] == "true",
 	}
 
-	packageCache.Set(name, &cacheEntry{
+	packageCache.Set(key, &cacheEntry{
+		uid:             s.UID,
 		resourceVersion: s.ResourceVersion,
 		pkg:             pkg,
 	})
@@ -273,11 +309,23 @@ func Compress(data []byte) ([]byte, int, error) {
 	return buf.Bytes(), num, nil
 }
 
+const maxDecompressedPackageBytes = 64 << 20
+
+// DeCompress decompresses zstd-compressed package data, enforcing an upper
+// size bound to protect against compression bombs.
 func DeCompress(data []byte) ([]byte, error) {
 	buf := bytes.NewBuffer(data)
 	decoder, err := zstd.NewReader(buf, zstd.IgnoreChecksum(true))
 	if err != nil {
 		return nil, err
 	}
-	return io.ReadAll(decoder)
+	defer decoder.Close()
+	out, err := io.ReadAll(io.LimitReader(decoder, maxDecompressedPackageBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(out)) > maxDecompressedPackageBytes {
+		return nil, fmt.Errorf("decompressed package exceeds %d byte limit", maxDecompressedPackageBytes)
+	}
+	return out, nil
 }

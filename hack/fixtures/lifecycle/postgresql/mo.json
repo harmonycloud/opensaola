@@ -1,0 +1,29 @@
+{
+  "apiVersion": "middleware.cn/v1",
+  "kind": "MiddlewareOperator",
+  "metadata": {
+    "name": "postgresql-operator",
+    "namespace": "lifecycle"
+  },
+  "spec": {
+    "baseline": "postgresql-operator-standard",
+    "globe": {
+      "repository": "harbor.middleware.com",
+      "project": "middleware"
+    },
+    "configurations": [
+      {
+        "name": "postgresql-operator-operatorconfiguration",
+        "values": {
+          "configLogicalBackup": {
+            "logical_backup_s3_bucket": "lifecycle",
+            "logical_backup_s3_endpoint": "http://backup-store:9000",
+            "logical_backup_s3_region": "us-east-1",
+            "logical_backup_s3_access_key_id": "lifecycle",
+            "logical_backup_s3_secret_access_key": "LifecycleStore42"
+          }
+        }
+      }
+    ]
+  }
+}

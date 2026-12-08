@@ -445,14 +445,20 @@ func TestMiddlewareCustomResourceConstants(t *testing.T) {
 // 验证所有 BaselineType 常量都是互不相同的非空字符串。
 func TestBaselineTypeConstants_Distinct(t *testing.T) {
 	t.Parallel()
-	if WorkflowPreAction == "" {
-		t.Error("WorkflowPreAction should not be empty")
+	baselineTypes := []BaselineType{
+		WorkflowPreAction,
+		WorkflowNormalAction,
+		WorkflowOpsAction,
 	}
-	if WorkflowNormalAction == "" {
-		t.Error("WorkflowNormalAction should not be empty")
-	}
-	if WorkflowPreAction == WorkflowNormalAction {
-		t.Error("WorkflowPreAction and WorkflowNormalAction should be distinct")
+	seen := make(map[BaselineType]bool)
+	for _, bt := range baselineTypes {
+		if bt == "" {
+			t.Errorf("BaselineType should not be empty")
+		}
+		if seen[bt] {
+			t.Errorf("duplicate BaselineType value: %s", bt)
+		}
+		seen[bt] = true
 	}
 }
 

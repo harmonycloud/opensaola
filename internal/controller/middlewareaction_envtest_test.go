@@ -32,7 +32,7 @@ import (
 	"time"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -141,12 +141,12 @@ func TestActionHTTPReceipts(t *testing.T) {
 }
 
 func TestActionKubectlEditTarget(t *testing.T) {
-	resolver, err := k8s.NewIntentSchemaResolver(cfg)
+	resolver, err := apply.NewIntentSchemaResolver(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	k8s.ConfigureResourceIntents(resolver)
-	t.Cleanup(func() { k8s.ConfigureResourceIntents(nil) })
+	apply.ConfigureResourceIntents(resolver)
+	t.Cleanup(func() { apply.ConfigureResourceIntents(nil) })
 	const deployment = `{spec: {selector: {matchLabels: {app: "fixture"}}, template: {metadata: {labels: {app: "fixture"}}, spec: {containers: [{name: "fixture", image: "fixture"}]}}}}`
 	for _, tc := range []struct {
 		name, version, kind, output string

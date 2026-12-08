@@ -92,13 +92,27 @@ func ListMiddlewareActionBaselines(ctx context.Context, cli client.Client, label
 
 // UpdateMiddlewareActionBaselineStatus updates the MiddlewareActionBaseline status.
 func UpdateMiddlewareActionBaselineStatus(ctx context.Context, cli client.Client, m *v1.MiddlewareActionBaseline) error {
+	attempt := 0
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		// Get the CR
+		// First attempt: use cache (fast path).
+		// Retry: use APIReader to bypass stale cache and get latest resourceVersion.
 		m.Status.ObservedGeneration = m.Generation
-		now, err := GetMiddlewareActionBaseline(ctx, cli, m.Name)
-		if err != nil {
-			return fmt.Errorf("get middleware baseline error: %w", err)
+		var (
+			now *v1.MiddlewareActionBaseline
+			err error
+		)
+		if reader := getStatusAPIReader(); attempt > 0 && reader != nil {
+			now = new(v1.MiddlewareActionBaseline)
+			if err = reader.Get(ctx, client.ObjectKey{Name: m.Name}, now); err != nil {
+				return fmt.Errorf("get middleware action baseline error: %w", err)
+			}
+		} else {
+			now, err = GetMiddlewareActionBaseline(ctx, cli, m.Name)
+			if err != nil {
+				return fmt.Errorf("get middleware action baseline error: %w", err)
+			}
 		}
+		attempt++
 
 		log.FromContext(ctx).V(1).Info("Update MiddlewareActionBaseline status", "version", now.ResourceVersion)
 		now.Status = m.Status
@@ -106,7 +120,7 @@ func UpdateMiddlewareActionBaselineStatus(ctx context.Context, cli client.Client
 		// Retry updating the CR
 		err = cli.Status().Update(ctx, now)
 		if err != nil {
-			return fmt.Errorf("update middleware baseline status error: %w", err)
+			return fmt.Errorf("update middleware action baseline status error: %w", err)
 		}
 		return nil
 	})

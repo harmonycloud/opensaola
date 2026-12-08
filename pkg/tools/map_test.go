@@ -181,3 +181,16 @@ func TestPackageOverlayCompatibility(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeMap_NilBaseDoesNotPanic(t *testing.T) {
+	t.Parallel()
+
+	got := MergeMap(nil, map[string]any{"a": 1, "nested": map[string]any{"b": "ok"}})
+	if got["a"] != 1 {
+		t.Fatalf("got[a] = %#v, want 1", got["a"])
+	}
+	nested, ok := got["nested"].(map[string]any)
+	if !ok || nested["b"] != "ok" {
+		t.Fatalf("unexpected nested map: %#v", got["nested"])
+	}
+}

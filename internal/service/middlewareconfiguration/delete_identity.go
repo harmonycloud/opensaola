@@ -16,6 +16,13 @@ limitations under the License.
 
 package middlewareconfiguration
 
+// Retirement boundary: delete_identity.go and delete_values.go exist solely as
+// a legacy fallback for pre-inventory owners whose status.renderedConfigurationResources
+// is absent or lacks a recorded identity. Do not extend this path for new features;
+// it can be deleted once live clusters have converged onto inventory-recording
+// releases and LegacyDeleteIdentityFallbackCount / missing_rendered_configuration_inventory
+// remains zero across upgrade windows.
+
 import (
 	"context"
 	"errors"
@@ -55,6 +62,10 @@ func (f deleteIdentityField) Dynamic() bool {
 }
 
 func (f deleteIdentityField) Render(ctx context.Context, values *tools.TemplateValues) (string, error) {
+	return f.render(ctx, values, nil)
+}
+
+func (f deleteIdentityField) render(ctx context.Context, values *tools.TemplateValues, inputs func(string) (*tools.TemplateValues, error)) (string, error) {
 	if !f.Present() {
 		return "", fmt.Errorf("identity field is missing")
 	}
@@ -85,6 +96,12 @@ func (f deleteIdentityField) Render(ctx context.Context, values *tools.TemplateV
 			return "", err
 		}
 		template = f.projection.definitions + bindings + template
+		if inputs != nil {
+			values, err = inputs(template)
+			if err != nil {
+				return "", err
+			}
+		}
 		rendered, err := tools.TemplateParse(ctx, template, values)
 		if err != nil {
 			return "", err

@@ -1,0 +1,31 @@
+{
+  "apiVersion": "middleware.cn/v1",
+  "kind": "Middleware",
+  "metadata": {"name": "events", "namespace": "lifecycle"},
+  "spec": {
+    "baseline": "kafka-cluster",
+    "necessary": {
+      "repository": "harbor.middleware.com/middleware",
+      "version": "3.9.1",
+      "resource": {
+        "kafka": {
+          "replicas": 3,
+          "requests": {"cpu": "500m", "memory": "1Gi"},
+          "limits": {"cpu": "1", "memory": "2Gi"},
+          "volume": {"size": "1Gi", "storageClass": "standard"}
+        }
+      },
+      "zookeeper": {"address": "kafka-zk.lifecycle.svc.cluster.local", "port": 2181, "path": "/lifecycle"}
+    },
+    "preActions": [
+      {
+        "name": "pre-kafka-zookeeper-acl",
+        "parameters": {
+          "enable": true,
+          "zookeeper": {"acl": {"user": "super", "password": "LifecycleZk42", "encodePassword": ""}}
+        }
+      }
+    ],
+    "parameters": {"managerResourceMem": "1Gi"}
+  }
+}

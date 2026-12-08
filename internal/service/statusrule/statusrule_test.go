@@ -160,3 +160,22 @@ func TestValidate_RejectsInvalidAndOversizedRules(t *testing.T) {
 		t.Fatal("Validate() accepted too many rules")
 	}
 }
+
+func TestEvaluate_PreservesPreviousIntegerReplicas(t *testing.T) {
+	rules := []string{`
+		previous.replicas == 3 && previous.phase == "Running"
+		  ? dyn({"phase": "Updating", "replicas": previous.replicas})
+		  : null
+	`}
+
+	got, matched, err := Evaluate(context.Background(), rules, map[string]interface{}{}, v1.CustomResources{
+		Phase:    v1.PhaseRunning,
+		Replicas: 3,
+	})
+	if err != nil {
+		t.Fatalf("Evaluate() error = %v", err)
+	}
+	if !matched || got.Phase == nil || *got.Phase != "Updating" || got.Replicas == nil || *got.Replicas != 3 {
+		t.Fatalf("Evaluate() = (%#v, %v), want Updating / replicas=3", got, matched)
+	}
+}

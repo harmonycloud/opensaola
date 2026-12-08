@@ -73,6 +73,7 @@ spec:
                     name:
                       description: Name is the unique name identifying this configuration
                         entry.
+                      minLength: 1
                       type: string
                     values:
                       description: |-
@@ -133,6 +134,7 @@ spec:
                     name:
                       description: Name is the name of the MiddlewareActionBaseline
                         to execute.
+                      minLength: 1
                       type: string
                     parameters:
                       description: |-
@@ -145,7 +147,9 @@ spec:
                 type: array
               reconcileOverrides:
                 description: |-
-                  ReconcileOverrides is an OpenSaola-managed RFC 7396 JSON Merge Patch
+                  ReconcileOverrides is the v1.4-compatible mirror of the adopted primary
+                  resource override in Status.ReconcileOverridesSecret. Existing instances
+                  are imported on first reconcile. It is an OpenSaola-managed RFC 7396 JSON Merge Patch
                   applied to the rendered primary custom-resource spec after Baseline and
                   template rendering. It persists accepted changes to the live primary CR
                   made during a reconciliation pause when they cannot safely be represented
@@ -315,6 +319,8 @@ spec:
                             description: AdvertisePort is the port this node advertises
                               to peers for gossip communication.
                             format: int64
+                            maximum: 65535
+                            minimum: 0
                             type: integer
                           clusterPhase:
                             description: ClusterPhase is the current phase of the
@@ -489,6 +495,7 @@ spec:
                   replicas:
                     description: Replicas is the number of replicas reported by the
                       custom resources.
+                    minimum: 0
                     type: integer
                   resources:
                     description: Resources holds the compute resource requirements
@@ -558,6 +565,7 @@ spec:
               observedGeneration:
                 description: The generation observed by the deployment controller.
                 format: int64
+                minimum: 0
                 type: integer
               pendingConfigurationWrite:
                 description: PendingConfigurationWrite records the target of a single
@@ -566,6 +574,7 @@ spec:
                   id:
                     description: ID identifies this attempt on the rendered object's
                       metadata.
+                    minLength: 1
                     type: string
                   observedUID:
                     description: ObservedUID is the target incarnation seen before
@@ -594,6 +603,9 @@ spec:
                           Valid values are delete and orphan; without an explicit policy, PVC and PV
                           resources default to orphan while all other resource types default to delete.
                           CustomResourceDefinitions always resolve to orphan.
+                        enum:
+                        - delete
+                        - orphan
                         type: string
                       group:
                         description: Group, Version and Kind identify the rendered
@@ -630,6 +642,11 @@ spec:
                 description: Reason provides a human-readable explanation of the current
                   state.
                 type: string
+              reconcileOverridesSecret:
+                description: |-
+                  ReconcileOverridesSecret names the verified, immutable Secret containing
+                  the current adopted override in this namespace. It outlives a pause.
+                type: string
               reconcilePause:
                 description: |-
                   ReconcilePause stores the durable baseline used to safely merge primary
@@ -649,6 +666,7 @@ spec:
                     description: Generation is the Middleware generation at snapshot
                       capture time.
                     format: int64
+                    minimum: 0
                     type: integer
                   gvk:
                     description: GVK identifies the primary resource rendered for
@@ -731,6 +749,9 @@ spec:
                         Valid values are delete and orphan; without an explicit policy, PVC and PV
                         resources default to orphan while all other resource types default to delete.
                         CustomResourceDefinitions always resolve to orphan.
+                      enum:
+                      - delete
+                      - orphan
                       type: string
                     group:
                       description: Group, Version and Kind identify the rendered Kubernetes
@@ -765,10 +786,15 @@ spec:
                   RenderedConfigurationResourcesGeneration is the generation that last successfully reconciled the inventory.
                   It prevents an older status writer from overwriting a newer inventory snapshot.
                 format: int64
+                minimum: 0
                 type: integer
               state:
                 description: 'State is the high-level state of the middleware. Valid
                   values: Available, Unavailable, Updating.'
+                enum:
+                - Available
+                - Unavailable
+                - Updating
                 type: string
             type: object
         type: object

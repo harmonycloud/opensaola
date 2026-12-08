@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"sigs.k8s.io/yaml"
@@ -31,9 +32,11 @@ import (
 	"github.com/harmonycloud/opensaola/pkg/tools"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/status"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -49,10 +52,6 @@ func Check(ctx context.Context, cli client.Client, m *v1.Middleware) error {
 	conditionChecked := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeChecked)
 	if conditionChecked.Status != metav1.ConditionTrue || conditionChecked.ObservedGeneration < m.Generation {
 		conditionChecked.Success(ctx, m.Generation)
-		err := k8s.UpdateMiddlewareStatus(ctx, cli, m)
-		if err != nil {
-			return fmt.Errorf("failed to update Middleware status: %w", err)
-		}
 	}
 	return nil
 }
@@ -138,7 +137,7 @@ func missingNecessaryFieldPath(required, actual map[string]any, prefix string) (
 	return "", "", "", false
 }
 
-func ReplacePackage(ctx context.Context, cli client.Client, m *v1.Middleware) error {
+func ReplacePackage(ctx context.Context, cli client.Client, m *v1.Middleware) (retErr error) {
 	// If the upgrade annotation exists, start the upgrade flow
 	_, ok := m.GetAnnotations()[v1.LabelUpdate]
 	if ok {
@@ -153,23 +152,33 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.Middleware) er
 		}
 		conditionChecked := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeChecked)
 		conditionUpdating := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeUpdating)
+		if conditionUpdating.Status == metav1.ConditionTrue {
+			meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
+				Type: v1.CondTypeUpdating, Status: metav1.ConditionUnknown, Reason: v1.CondReasonIniting,
+				Message: "Checking target package", ObservedGeneration: m.Generation,
+			})
+		}
 		m.Status.State = v1.StateUpdating
-		err = k8s.UpdateMiddlewareStatus(ctx, cli, m)
+		err = k8s.UpdateMiddlewareStatus(apply.WithMiddlewareUpgrade(ctx, m), cli, m)
 		if err != nil {
 			return err
 		}
 		defer func() {
-			if err != nil {
-				log.FromContext(ctx).Error(err, "failed to upgrade Middleware")
-				conditionUpdating.Failed(ctx, err.Error(), m.Generation)
-			} else {
-				log.FromContext(ctx).Info("Middleware upgrade succeeded")
-				conditionUpdating.Success(ctx, m.Generation)
+			switch {
+			case errors.Is(retErr, consts.ErrPackageNotReady):
+				meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
+					Type: v1.CondTypeUpdating, Status: metav1.ConditionUnknown, Reason: "PackageNotReady",
+					Message:            fmt.Sprintf("Waiting for target package version %q to be ready", m.Annotations[v1.LabelUpdate]),
+					ObservedGeneration: m.Generation,
+				})
+			case retErr != nil:
+				log.FromContext(ctx).Error(retErr, "failed to upgrade Middleware")
+				conditionUpdating.Failed(ctx, retErr.Error(), m.Generation)
 			}
-			if updateErr := k8s.UpdateMiddlewareStatus(ctx, cli, m); updateErr != nil {
+			if updateErr := k8s.UpdateMiddlewareStatus(apply.WithMiddlewareUpgrade(ctx, m), cli, m); updateErr != nil {
 				log.FromContext(ctx).Error(updateErr, "failed to update Middleware status during upgrade")
-				if err == nil {
-					err = updateErr
+				if retErr == nil {
+					retErr = updateErr
 				}
 			}
 		}()
@@ -200,16 +209,11 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.Middleware) er
 				if statusErr == nil && installErr != "" {
 					// Terminal failure: package content installation failed (e.g., invalid resource naming). Mark upgrade as failed and clear upgrade annotation to avoid 5s requeue spam.
 					err = fmt.Errorf("%w: %s", consts.ErrPackageInstallFailed, installErr)
-					if mo != nil {
-						if mo.Annotations != nil {
-							delete(mo.Annotations, v1.LabelUpdate)
-						}
-						if updateErr := k8s.UpdateMiddleware(ctx, cli, mo); updateErr != nil {
-							log.FromContext(ctx).Info("failed to clear upgrade annotation on Middleware", "warning", true, "namespace", mo.Namespace, "name", mo.Name, "err", updateErr)
-						}
-					}
-					if m.Annotations != nil {
-						delete(m.Annotations, v1.LabelUpdate)
+					if patchErr := patchUpgradeOwner(ctx, cli, m, func(live *v1.Middleware) {
+						delete(live.Annotations, v1.LabelUpdate)
+						delete(live.Annotations, v1.LabelBaseline)
+					}); patchErr != nil {
+						return patchErr
 					}
 					return err
 				}
@@ -224,49 +228,19 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.Middleware) er
 			}
 			log.FromContext(ctx).Info("upgrading [querying baseline]", "name", m.Name, "namespace", m.Namespace, "package", mp[0].Name, "version", m.Annotations[v1.LabelUpdate], "baseline", baseline.Name)
 
-			// Save original state; roll back in-memory changes if subsequent cluster write fails,
-			// preventing the controller defer from reading polluted Annotations/Labels/Spec.
-			origBaseline := m.Spec.Baseline
-			origLabels := m.Labels
-			origAnnotations := m.Annotations
-			rollback := func() {
-				m.Spec.Baseline = origBaseline
-				m.Labels = origLabels
-				m.Annotations = origAnnotations
-			}
-
-			m.Spec.Baseline = baseline.Name
-			// Copy maps before modification to avoid mutating origLabels/origAnnotations references
-			newLabels := make(map[string]string, len(m.Labels))
-			for k, v := range m.Labels {
-				newLabels[k] = v
-			}
-			newLabels[v1.LabelPackageVersion] = m.Annotations[v1.LabelUpdate]
-			newLabels[v1.LabelPackageName] = mp[0].Name
-			m.Labels = newLabels
-			newAnnotations := make(map[string]string, len(m.Annotations))
-			for k, v := range m.Annotations {
-				if k != v1.LabelUpdate {
-					newAnnotations[k] = v
-				}
-			}
-			m.Annotations = newAnnotations
-
-			// Check once; if not satisfied, return a sentinel error for controller RequeueAfter
-			pkg, pkgErr := packages.Get(ctx, cli, m.Labels[v1.LabelPackageName])
+			pkg, pkgErr := packages.Get(ctx, cli, mp[0].Name)
 			if pkgErr != nil || pkg == nil || !pkg.Enabled {
-				rollback()
 				return consts.ErrPackageNotReady
 			}
-			err = k8s.UpdateMiddleware(ctx, cli, m)
-			if err != nil {
-				rollback()
+			target := upgradeTarget{Package: mp[0].Name, Version: m.Annotations[v1.LabelUpdate], Baseline: baseline.Name}
+			if err := startUpgradePublication(ctx, cli, m, upgradePublication{Target: target}); err != nil {
 				return err
 			}
-			// Refresh cache after successful upgrade
-			if _, err := k8s.GetMiddleware(ctx, cli, m.Name, m.Namespace); err != nil {
-				log.FromContext(ctx).Info("failed to refresh Middleware cache", "warning", true, "namespace", m.Namespace, "name", m.Name, "err", err)
-			}
+			meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
+				Type: v1.CondTypeUpdating, Status: metav1.ConditionUnknown, Reason: "PublishingResources",
+				Message: "Target package selected; publishing resources", ObservedGeneration: m.Generation,
+			})
+			log.FromContext(ctx).Info("Middleware package switched", "package", mp[0].Name)
 		}
 	}
 	return nil
@@ -300,12 +274,6 @@ func TemplateParseWithBaseline(ctx context.Context, cli client.Client, m *v1.Mid
 		} else {
 			log.FromContext(ctx).Info("TemplateParseWithBaseline finished")
 			conditionTemplateParseWithBaseline.Success(ctx, m.Generation)
-		}
-		if updateErr := k8s.UpdateMiddlewareStatus(ctx, cli, m); updateErr != nil {
-			log.FromContext(ctx).Error(updateErr, "update middleware status error")
-			if err == nil {
-				err = updateErr
-			}
 		}
 	}()
 	return renderMiddlewareWithBaseline(ctx, cli, m)
@@ -342,6 +310,9 @@ func renderMiddlewareWithBaseline(ctx context.Context, cli client.Client, m *v1.
 	if err != nil {
 		return fmt.Errorf("struct merge error: %w", err)
 	}
+
+	// Publication metadata belongs exclusively to the MID.
+	delete(m.Annotations, v1.AnnotationPendingUpgrade)
 
 	for idx, baselinePre := range baseline.Spec.PreActions {
 		if !baselinePre.Fixed {
@@ -424,23 +395,28 @@ func renderMiddlewareWithBaseline(ctx context.Context, cli client.Client, m *v1.
 	}
 	m.Spec.Configurations = configurations
 
-	// Process metadata
-	var metadataYamlBytes []byte
-	metadataYamlBytes, err = yaml.Marshal(m.ObjectMeta)
-	if err != nil {
+	// Render only baseline-sourced template entries so user or system annotations containing Go template syntax (e.g. kubectl last-applied-configuration) are preserved verbatim.
+	if err := renderBaselineMetadataMap(ctx, m.Labels, baseline.Labels, templateValues); err != nil {
 		return err
 	}
-	metadataYamlBytes = tools.ProcessYAMLGoTemp(metadataYamlBytes)
-
-	var metadataParse string
-	metadataParse, err = tools.TemplateParse(ctx, string(metadataYamlBytes), templateValues)
-	if err != nil {
-		return fmt.Errorf("template parse error: %w", err)
-	}
-	err = yaml.Unmarshal([]byte(metadataParse), &m.ObjectMeta)
-	if err != nil {
-		return fmt.Errorf("unmarshal metadata error: %w", err)
+	if err := renderBaselineMetadataMap(ctx, m.Annotations, baseline.Annotations, templateValues); err != nil {
+		return err
 	}
 
+	return nil
+}
+
+func renderBaselineMetadataMap(ctx context.Context, dst, baselineSrc map[string]string, templateValues *tools.TemplateValues) error {
+	for k, baselineVal := range baselineSrc {
+		val, ok := dst[k]
+		if !ok || val != baselineVal || !strings.Contains(val, "{{") {
+			continue
+		}
+		rendered, err := tools.TemplateParse(ctx, val, templateValues)
+		if err != nil {
+			return fmt.Errorf("template parse error: %w", err)
+		}
+		dst[k] = rendered
+	}
 	return nil
 }

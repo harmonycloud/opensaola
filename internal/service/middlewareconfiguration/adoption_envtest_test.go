@@ -25,7 +25,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -33,24 +32,22 @@ import (
 	"time"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	admissionv1 "k8s.io/api/admission/v1"
 	registrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/yaml"
 )
 
@@ -97,37 +94,23 @@ func (c *adoptionAPIClient) Patch(ctx context.Context, obj client.Object, patch 
 }
 
 func TestConfigurationAdoptionAPI(t *testing.T) {
-	environment := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("..", "..", "..", "config", "crd", "bases")}, ErrorIfCRDPathMissing: true}
-	restConfig, err := environment.Start()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := environment.Stop(); err != nil {
-			t.Error(err)
-		}
-	})
-	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{v1.AddToScheme, corev1.AddToScheme, appsv1.AddToScheme, registrationv1.AddToScheme, rbacv1.AddToScheme, apiextensionsv1.AddToScheme} {
-		if err := add(scheme); err != nil {
-			t.Fatal(err)
-		}
-	}
+	shared := getSharedConfigEnv(t)
+	restConfig := rest.CopyConfig(shared.Config)
 	var writes atomic.Int64
 	restConfig.Wrap(func(next http.RoundTripper) http.RoundTripper {
 		return configurationWriteCounter{next, &writes}
 	})
-	cli, err := client.New(restConfig, client.Options{Scheme: scheme})
+	cli, err := client.New(restConfig, client.Options{Scheme: shared.Scheme})
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolver, err := k8s.NewIntentSchemaResolver(restConfig)
+	resolver, err := apply.NewIntentSchemaResolver(restConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
-	k8s.ConfigureManagedResources(cli)
-	k8s.ConfigureResourceIntents(resolver)
-	t.Cleanup(func() { k8s.ConfigureManagedResources(nil); k8s.ConfigureResourceIntents(nil) })
+	apply.ConfigureManagedResources(cli)
+	apply.ConfigureResourceIntents(resolver)
+	t.Cleanup(func() { apply.ConfigureManagedResources(nil); apply.ConfigureResourceIntents(nil) })
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	t.Run("recovery_completes_reference_transition_before_confirming", func(t *testing.T) {
@@ -231,7 +214,7 @@ spec:
 		if err := yaml.Unmarshal([]byte(configuration.Spec.Template), live); err != nil {
 			t.Fatal(err)
 		}
-		live.SetLabels(map[string]string{v1.LabelApp: owner.Name, "legacy-only": "preserve", k8s.LabelResourceIntentGCFence: "prior-fence"})
+		live.SetLabels(map[string]string{v1.LabelApp: owner.Name, "legacy-only": "preserve", apply.LabelResourceIntentGCFence: "prior-fence"})
 		live.SetAnnotations(map[string]string{v1.LabelConfigurations: configuration.Name})
 		if crd {
 			if err := unstructured.SetNestedStringSlice(live.Object, []string{"legacy-sample"}, "spec", "names", "shortNames"); err != nil {
@@ -254,7 +237,7 @@ spec:
 	checkIdentity := func(t *testing.T, f *fixture, result *renderedConfigurationApplyResult) *unstructured.Unstructured {
 		t.Helper()
 		live := get(t, f)
-		if live.GetUID() != f.live.GetUID() || live.GetLabels()["legacy-only"] != "preserve" || live.GetLabels()[k8s.LabelResourceIntentGCFence] != "prior-fence" {
+		if live.GetUID() != f.live.GetUID() || live.GetLabels()["legacy-only"] != "preserve" || live.GetLabels()[apply.LabelResourceIntentGCFence] != "prior-fence" {
 			t.Fatal("adoption replaced the resource or removed an omitted legacy field")
 		}
 		if live.GetKind() == "CustomResourceDefinition" {
@@ -270,10 +253,10 @@ spec:
 			t.Fatal("successful adoption did not establish current cleanup inventory")
 		}
 		secret := &corev1.Secret{}
-		if err := cli.Get(ctx, client.ObjectKey{Namespace: f.owner.Namespace, Name: live.GetAnnotations()[k8s.AnnotationResourceIntent]}, secret); err != nil {
+		if err := cli.Get(ctx, client.ObjectKey{Namespace: f.owner.Namespace, Name: live.GetAnnotations()[apply.AnnotationResourceIntent]}, secret); err != nil {
 			t.Fatal(err)
 		}
-		if ref := metav1.GetControllerOf(secret); ref == nil || ref.UID != f.owner.UID || (secret.Immutable != nil && *secret.Immutable) || secret.Labels["middleware.cn/field-history"] != "v1" || secret.Annotations[k8s.AnnotationResourceIntentOperation] != "" || live.GetAnnotations()[k8s.AnnotationResourceIntentOperation] == "" {
+		if ref := metav1.GetControllerOf(secret); ref == nil || ref.UID != f.owner.UID || (secret.Immutable != nil && *secret.Immutable) || secret.Labels["middleware.cn/field-history"] != "v1" || secret.Annotations[apply.AnnotationResourceIntentOperation] != "" || live.GetAnnotations()[apply.AnnotationResourceIntentOperation] == "" {
 			t.Fatal("adoption did not confirm private field history for the current owner")
 		}
 		return live
@@ -297,7 +280,7 @@ spec:
 				t.Fatal(err)
 			}
 			live := get(t, f)
-			ledger := live.GetAnnotations()[k8s.AnnotationResourceIntent]
+			ledger := live.GetAnnotations()[apply.AnnotationResourceIntent]
 			annotations := live.GetAnnotations()
 			if format == "legacy_immutable" {
 				var old corev1.Secret
@@ -310,7 +293,7 @@ spec:
 				if err := cli.Create(ctx, legacy); err != nil {
 					t.Fatal(err)
 				}
-				annotations[k8s.AnnotationResourceIntent] = legacy.Name
+				annotations[apply.AnnotationResourceIntent] = legacy.Name
 				if err := cli.Delete(ctx, &old); err != nil {
 					t.Fatal(err)
 				}
@@ -343,7 +326,7 @@ spec:
 			if found && rules != nil && !reflect.DeepEqual(rules, []any{}) {
 				t.Fatal("previously declared RBAC rule survived adoption")
 			}
-			if ledger == "" || actual.GetAnnotations()[k8s.AnnotationResourceIntent] != ledger || actual.GetAnnotations()["external-note"] != "preserve" || actual.GetAnnotations()[v1.AnnotationConfigurationOwnerUID] != string(f.owner.UID) || result.inventory == nil || result.inventory.ResourceUID != live.GetUID() {
+			if ledger == "" || actual.GetAnnotations()[apply.AnnotationResourceIntent] != ledger || actual.GetAnnotations()["external-note"] != "preserve" || actual.GetAnnotations()[v1.AnnotationConfigurationOwnerUID] != string(f.owner.UID) || result.inventory == nil || result.inventory.ResourceUID != live.GetUID() {
 				t.Fatal("adoption did not preserve history and restore identity")
 			}
 		})
@@ -549,7 +532,7 @@ spec:
 			t.Fatal(err)
 		}
 		f.live.Object["data"] = map[string]any{"setting": "old", "legacy": "preserve"}
-		f.live.SetLabels(map[string]string{v1.LabelApp: f.owner.Name, "legacy-only": "preserve", k8s.LabelResourceIntentGCFence: "prior-fence"})
+		f.live.SetLabels(map[string]string{v1.LabelApp: f.owner.Name, "legacy-only": "preserve", apply.LabelResourceIntentGCFence: "prior-fence"})
 		f.live.SetAnnotations(map[string]string{v1.LabelConfigurations: f.config.Name, v1.AnnotationConfigurationOwnerUID: "deleted-owner-uid"})
 		f.live.SetOwnerReferences([]metav1.OwnerReference{
 			{APIVersion: v1.GroupVersion.String(), Kind: "MiddlewareOperator", Name: f.owner.Name, UID: "deleted-owner-uid", Controller: new(true)},
@@ -620,7 +603,7 @@ spec:
 				t.Fatal("unsafe or incomplete adoption unexpectedly succeeded")
 			}
 			after := get(t, f)
-			if after.GetAnnotations()[k8s.AnnotationResourceIntent] != "" || after.GetAnnotations()[v1.AnnotationConfigurationOwnerUID] == string(f.owner.UID) {
+			if after.GetAnnotations()[apply.AnnotationResourceIntent] != "" || after.GetAnnotations()[v1.AnnotationConfigurationOwnerUID] == string(f.owner.UID) {
 				t.Fatal("failed adoption published a record pointer or owner markers")
 			}
 			if scenario == "record_failure" || scenario == "owner_paused" || scenario == "claimant_appears" {
@@ -638,7 +621,7 @@ spec:
 				}
 				return
 			}
-			if len(records.Items) != 1 || records.Items[0].Annotations[k8s.AnnotationResourceIntentOperation] == "" || !metav1.IsControlledBy(&records.Items[0], f.owner) {
+			if len(records.Items) != 1 || records.Items[0].Annotations[apply.AnnotationResourceIntentOperation] == "" || !metav1.IsControlledBy(&records.Items[0], f.owner) {
 				t.Fatal("failed adoption did not retain exactly one identifiable, unconfirmed attempt")
 			}
 			if scenario == "owner_paused" {
@@ -651,7 +634,7 @@ spec:
 					t.Fatalf("eligible adoption could not resume the pending operation: %v", err)
 				}
 				current := get(t, f)
-				if current.GetAnnotations()[k8s.AnnotationResourceIntent] != records.Items[0].Name || current.GetAnnotations()[v1.AnnotationConfigurationOwnerUID] != string(f.owner.UID) {
+				if current.GetAnnotations()[apply.AnnotationResourceIntent] != records.Items[0].Name || current.GetAnnotations()[v1.AnnotationConfigurationOwnerUID] != string(f.owner.UID) {
 					t.Fatal("resumed adoption did not publish the same ledger and new owner")
 				}
 			}
@@ -675,6 +658,7 @@ spec:
 }
 
 func testStatefulSetFirstPublish(t *testing.T, ctx context.Context, cli client.Client, writes *atomic.Int64) {
+	t.Helper()
 	const template = `apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -762,10 +746,10 @@ spec:
 			if claim.Name != "data" || claim.Spec.Resources.Requests.Storage().String() != "5Gi" || claim.Spec.VolumeMode == nil || *claim.Spec.VolumeMode != corev1.PersistentVolumeFilesystem {
 				t.Fatalf("expected data/5Gi with the server-defaulted Filesystem mode, got %+v", claim)
 			}
-			if live.Annotations[k8s.AnnotationResourceIntent] == "" {
+			if live.Annotations[apply.AnnotationResourceIntent] == "" {
 				t.Fatal("no persisted field history")
 			}
-			key := client.ObjectKey{Namespace: ns.Name, Name: live.Annotations[k8s.AnnotationResourceIntent]}
+			key := client.ObjectKey{Namespace: ns.Name, Name: live.Annotations[apply.AnnotationResourceIntent]}
 			var history corev1.Secret
 			if err := cli.Get(ctx, key, &history); err != nil {
 				t.Fatal(err)

@@ -30,10 +30,21 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
+
+func operatorScheme(ctx context.Context, cli client.Client) (*runtime.Scheme, error) {
+	if scheme, err := ctxkeys.SchemeFrom(ctx); err == nil && scheme != nil {
+		return scheme, nil
+	}
+	if cli != nil && cli.Scheme() != nil {
+		return cli.Scheme(), nil
+	}
+	return nil, fmt.Errorf("get scheme from context: missing scheme")
+}
 
 // Step4: MiddlewareOperator RBAC generation
 // handleRBAC handles RBAC resources
@@ -51,11 +62,6 @@ func handleRBAC(ctx context.Context, cli client.Client, act consts.HandleAction,
 			} else {
 				log.FromContext(ctx).Info("rbac finished", "action", act)
 				conditionApplyRBAC.Success(ctx, m.Generation)
-			}
-			errUpdateStatus := k8s.UpdateMiddlewareOperatorStatus(ctx, cli, m)
-			if errUpdateStatus != nil {
-				err = errUpdateStatus
-				log.FromContext(ctx).Error(err, "update middleware operator status error")
 			}
 		}
 	}()
@@ -105,7 +111,9 @@ func handleRBAC(ctx context.Context, cli client.Client, act consts.HandleAction,
 			errs = append(errs, fmt.Sprintf("%s role binding error: %v", act, err))
 		}
 	}
-	// }
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, ";"))
+	}
 	return nil
 }
 
@@ -118,9 +126,9 @@ func handleServiceAccount(ctx context.Context, cli client.Client, permission v1.
 	sa.Labels = m.Labels
 	switch action {
 	case consts.HandleActionPublish:
-		scheme, schemeErr := ctxkeys.SchemeFrom(ctx)
+		scheme, schemeErr := operatorScheme(ctx, cli)
 		if schemeErr != nil {
-			return fmt.Errorf("get scheme from context: %w", schemeErr)
+			return schemeErr
 		}
 		err := ctrl.SetControllerReference(m, sa, scheme)
 		if err != nil {
@@ -131,9 +139,9 @@ func handleServiceAccount(ctx context.Context, cli client.Client, permission v1.
 			return err
 		}
 	case consts.HandleActionUpdate:
-		scheme, schemeErr := ctxkeys.SchemeFrom(ctx)
+		scheme, schemeErr := operatorScheme(ctx, cli)
 		if schemeErr != nil {
-			return fmt.Errorf("get scheme from context: %w", schemeErr)
+			return schemeErr
 		}
 		err := ctrl.SetControllerReference(m, sa, scheme)
 		if err != nil {
@@ -183,27 +191,31 @@ func handleRole(ctx context.Context, cli client.Client, permission v1.Permission
 		role.Namespace = m.Namespace
 		role.Rules = permission.Rules
 		role.Labels = m.Labels
-		scheme, schemeErr := ctxkeys.SchemeFrom(ctx)
-		if schemeErr != nil {
-			return fmt.Errorf("get scheme from context: %w", schemeErr)
-		}
-		err := ctrl.SetControllerReference(m, role, scheme)
-		if err != nil {
-			return fmt.Errorf("set controller reference error: %w", err)
-		}
 		switch action {
 		case consts.HandleActionPublish:
-			err = k8s.CreateRole(ctx, cli, role)
-			if err != nil {
+			scheme, schemeErr := operatorScheme(ctx, cli)
+			if schemeErr != nil {
+				return schemeErr
+			}
+			if err := ctrl.SetControllerReference(m, role, scheme); err != nil {
+				return fmt.Errorf("set controller reference error: %w", err)
+			}
+			if err := k8s.CreateRole(ctx, cli, role); err != nil {
 				return err
 			}
 		case consts.HandleActionUpdate:
-			err = k8s.CreateOrUpdateRole(ctx, cli, role)
-			if err != nil {
+			scheme, schemeErr := operatorScheme(ctx, cli)
+			if schemeErr != nil {
+				return schemeErr
+			}
+			if err := ctrl.SetControllerReference(m, role, scheme); err != nil {
+				return fmt.Errorf("set controller reference error: %w", err)
+			}
+			if err := k8s.CreateOrUpdateRole(ctx, cli, role); err != nil {
 				return err
 			}
 		case consts.HandleActionDelete:
-			err = k8s.DeleteRole(ctx, cli, role.Name, role.Namespace)
+			err := k8s.DeleteRole(ctx, cli, role.Name, role.Namespace)
 			if err != nil && !apiErrors.IsNotFound(err) {
 				return err
 			}
@@ -262,18 +274,16 @@ func handleRoleBinding(ctx context.Context, cli client.Client, permission v1.Per
 			Name:     permission.ServiceAccountName,
 		}
 		rb.Labels = m.Labels
-		scheme, schemeErr := ctxkeys.SchemeFrom(ctx)
-		if schemeErr != nil {
-			return fmt.Errorf("get scheme from context: %w", schemeErr)
-		}
-		err := ctrl.SetControllerReference(m, rb, scheme)
-		if err != nil {
-			return fmt.Errorf("set controller reference error: %w", err)
-		}
 		switch action {
 		case consts.HandleActionPublish:
-			err = k8s.CreateRoleBinding(ctx, cli, rb)
-			if err != nil {
+			scheme, schemeErr := operatorScheme(ctx, cli)
+			if schemeErr != nil {
+				return schemeErr
+			}
+			if err := ctrl.SetControllerReference(m, rb, scheme); err != nil {
+				return fmt.Errorf("set controller reference error: %w", err)
+			}
+			if err := k8s.CreateRoleBinding(ctx, cli, rb); err != nil {
 				return err
 			}
 		case consts.HandleActionDelete:
@@ -282,8 +292,14 @@ func handleRoleBinding(ctx context.Context, cli client.Client, permission v1.Per
 				return err
 			}
 		case consts.HandleActionUpdate:
-			err := k8s.CreateOrUpdateRoleBinding(ctx, cli, rb)
-			if err != nil {
+			scheme, schemeErr := operatorScheme(ctx, cli)
+			if schemeErr != nil {
+				return schemeErr
+			}
+			if err := ctrl.SetControllerReference(m, rb, scheme); err != nil {
+				return fmt.Errorf("set controller reference error: %w", err)
+			}
+			if err := k8s.CreateOrUpdateRoleBinding(ctx, cli, rb); err != nil {
 				return err
 			}
 		}

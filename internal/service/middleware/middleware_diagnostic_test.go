@@ -26,8 +26,11 @@ import (
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/customresource"
+	"github.com/harmonycloud/opensaola/internal/service/middlewarebaseline"
 	"github.com/harmonycloud/opensaola/internal/service/middlewareconfiguration"
 	"github.com/harmonycloud/opensaola/pkg/tools/ctxkeys"
+	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -265,5 +268,123 @@ func TestRenderedMiddlewarePreservesInt64InResourceAndConfiguration(t *testing.T
 	}
 	if got := configs[1].Spec.Template; got != "empty" {
 		t.Fatalf("second configuration: %s", got)
+	}
+}
+
+func TestRenderMiddlewareWithBaseline_PreservesExternalTemplatedAnnotations(t *testing.T) {
+	middlewarebaseline.BaselineCache.Clear()
+	t.Cleanup(middlewarebaseline.BaselineCache.Clear)
+
+	scheme := runtime.NewScheme()
+	if err := v1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	pkgLabels := map[string]string{v1.LabelPackageName: "meta-pkg"}
+	baseline := &v1.MiddlewareBaseline{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "meta-base",
+			Labels:      map[string]string{v1.LabelPackageName: "meta-pkg", "instance": "{{ .Globe.Name }}"},
+			Annotations: map[string]string{"app": "{{ .Globe.Name }}", "mode": "{{ .Globe.Namespace }}"},
+		},
+		Spec: v1.MiddlewareBaselineSpec{
+			GVK:        v1.GVK{Group: "example.test", Version: "v1", Kind: "Demo"},
+			Parameters: runtime.RawExtension{Raw: []byte(`{"ok":true}`)},
+		},
+	}
+	const lastApplied = `{"note":"{{ .invalid | unknownFunc }}"}`
+	const argoSync = `{{ .raw }}`
+	mid := &v1.Middleware{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "demo",
+			Namespace: "prod",
+			Labels:    pkgLabels,
+			Annotations: map[string]string{
+				"kubectl.kubernetes.io/last-applied-configuration": lastApplied,
+				"argocd.argoproj.io/sync-options":                  argoSync,
+			},
+		},
+		Spec: v1.MiddlewareSpec{
+			Baseline:   "meta-base",
+			Parameters: runtime.RawExtension{Raw: []byte(`{}`)},
+		},
+	}
+
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(baseline).Build()
+	if err := renderMiddlewareWithBaseline(t.Context(), cli, mid); err != nil {
+		t.Fatalf("renderMiddlewareWithBaseline() error = %v", err)
+	}
+	if got := mid.Labels["instance"]; got != "demo" {
+		t.Fatalf("expected rendered baseline label 'demo', got %q", got)
+	}
+	if got := mid.Annotations["app"]; got != "demo" {
+		t.Fatalf("expected rendered baseline annotation 'demo', got %q", got)
+	}
+	if got := mid.Annotations["mode"]; got != "prod" {
+		t.Fatalf("expected rendered baseline annotation 'prod', got %q", got)
+	}
+	if got := mid.Annotations["kubectl.kubernetes.io/last-applied-configuration"]; got != lastApplied {
+		t.Fatalf("expected last-applied annotation preserved verbatim, got %q", got)
+	}
+	if got := mid.Annotations["argocd.argoproj.io/sync-options"]; got != argoSync {
+		t.Fatalf("expected user annotation preserved verbatim, got %q", got)
+	}
+}
+
+func TestHandleResource_DoesNotMutateCallerInput(t *testing.T) {
+	middlewarebaseline.BaselineCache.Clear()
+	t.Cleanup(middlewarebaseline.BaselineCache.Clear)
+
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{v1.AddToScheme, appsv1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseline := &v1.MiddlewareBaseline{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "immut-base",
+			Labels:      map[string]string{v1.LabelPackageName: "immut-pkg", "baseline-label": "{{ .Globe.Name }}"},
+			Annotations: map[string]string{"baseline-ann": "{{ .Globe.Namespace }}"},
+		},
+		Spec: v1.MiddlewareBaselineSpec{
+			GVK:        v1.GVK{Group: "apps", Version: "v1", Kind: "Deployment"},
+			Parameters: runtime.RawExtension{Raw: []byte(`{"baselineOnly":"x"}`)},
+		},
+	}
+	const rawParams = `{"custom":1}`
+	mid := &v1.Middleware{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "demo-immut",
+			Namespace:   "default",
+			Generation:  1,
+			Labels:      map[string]string{v1.LabelPackageName: "immut-pkg"},
+			Annotations: map[string]string{"user-ann": "keep"},
+		},
+		Spec: v1.MiddlewareSpec{
+			Baseline:   "immut-base",
+			Parameters: runtime.RawExtension{Raw: []byte(rawParams)},
+		},
+		Status: v1.MiddlewareStatus{
+			Conditions: []metav1.Condition{{Type: v1.CondTypeChecked, Status: metav1.ConditionTrue, ObservedGeneration: 1}},
+		},
+	}
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(baseline, mid).WithStatusSubresource(mid).Build()
+	ctx := ctxkeys.WithScheme(t.Context(), scheme)
+
+	// buildCustomResource will fail after TemplateParseWithBaseline/extra resources because of missing Template/discovery, which still verifies caller isolation & status propagation.
+	_ = HandleResource(ctx, cli, consts.HandleActionPublish, mid)
+
+	if _, leaked := mid.Labels["baseline-label"]; leaked {
+		t.Fatalf("caller mid.Labels was mutated: %v", mid.Labels)
+	}
+	if _, leaked := mid.Annotations["baseline-ann"]; leaked || mid.Annotations["user-ann"] != "keep" {
+		t.Fatalf("caller mid.Annotations was mutated: %v", mid.Annotations)
+	}
+	if string(mid.Spec.Parameters.Raw) != rawParams {
+		t.Fatalf("caller mid.Spec.Parameters mutated: got %q, want %q", string(mid.Spec.Parameters.Raw), rawParams)
+	}
+	cond := meta.FindStatusCondition(mid.Status.Conditions, v1.CondTypeTemplateParseWithBaseline)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("expected TemplateParseWithBaseline=True synced back to caller Status, got %#v", cond)
 	}
 }

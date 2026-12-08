@@ -1,0 +1,46 @@
+{
+  "apiVersion": "middleware.cn/v1",
+  "kind": "Middleware",
+  "metadata": {
+    "name": "db-redis",
+    "namespace": "lifecycle"
+  },
+  "spec": {
+    "baseline": "redis-sentinel",
+    "necessary": {
+      "repository": "harbor.middleware.com/middleware",
+      "version": "7.2.4",
+      "password": "LifecycleOnly42",
+      "resource": {
+        "redis": {
+          "requests": {
+            "cpu": "100m",
+            "memory": "128Mi"
+          },
+          "limits": {
+            "cpu": "1",
+            "memory": "512Mi"
+          },
+          "replicas": 2,
+          "volume": {
+            "size": "1Gi",
+            "storageClass": "standard"
+          }
+        },
+        "sentinel": {
+          "limits": {
+            "cpu": "200m",
+            "memory": "128Mi"
+          },
+          "requests": {
+            "cpu": "100m",
+            "memory": "64Mi"
+          },
+          "replicas": 3,
+          "deployMethod": "deployment"
+        }
+      },
+      "sentinelAuth": false
+    }
+  }
+}

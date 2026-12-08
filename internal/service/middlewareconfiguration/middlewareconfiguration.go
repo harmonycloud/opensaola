@@ -22,10 +22,8 @@ import (
 
 	"github.com/harmonycloud/opensaola/internal/cache"
 	"github.com/harmonycloud/opensaola/internal/service/packages"
-	"k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/harmonycloud/opensaola/internal/k8s"
-	"k8s.io/apimachinery/pkg/labels"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
@@ -59,44 +57,20 @@ func Check(ctx context.Context, cli client.Client, m *v1.MiddlewareConfiguration
 var ConfigCache = cache.New[string, v1.MiddlewareConfiguration](0)
 
 func Get(ctx context.Context, cli client.Client, name, pkgName string) (v1.MiddlewareConfiguration, error) {
-	key := fmt.Sprintf("%s/%s", pkgName, name)
-
-	configuration, err := k8s.GetMiddlewareConfiguration(ctx, cli, name)
-	if err != nil && !errors.IsNotFound(err) {
-		return v1.MiddlewareConfiguration{}, err
-	}
-	if configuration != nil && configuration.GetLabels()[v1.LabelPackageName] == pkgName {
-		ConfigCache.Set(key, *configuration)
-		return *configuration, nil
-	}
-
-	cached, ok := ConfigCache.Get(key)
-	if ok {
-		return cached, nil
-	} else {
-		var configurations map[string]*v1.MiddlewareConfiguration
-		configurations, err = packages.GetConfigurations(ctx, cli, pkgName)
-		if err != nil {
-			return v1.MiddlewareConfiguration{}, err
-		}
-		if configuration, ok = configurations[name]; ok {
-			var metadata *packages.Metadata
-			metadata, err = packages.GetMetadata(ctx, cli, pkgName)
+	return packages.CachedLoader[v1.MiddlewareConfiguration, *v1.MiddlewareConfiguration]{
+		Cache:      ConfigCache,
+		GetCluster: k8s.GetMiddlewareConfiguration,
+		FindInPackage: func(ctx context.Context, cli client.Client, p, n string) (*v1.MiddlewareConfiguration, error) {
+			configs, err := packages.GetConfigurations(ctx, cli, p)
 			if err != nil {
-				return v1.MiddlewareConfiguration{}, err
+				return nil, err
 			}
-			lbs := make(labels.Set)
-			lbs[v1.LabelComponent] = metadata.Name
-			lbs[v1.LabelPackageVersion] = metadata.Version
-			lbs[v1.LabelPackageName] = pkgName
-			configuration.Labels = lbs
-			ConfigCache.Set(key, *configuration)
-			return *configuration, nil
-		}
-	}
-
-	return v1.MiddlewareConfiguration{}, fmt.Errorf("configuration %s not found", name)
-
+			return configs[n], nil
+		},
+		NotFoundError: func(n, _ string) error {
+			return fmt.Errorf("configuration %s not found", n)
+		},
+	}.Get(ctx, cli, name, pkgName)
 }
 
 func GetTemplateParsedMiddlewareConfigurations(ctx context.Context, cli client.Client, act consts.HandleAction, quoter tools.Quoter) ([]*v1.MiddlewareConfiguration, error) {
@@ -114,7 +88,11 @@ func GetTemplateParsedMiddlewareConfigurations(ctx context.Context, cli client.C
 			return nil, fmt.Errorf("get configuration %s error: %w", cfg.Name, err)
 		}
 
-		template, err := renderConfiguration(ctx, cfg, *baseValues, &mc)
+		values, err := copyConfigurationRenderInputs(baseValues)
+		if err != nil {
+			return nil, fmt.Errorf("copy template values for configuration %s: %w", cfg.Name, err)
+		}
+		template, err := renderConfiguration(ctx, cfg, *values, &mc)
 		if err != nil {
 			return nil, fmt.Errorf("failed to handle template: %s %w", cfg.Name, err)
 		}

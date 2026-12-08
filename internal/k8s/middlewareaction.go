@@ -108,8 +108,8 @@ func UpdateMiddlewareActionStatus(ctx context.Context, cli client.Client, m *v1.
 		}
 		var now v1.MiddlewareAction
 		reader := client.Reader(cli)
-		if statusAPIReader != nil {
-			reader = statusAPIReader
+		if r := getStatusAPIReader(); r != nil {
+			reader = r
 		}
 		if readErr := reader.Get(ctx, client.ObjectKeyFromObject(m), &now); readErr != nil {
 			return readErr

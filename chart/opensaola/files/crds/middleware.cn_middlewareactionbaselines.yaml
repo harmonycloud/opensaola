@@ -64,8 +64,12 @@ spec:
                 type: string
               baselineType:
                 description: |-
-                  BaselineType indicates whether this baseline is a pre-action or normal action.
-                  Valid values: PreAction, NormalAction.
+                  BaselineType indicates whether this baseline is a pre-action, normal action, or operational action.
+                  Valid values: PreAction, NormalAction, OpsAction.
+                enum:
+                - PreAction
+                - NormalAction
+                - OpsAction
                 type: string
               necessary:
                 description: Necessary holds required default parameters for this
@@ -122,6 +126,7 @@ spec:
                     name:
                       description: Name is the unique name identifying this step within
                         the action.
+                      minLength: 1
                       type: string
                     output:
                       description: Output defines how the step's output is handled
@@ -134,11 +139,20 @@ spec:
                         type:
                           description: Type is the format type of the output (e.g.,
                             for serialization or display).
+                          enum:
+                          - json
+                          - yaml
+                          - string
+                          - text
                           type: string
                       type: object
                     type:
                       description: Type is the optional step type classifier for conditional
                         logic.
+                      enum:
+                      - KubectlGet
+                      - KubectlExec
+                      - KubectlEdit
                       type: string
                   required:
                   - name
@@ -220,10 +234,15 @@ spec:
               observedGeneration:
                 description: The generation observed by the deployment controller.
                 format: int64
+                minimum: 0
                 type: integer
               state:
                 description: 'State is the high-level state of the baseline. Valid
                   values: Available, Unavailable, Updating.'
+                enum:
+                - Available
+                - Unavailable
+                - Updating
                 type: string
             type: object
         type: object

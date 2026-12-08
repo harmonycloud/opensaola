@@ -13,7 +13,7 @@
 | v1.4.0，82487f4 | 检查历史 Configuration 的逻辑来源、owner 和目标身份后接管 | ownerReference、同名 MCF 的逻辑来源解决对象生命周期归属。取得对象写权限不等于取得所有字段的删除权 |
 | 本地 dev 候选 | 对当前声明纠偏，为 opaque 命名列表补逐项合并，加入删除验收、历史确认与独立重建 | Kafka 原包实测能够挂载及卸载。专项审查又复现 10 个反例，涵盖误删、假成功、假冲突与重试。候选的这些结果不应倒推为所有正式版都存在同样问题 |
 
-追溯入口：[包输入合成](../pkg/tools/json.go)、[共享写入入口](../internal/k8s/managed_resource.go)、[暂停与采纳](../internal/service/middleware/reconcile_adoption.go)、[Configuration 接管](../internal/k8s/configuration_adoption.go)。CLI 历史中的 77dd0c9、4750973 分别记录迁移尝试与移除，正式版没有要求客户执行这套流程。
+追溯入口：[包输入合成](../pkg/tools/json.go)、[共享写入入口](../internal/apply/managed_resource.go)、[暂停与采纳](../internal/service/middleware/reconcile_adoption.go)、[Configuration 接管](../internal/apply/configuration_adoption.go)。CLI 历史中的 77dd0c9、4750973 分别记录迁移尝试与移除，正式版没有要求客户执行这套流程。
 
 ## 二、哪些入口必须分清
 

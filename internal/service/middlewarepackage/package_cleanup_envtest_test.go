@@ -21,7 +21,6 @@ package middlewarepackage
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -30,38 +29,22 @@ import (
 	"github.com/harmonycloud/opensaola/internal/service/packages"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
 func TestUninstallRejectedArchiveAPI(t *testing.T) {
-	env := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("..", "..", "..", "config", "crd", "bases")}, ErrorIfCRDPathMissing: true}
-	cfg, err := env.Start()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
-			t.Error(err)
-		}
-	})
-	cfg.QPS, cfg.Burst = 200, 400
-	s := runtime.NewScheme()
-	if err := corev1.AddToScheme(s); err != nil {
-		t.Fatal(err)
-	}
-	if err := v1.AddToScheme(s); err != nil {
-		t.Fatal(err)
-	}
-	cli, err := client.NewWithWatch(cfg, client.Options{Scheme: s})
+	shared := getSharedPackageEnv(t)
+	cli, err := client.NewWithWatch(shared.Config, client.Options{Scheme: shared.Scheme})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ns := packages.DataNamespace
 	packages.SetDataNamespace("default")
-	t.Cleanup(func() { packages.SetDataNamespace(ns) })
+	t.Cleanup(func() {
+		cleanupPackageEnvtestArtifacts(t, cli)
+		packages.SetDataNamespace(ns)
+	})
 	ctx := t.Context()
 	f := &packageSwitchFixture{t: t, cli: cli, component: "rejected", previous: "rejected-v1", candidate: "rejected-v2", shared: "shared"}
 	original := &v1.MiddlewareConfiguration{ObjectMeta: metav1.ObjectMeta{Name: f.shared}, Spec: v1.MiddlewareConfigurationSpec{Template: "v1"}}

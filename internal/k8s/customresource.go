@@ -20,11 +20,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 
 	"github.com/harmonycloud/opensaola/internal/k8s/kubeclient"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -62,7 +62,7 @@ func CreateCustomResource(ctx context.Context, cli client.Client, cr *unstructur
 
 // DeleteCustomResource deletes a CustomResource.
 func DeleteCustomResource(ctx context.Context, cli client.Client, cr *unstructured.Unstructured) error {
-	return cli.Delete(ctx, cr)
+	return cli.Delete(ctx, cr, client.PropagationPolicy(metav1.DeletePropagationBackground))
 }
 
 // GetCustomResource retrieves a CustomResource.
@@ -97,29 +97,6 @@ func ListCustomResources(ctx context.Context, cli client.Client, namespace strin
 	return results, nil
 }
 
-// isImmutableResource checks whether a resource is immutable.
-func isImmutableResource(obj *unstructured.Unstructured) bool {
-	gvk := obj.GroupVersionKind()
-
-	// Define the list of immutable resource types
-	immutableResources := map[string][]string{
-		"batch/v1":      {"Job"},
-		"batch/v1beta1": {"CronJob"}, // Some versions of CronJob also have immutable fields
-		// Add more immutable resource types as needed
-	}
-
-	groupVersion := gvk.GroupVersion().String()
-	if kinds, exists := immutableResources[groupVersion]; exists {
-		for _, kind := range kinds {
-			if gvk.Kind == kind {
-				return true
-			}
-		}
-	}
-
-	return false
-}
-
 func IsNamespaced(obj *unstructured.Unstructured) (bool, error) {
 	// Get the GroupVersionKind of the resource
 	gvk := obj.GroupVersionKind()
@@ -142,58 +119,4 @@ func IsNamespaced(obj *unstructured.Unstructured) (bool, error) {
 	}
 
 	return false, fmt.Errorf("%w: kind %s not found in %s", ErrGroupVersionNotFound, gvk.Kind, gvk.GroupVersion().String())
-}
-
-// ValidateActionMetadata protects history both on its business target and
-// when a one-off Action explicitly addresses the history Secret as its target.
-func ValidateActionMetadata(live, after *unstructured.Unstructured) error {
-	for _, obj := range []*unstructured.Unstructured{live, after} {
-		if obj != nil && obj.GetAPIVersion() == "v1" && obj.GetKind() == "Secret" {
-			labels := obj.GetLabels()
-			_, record := labels[intentRecordLabel]
-			_, ledger := labels[labelIntentLedger]
-			if record || ledger {
-				return managedWriteBlocked("action cannot edit resource history Secrets")
-			}
-		}
-	}
-	if live == nil {
-		live = &unstructured.Unstructured{}
-	}
-	for _, key := range []string{AnnotationResourceIntent, AnnotationResourceIntentOperation} {
-		before, had := live.GetAnnotations()[key]
-		next, has := after.GetAnnotations()[key]
-		if had != has || before != next {
-			return managedWriteBlocked("action edit cannot change field-management annotations")
-		}
-	}
-	before, had := live.GetLabels()[LabelResourceIntentGCFence]
-	next, has := after.GetLabels()[LabelResourceIntentGCFence]
-	if had != has || before != next || !reflect.DeepEqual(live.GetManagedFields(), after.GetManagedFields()) {
-		return managedWriteBlocked("action edit cannot change field-management metadata")
-	}
-	return nil
-}
-
-// PatchActionResource sends only the difference produced by a one-off action.
-// UID and resourceVersion tests fence edits to stale or replaced objects.
-func PatchActionResource(ctx context.Context, cli client.Client, live, after *unstructured.Unstructured) error {
-	if isImmutableResource(live) {
-		return nil
-	}
-	if live.GetUID() == "" || live.GetResourceVersion() == "" || live.GetUID() != after.GetUID() || live.GetResourceVersion() != after.GetResourceVersion() ||
-		live.GroupVersionKind() != after.GroupVersionKind() || client.ObjectKeyFromObject(live) != client.ObjectKeyFromObject(after) {
-		return managedWriteBlocked("action edit requires the original target identity and resourceVersion")
-	}
-	if err := ValidateActionMetadata(live, after); err != nil {
-		return err
-	}
-	if reflect.DeepEqual(live.Object, after.Object) {
-		return nil
-	}
-	patch, err := intentPatch(live, after)
-	if err != nil {
-		return err
-	}
-	return cli.Patch(ctx, after, patch, client.FieldOwner("opensaola-action"))
 }

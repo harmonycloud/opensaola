@@ -11,7 +11,7 @@ This runbook explains how to temporarily suspend child-resource writes for a Mid
 - It does not adopt changes to CR metadata, Configuration resources, PreActions, or MiddlewareOperator resources. Update their desired configuration separately.
 - The actual pause-start spec and previous overrides are stored in an immutable Secret in the MID namespace, using the existing fast zstd codec (JSON when compression is not smaller). `.status.reconcilePause` contains only the `snapshotSecret` reference, target identity, hashes and timestamps; it does not duplicate the payload or depend on process memory.
 - No application snapshot size ceiling is imposed; Kubernetes validates the stored Secret and resource sizes. Pause captures the actual spec with GET. Resume compares that observation with the current actual spec. Unchanged defaults, nulls and pre-existing drift are not adopted. Associative lists use API schema keys, sets use membership, and schema-declared atomic values are handled as a whole.
-- If the primary CR is deleted/recreated, or its GVK, name, or namespace changes, recovery fails closed rather than applying a patch to a different object.
+- During a change of API version within one CRD, `merge` checks the primary resource UID, owner and recorded field topology. Compatible snapshots and adopted changes carry forward under `None` conversion. A replacement object, incompatible fields, or an unverified conversion webhook stops recovery and preserves the snapshot.
 
 ## MID: pause, modify, and merge
 
@@ -56,7 +56,7 @@ kubectl annotate mid <mid-name> -n <namespace> \
   middleware.cn/resume-policy=merge --overwrite
 ```
 
-The controller compares the actual spec captured at pause start with the actual spec before resume. It applies only the additions, modifications and deletions from that interval to current rendered desired state, then persists `spec.reconcileOverrides`. At observed changed paths the current CR value wins; unrelated MID desired inputs remain. Subsequent explicit MID/Baseline changes still take precedence under the existing override rules.
+The controller compares the actual spec captured at pause start with the actual spec before resume. It applies only the additions, modifications and deletions from that interval to current rendered desired state, then persists adopted differences in a Secret and mirrors them to `spec.reconcileOverrides` for v1.4.0 readers. At observed changed paths the current CR value wins; unrelated MID desired inputs remain. Subsequent explicit MID/Baseline changes still take precedence under the existing override rules.
 
 Before writing, the actual spec is checked again. A further change triggers recomputation. The snapshot Secret retains `previousOverrides` from before the pause so a retry cannot retain a reverted intermediate adoption.
 
@@ -67,12 +67,23 @@ kubectl get mid <mid-name> -n <namespace> -o json | jq '{
   suspend: .metadata.annotations["middleware.cn/suspend-reconcile"],
   resumePolicy: .metadata.annotations["middleware.cn/resume-policy"],
   reconcilePause: .status.reconcilePause,
+  overridesSecret: .status.reconcileOverridesSecret,
   conditions: [.status.conditions[] | select(.type == "ReconcilePaused" or .type == "ReconcileAdoption")],
   reconcileOverrides: .spec.reconcileOverrides
 }'
 ```
 
-A successful resume clears the status reference and both recovery annotations, then deletes the pause Secret. Failed deletion or interrupted cleanup is retried by the existing collector (a 10-minute scan and 30-minute minimum age by default). Active pause references never expire. Deleting the MID also garbage-collects its Secrets through controller ownerReferences. Missing, foreign or corrupt Secrets keep merge protection active and never trigger a new baseline capture during resume. `spec.reconcileOverrides` may remain; it preserves adopted changes from the pause until an explicit desired-state change at the same path supersedes them.
+A successful resume clears the one-shot pause reference and both recovery annotations, then deletes the pause Secret. After a failed deletion or interrupted cleanup, the collector retries (a 10-minute scan and a 30-minute minimum age by default). An active pause retains its snapshot throughout the session. When the MID is deleted, Kubernetes garbage-collects its Secrets through controller ownerReferences. A missing, foreign or corrupt pause snapshot blocks `merge` until the original snapshot is recovered.
+
+When a merge produces a persistent difference, the controller stores the record in a separate Secret and mirrors it to `spec.reconcileOverrides` for older controllers. The record's `baseSpec` is the complete primary resource `.spec` rendered before applying the adopted changes. For a Deployment this includes the Pod template. The `specPatch` field holds the JSON Merge Patch relative to that `baseSpec`. Adopted values apply to the primary resource. The MID's `.spec.parameters` holds the user's declarations.
+
+Later renders match list members by the keys declared in the API schema. If a pause changes the CPU request of `main` from `100m` to `500m`, a baseline that adds a `metrics` container retains `500m` for `main`. A subsequent baseline or MID change to `800m` on the same field takes precedence. Sets use member values as identities. Atomic lists are compared as a whole.
+
+### Upgrading an existing v1.4.0 instance
+
+Install the matching MID CRD first. On its first reconcile the controller copies the complete legacy override into an immutable Secret in the MID namespace. After reading it back and verifying it, the controller publishes its name in `status.reconcileOverridesSecret`. An instance without an override needs no migration. A pause in progress retains its original `status.reconcilePause.snapshotSecret`, target UID and checksum.
+
+The record referenced by `status.reconcileOverridesSecret` survives a successful resume. If a subsequent spec replacement omits the compatibility field, the controller restores it from this record. Adoption and withdrawal update the mirror. During withdrawal an empty record remains authoritative until the mirror is cleared. A missing, invalid or foreign active Secret blocks normal publication for this MID and produces a `ReconcileOverridesUnavailable` event. Recover the named record for the same MID from backup. Kubernetes owner garbage collection removes the Secrets when the MID is deleted. The platform collector reclaims superseded records.
 
 ## MID: intentionally discard changes from the pause
 

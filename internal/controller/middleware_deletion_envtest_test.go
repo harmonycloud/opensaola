@@ -22,7 +22,7 @@ import (
 	"encoding/json"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
@@ -138,7 +138,7 @@ var _ = Describe("Owned field deletion status", func() {
 		Expect(k8sClient.Get(ctx, key, primary)).To(Succeed())
 		Expect(primary.Spec).To(Equal(before.Spec))
 		Expect(primary.ResourceVersion).To(Equal(before.ResourceVersion))
-		Expect(primary.Annotations[k8s.AnnotationResourceIntent]).To(Equal(before.Annotations[k8s.AnnotationResourceIntent]))
+		Expect(primary.Annotations[apply.AnnotationResourceIntent]).To(Equal(before.Annotations[apply.AnnotationResourceIntent]))
 
 		primary.Spec.Template.Spec.Containers[0].Env[0].Value = "sensitive-owned-value"
 		Expect(k8sClient.Update(ctx, primary)).To(Succeed())

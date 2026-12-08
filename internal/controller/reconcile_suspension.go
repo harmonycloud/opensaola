@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 
 	"github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/service/status"
@@ -61,26 +62,15 @@ func hasReconcilePaused(conditions []metav1.Condition) bool {
 	return false
 }
 
-// clearReconcilePaused removes the recovery marker only after a successful
-// desired-state apply. Keeping it on errors guarantees that retries resume
-// reconciliation even when no new generation is produced.
-func clearReconcilePaused(conditions *[]metav1.Condition) bool {
+func removeCondition(conditions *[]metav1.Condition, conditionType string) bool {
 	if conditions == nil {
 		return false
 	}
-	filtered := (*conditions)[:0]
-	removed := false
-	for _, condition := range *conditions {
-		if condition.Type == v1.CondTypeReconcilePaused {
-			removed = true
-			continue
-		}
-		filtered = append(filtered, condition)
-	}
-	if removed {
-		*conditions = filtered
-	}
-	return removed
+	before := len(*conditions)
+	*conditions = slices.DeleteFunc(*conditions, func(c metav1.Condition) bool {
+		return c.Type == conditionType
+	})
+	return len(*conditions) != before
 }
 
 func setReconcileAdoptionCondition(ctx context.Context, conditions *[]metav1.Condition, conditionStatus metav1.ConditionStatus, reason, message string, generation int64) bool {
@@ -99,23 +89,4 @@ func setReconcileAdoptionCondition(ctx context.Context, conditions *[]metav1.Con
 	condition.Reason = reason
 	condition.Message = message
 	return true
-}
-
-func clearReconcileAdoptionCondition(conditions *[]metav1.Condition) bool {
-	if conditions == nil {
-		return false
-	}
-	filtered := (*conditions)[:0]
-	removed := false
-	for _, condition := range *conditions {
-		if condition.Type == v1.CondTypeReconcileAdoption {
-			removed = true
-			continue
-		}
-		filtered = append(filtered, condition)
-	}
-	if removed {
-		*conditions = filtered
-	}
-	return removed
 }

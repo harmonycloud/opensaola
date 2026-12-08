@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	"github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/cache"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -89,6 +90,26 @@ func GetMiddleware(ctx context.Context, cli client.Client, name, namespace strin
 	return m, nil
 }
 
+// GetMiddlewareFresh bypasses the informer cache when an API reader is configured
+// so status synchronization always observes the latest Middleware state and annotations.
+func GetMiddlewareFresh(ctx context.Context, cli client.Client, name, namespace string) (*v1.Middleware, error) {
+	reader := client.Reader(cli)
+	if apiReader := getStatusAPIReader(); apiReader != nil {
+		reader = apiReader
+	}
+	if reader == nil {
+		return nil, fmt.Errorf("middleware reader is nil")
+	}
+	m := new(v1.Middleware)
+	if err := reader.Get(ctx, client.ObjectKey{
+		Name:      name,
+		Namespace: namespace,
+	}, m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 func ListMiddlewares(ctx context.Context, cli client.Client, namespace string, labelsSelector client.MatchingLabels) ([]v1.Middleware, error) {
 	list := new(v1.MiddlewareList)
 	err := cli.List(ctx, list, client.InNamespace(namespace), labelsSelector)
@@ -114,23 +135,30 @@ func UpdateMiddlewareStatus(ctx context.Context, cli client.Client, m *v1.Middle
 			now *v1.Middleware
 			err error
 		)
-		// First attempt: use cache (fast path).
-		// Retry: use APIReader to bypass stale cache and get latest resourceVersion.
-		// (see English comment above)
-		if attempt > 0 && statusAPIReader != nil {
-			now = new(v1.Middleware)
-			if err = statusAPIReader.Get(ctx, client.ObjectKey{Name: m.Name, Namespace: m.Namespace}, now); err != nil {
-				return fmt.Errorf("get middleware error: %w", err)
-			}
-		} else {
+		// Upgrade receipts may have changed in this reconcile before the
+		// informer saw them. Otherwise use the ordinary cached first read.
+		var reader client.Reader
+		if apply.IsMiddlewareUpgradeContext(ctx) {
+			reader = apply.ManagedResourceReader(cli)
+		} else if attempt > 0 {
+			reader = getStatusAPIReader()
+		}
+		if reader == nil {
 			now, err = GetMiddleware(ctx, cli, m.Name, m.Namespace)
-			if err != nil {
-				return fmt.Errorf("get middleware error: %w", err)
-			}
+		} else {
+			now = new(v1.Middleware)
+			err = reader.Get(ctx, client.ObjectKeyFromObject(m), now)
+		}
+		if err != nil {
+			return fmt.Errorf("get middleware error: %w", err)
 		}
 		attempt++
 		if m.UID != "" && m.UID != now.UID {
 			return fmt.Errorf("Middleware %s/%s was replaced before its status update", m.Namespace, m.Name)
+		}
+
+		if err := apply.CheckMiddlewareUpgradeOwner(ctx, now); err != nil {
+			return err
 		}
 
 		// ObservedGeneration must be monotonically increasing: avoid overwriting with a smaller value.
@@ -142,10 +170,10 @@ func UpdateMiddlewareStatus(ctx context.Context, cli client.Client, m *v1.Middle
 
 		desiredStatus := *m.Status.DeepCopy()
 		desiredStatus.CustomResources = now.Status.CustomResources
-		// Pause snapshots are changed only through PatchMiddlewareStatusFields.
-		// A normal controller/service status write may be based on an older
-		// reconcile copy, so always retain the latest durable pause baseline.
+		// The pause and override writers own their references. Ordinary
+		// status updates can be stale even within the same generation.
 		desiredStatus.ReconcilePause = now.Status.ReconcilePause
+		desiredStatus.ReconcileOverridesSecret = now.Status.ReconcileOverridesSecret
 		// Configuration publication owns these fields and updates them between
 		// writes within one generation. A general status write must preserve them.
 		desiredStatus.RenderedConfigurationResources = now.Status.RenderedConfigurationResources
@@ -167,63 +195,6 @@ func UpdateMiddlewareStatus(ctx context.Context, cli client.Client, m *v1.Middle
 	})
 }
 
-// CompleteMiddlewareReconcileResume atomically persists a calculated primary
-// CR override and consumes the pause annotation. It intentionally updates only
-// the controller-owned override and annotations, preserving any concurrent edit
-// to the rest of Middleware spec.
-func CompleteMiddlewareReconcileResume(ctx context.Context, cli client.Client, name, namespace string, generation int64, snapshotHash string, expectedPolicy v1.ReconcileResumePolicy, overrides *v1.ReconcileOverrides) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		now, err := GetMiddleware(ctx, cli, name, namespace)
-		if err != nil {
-			return err
-		}
-		if now.Generation != generation {
-			return fmt.Errorf("middleware generation changed during reconcile resume: got %d, want %d", now.Generation, generation)
-		}
-		if snapshotHash != "" && (now.Status.ReconcilePause == nil || now.Status.ReconcilePause.Hash != snapshotHash) {
-			return fmt.Errorf("middleware reconcile pause snapshot changed during resume")
-		}
-		policy, ok := v1.ReconcileResumePolicyFor(now.GetAnnotations())
-		if !ok || policy != expectedPolicy {
-			return fmt.Errorf("middleware reconcile resume policy changed during resume: got %q, want %q", policy, expectedPolicy)
-		}
-
-		now.Spec.ReconcileOverrides = overrides
-		if now.Annotations == nil {
-			now.Annotations = map[string]string{}
-		}
-		// Keep the policy until the following desired-state apply succeeds. It
-		// is the durable approval that prevents a direct annotation removal from
-		// accidentally replaying stale desired state.
-		delete(now.Annotations, v1.AnnotationSuspendReconcile)
-		return cli.Update(ctx, now)
-	})
-}
-
-// FinalizeMiddlewareReconcileResume consumes a resume policy only after the
-// desired primary CR apply has succeeded. It preserves every other concurrent
-// metadata change.
-func FinalizeMiddlewareReconcileResume(ctx context.Context, cli client.Client, name, namespace, snapshotHash string, expectedPolicy v1.ReconcileResumePolicy) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		now, err := GetMiddleware(ctx, cli, name, namespace)
-		if err != nil {
-			return err
-		}
-		if snapshotHash != "" && (now.Status.ReconcilePause == nil || now.Status.ReconcilePause.Hash != snapshotHash) {
-			return fmt.Errorf("middleware reconcile pause snapshot changed before resume finalization")
-		}
-		policy, ok := v1.ReconcileResumePolicyFor(now.GetAnnotations())
-		if !ok {
-			return fmt.Errorf("middleware reconcile resume policy missing before finalization")
-		}
-		if policy != expectedPolicy {
-			return fmt.Errorf("middleware reconcile resume policy changed before finalization: got %q, want %q", policy, expectedPolicy)
-		}
-		delete(now.Annotations, v1.AnnotationResumePolicy)
-		return cli.Update(ctx, now)
-	})
-}
-
 // PatchMiddlewareStatusFields reads the latest Middleware from API Server,
 // applies the mutate function to modify only specific fields of its status,
 // then writes back. This lets runtime writers modify only the fields they own,
@@ -231,19 +202,15 @@ func FinalizeMiddlewareReconcileResume(ctx context.Context, cli client.Client, n
 // controller-owned state/conditions.
 // (see English comment above)
 func PatchMiddlewareStatusFields(ctx context.Context, cli client.Client, name, namespace string, mutate func(*v1.MiddlewareStatus)) error {
-	attempt := 0
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		now := new(v1.Middleware)
-		var err error
-		if attempt > 0 && statusAPIReader != nil {
-			err = statusAPIReader.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, now)
-		} else {
-			err = cli.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, now)
+		reader := client.Reader(cli)
+		if apiReader := getStatusAPIReader(); apiReader != nil {
+			reader = apiReader
 		}
-		if err != nil {
+		if err := reader.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, now); err != nil {
 			return err
 		}
-		attempt++
 
 		before := now.Status.DeepCopy()
 		mutate(&now.Status)

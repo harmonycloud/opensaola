@@ -19,11 +19,13 @@ package watcher
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -57,6 +59,38 @@ func TestCustomResourceWatcher_MembersRemainIsolated(t *testing.T) {
 	case <-cw.StopChan:
 	default:
 		t.Fatal("watcher did not stop after final member release")
+	}
+}
+
+func TestCustomResourceWatcher_ConcurrentMembership(t *testing.T) {
+	w := NewCRWatcher(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, "test")
+	if !w.addMember("anchor") {
+		t.Fatal("anchor rejected")
+	}
+	run := func(op func(string)) {
+		var group sync.WaitGroup
+		for i := range 100 {
+			group.Go(func() { op(fmt.Sprintf("member-%d", i)) })
+		}
+		group.Wait()
+	}
+	run(func(name string) {
+		if !w.addMember(name) {
+			t.Errorf("add rejected for %s", name)
+		}
+	})
+	run(func(name string) {
+		if removed, empty := w.removeMember(name); !removed || empty {
+			t.Errorf("remove %s returned removed=%v, empty=%v", name, removed, empty)
+		}
+	})
+	if removed, empty := w.removeMember("anchor"); !removed || !empty {
+		t.Fatal("anchor was not the last member")
+	}
+	select {
+	case <-w.StopChan:
+	default:
+		t.Fatal("watcher still running after the last removal")
 	}
 }
 
@@ -346,8 +380,8 @@ func TestCustomResourceDeleteSkipsRebuildWhenMiddlewareSuspended(t *testing.T) {
 }
 
 func TestCustomResourceDeleteEnqueuesOnlyCurrentWritableOwner(t *testing.T) {
-	k8s.ConfigureManagedResources(nil)
-	t.Cleanup(func() { k8s.ConfigureManagedResources(nil) })
+	apply.ConfigureManagedResources(nil)
+	t.Cleanup(func() { apply.ConfigureManagedResources(nil) })
 	for _, tc := range []struct {
 		name      string
 		suspended bool
@@ -430,4 +464,53 @@ func testCustomResource(namespace, name, resourceVersion string, withPackageLabe
 		}})
 	}
 	return cr
+}
+
+func TestEnsureCRWatcherForMiddleware_ReleasesSupersededGVK(t *testing.T) {
+	StopAllCRWatchers()
+	t.Cleanup(StopAllCRWatchers)
+
+	runner := func(ctx context.Context, _ client.Client, stopCh <-chan struct{}, _ schema.GroupVersionKind, _ string, _ cache.ResourceEventHandlerFuncs) error {
+		select {
+		case <-ctx.Done():
+		case <-stopCh:
+		}
+		return nil
+	}
+	backoff := func(int) time.Duration { return time.Millisecond }
+
+	oldCR := testCustomResource("ns1", "demo-cr", "1", true, nil, "mid-a")
+	oldCR.SetGroupVersionKind(schema.GroupVersionKind{Group: "example.io", Version: "v1alpha1", Kind: "Demo"})
+	newCR := testCustomResource("ns1", "demo-cr", "2", true, nil, "mid-a")
+	newCR.SetGroupVersionKind(schema.GroupVersionKind{Group: "example.io", Version: "v1", Kind: "Demo"})
+
+	oldWatcher, created, err := ensureCRWatcherForMiddleware(context.Background(), nil, oldCR, "mid-a", "ns1", cache.ResourceEventHandlerFuncs{}, runner, backoff)
+	if err != nil || !created {
+		t.Fatalf("ensure old watcher = created:%v err:%v, want created", created, err)
+	}
+	newWatcher, created, err := ensureCRWatcherForMiddleware(context.Background(), nil, newCR, "mid-a", "ns1", cache.ResourceEventHandlerFuncs{}, runner, backoff)
+	if err != nil || !created {
+		t.Fatalf("ensure new watcher = created:%v err:%v, want created", created, err)
+	}
+
+	select {
+	case <-oldWatcher.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("superseded GVK watcher did not stop after Middleware GVK handover")
+	}
+	if _, loaded := CustomResourceWatcherMap.Load(oldWatcher.GetKey()); loaded {
+		t.Fatalf("old watcher %s remained in map after handover", oldWatcher.GetKey())
+	}
+	select {
+	case <-newWatcher.StopChan:
+		t.Fatal("new watcher stopped unexpectedly during handover")
+	default:
+	}
+
+	ReleaseCRWatcherForMiddleware(context.Background(), "ns1", "mid-a", newCR)
+	select {
+	case <-newWatcher.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("new watcher did not stop on ReleaseCRWatcherForMiddleware")
+	}
 }

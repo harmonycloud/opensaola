@@ -193,7 +193,7 @@ vet: ## Run go vet against code.
 #   make test          -- Unit tests (includes controller unit tests)
 #   make test-race     -- Unit tests with Go race detector
 #   make test-envtest  -- API server integration tests (requires setup-envtest)
-#   make test-e2e      -- E2E tests on existing Kind cluster
+#   make test-e2e      -- E2E tests on a fresh Kind cluster
 #   make test-e2e-smoke-- E2E tests (auto-creates/destroys Kind cluster)
 #   make bench         -- Performance benchmarks
 #   make coverage      -- Unit tests with HTML coverage report
@@ -201,7 +201,23 @@ vet: ## Run go vet against code.
 
 .PHONY: test-makefile
 test-makefile: ## Test Makefile targets that must not require the Go toolchain.
+	bash hack/test-gates_test.sh
+	python3 hack/matrix_registry_test.py
+	bash hack/with-test-kind_test.sh
+	bash hack/test-kind-core_test.sh
+	bash hack/test-helm-upgrade-migration_test.sh
+	bash hack/test-periodic-runtime_test.sh
 	bash hack/make-helm-deploy_test.sh
+
+.PHONY: test-full test-release test-performance
+test-full: ## Run all checks, original packages, upgrade and performance comparisons.
+	bash scripts/test_all_gates.sh full
+
+test-release: ## Run the candidate release checks and original package matrix.
+	bash scripts/test_all_gates.sh release
+
+test-performance: ## Run benchmarks and paired field-writer measurements.
+	bash scripts/test_all_gates.sh performance
 
 .PHONY: test-release-automation
 test-release-automation:
@@ -212,9 +228,20 @@ test-release-automation:
 	bash hack/resolve-saola-cli-release_test.sh
 	bash hack/saola-cli-lock_test.sh
 
+.PHONY: test-middleware-lifecycle
+test-middleware-lifecycle: ## Exercise five real packages on fresh Kind clusters (LIFECYCLE_ARGS accepts runner flags).
+	PATH="$(CURDIR)/bin:$$PATH" python3 scripts/test-middleware-lifecycle.py $(LIFECYCLE_ARGS)
+
 .PHONY: test
 test: test-makefile test-release-automation manifests generate fmt vet ## Run tests.
 	go test $$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./... | grep -v '^$$' | grep -v /e2e) -coverprofile cover.out
+
+MIN_COVERAGE ?= 45
+.PHONY: check-coverage
+check-coverage: ## Require a valid coverage total meeting the CI minimum.
+	go tool cover -func=cover.out | awk -v min='$(MIN_COVERAGE)' ' \
+	    $$1 == "total:" && $$NF ~ /^[0-9]+([.][0-9]+)?%$$/ {print "Total coverage:", $$NF; passed = ($$NF + 0 >= min)} \
+	    END {if (!passed) {print "Missing coverage total or below " min "%" > "/dev/stderr"; exit 1}}'
 
 .PHONY: coverage
 coverage: test ## Open test coverage report in browser.
@@ -226,7 +253,7 @@ test-race: manifests generate fmt vet ## Run tests with race detector.
 
 .PHONY: test-envtest
 test-envtest: manifests generate setup-envtest ## Run all internal tests with envtest enabled.
-	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test -tags envtest ./internal/... -v -count=1
+	USE_EXISTING_CLUSTER=false KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test $(ENVTEST_FLAGS) -tags envtest ./internal/... -json -count=1 | python3 hack/check-regression-events.py
 
 # Field management release checks use dedicated disposable Kind clusters.
 .PHONY: test-fields-redis test-fields-kafka
@@ -246,21 +273,11 @@ benchstat: benchstat-bin ## Compare two benchmark outputs (BENCH_OLD, BENCH_NEW)
 	@test -n "$(BENCH_NEW)" || { echo "BENCH_NEW is required"; exit 1; }
 	$(BENCHSTAT) $(BENCH_OLD) $(BENCH_NEW)
 
-# TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
-# The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
-# CertManager is installed by default; skip with:
-# - CERT_MANAGER_INSTALL_SKIP=true
-.PHONY: test-e2e
-test-e2e: manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
-	@command -v kind >/dev/null 2>&1 || { \
-		echo "Kind is not installed. Please install Kind manually."; \
-		exit 1; \
-	}
-	@kind get clusters | grep -qx '$(KIND_CLUSTER)' || { \
-		echo "No Kind cluster named '$(KIND_CLUSTER)' is running. Create one via: kind create cluster --name $(KIND_CLUSTER)"; \
-		exit 1; \
-	}
-	KIND_CLUSTER='$(KIND_CLUSTER)' CERT_MANAGER_INSTALL_SKIP='$(CERT_MANAGER_INSTALL_SKIP)' $(E2E_TEST)
+# Smoke skips the optional CertManager installation.
+.PHONY: test-e2e test-e2e-smoke
+test-e2e-smoke: CERT_MANAGER_INSTALL_SKIP=true
+test-e2e test-e2e-smoke: manifests generate fmt vet ## Run the E2E suite on a dedicated, disposable Kind cluster.
+	CERT_MANAGER_INSTALL_SKIP='$(CERT_MANAGER_INSTALL_SKIP)' bash hack/with-test-kind.sh $(E2E_TEST)
 
 .PHONY: kind-create
 kind-create: ## Create a Kind cluster for e2e (KIND_CLUSTER, default: opensaola-e2e).
@@ -279,23 +296,21 @@ kind-delete: ## Delete the Kind cluster for e2e (KIND_CLUSTER, default: opensaol
 	@command -v kind >/dev/null 2>&1 || exit 0
 	kind delete cluster --name '$(KIND_CLUSTER)' || true
 
-.PHONY: test-e2e-smoke
-test-e2e-smoke: manifests generate fmt vet ## Run e2e on a temporary Kind cluster (creates + deletes).
-	@created=0; \
-	if kind get clusters 2>/dev/null | grep -qx '$(KIND_CLUSTER)'; then \
-		echo "Reusing Kind cluster '$(KIND_CLUSTER)'"; \
-	else \
-		created=1; \
-		$(MAKE) kind-create KIND_CLUSTER='$(KIND_CLUSTER)'; \
-	fi; \
-	set +e; \
-	KIND_CLUSTER='$(KIND_CLUSTER)' CERT_MANAGER_INSTALL_SKIP=true $(E2E_TEST); \
-	status=$$?; \
-	set -e; \
-	if [ $$created -eq 1 ]; then \
-		$(MAKE) kind-delete KIND_CLUSTER='$(KIND_CLUSTER)' || true; \
-	fi; \
-	exit $$status
+KIND_REUSE_CLUSTER ?= opensaola-dev-test
+
+.PHONY: kind-dev-up
+kind-dev-up: ## Create or verify a reusable local Kind dev cluster (opensaola-dev-test).
+	@KIND_REUSE=1 KIND_REUSE_CLUSTER='$(KIND_REUSE_CLUSTER)' bash hack/with-test-kind.sh \
+		kubectl get nodes -o wide
+
+.PHONY: kind-dev-down
+kind-dev-down: ## Delete the reusable local Kind dev cluster (opensaola-dev-test).
+	@command -v kind >/dev/null 2>&1 || exit 0
+	kind delete cluster --name '$(KIND_REUSE_CLUSTER)' || true
+
+.PHONY: test-kind-core
+test-kind-core: ## Run production Helm + Manager + Workload E2E on one Kind cluster (supports KIND_REUSE=1).
+	bash hack/test-kind-core.sh
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
@@ -394,6 +409,14 @@ test-helm-metrics: ## Test Helm metrics and ServiceMonitor configuration.
 .PHONY: test-helm-data-namespace
 test-helm-data-namespace: ## Test Helm data namespace retention on a disposable Kind cluster.
 	bash hack/helm-data-namespace_test.sh
+
+.PHONY: test-helm-upgrade-migration
+test-helm-upgrade-migration: ## Test cross-version Helm upgrade migrations (default v1.4.0 -> HEAD) on a disposable Kind cluster.
+	bash hack/test-helm-upgrade-migration.sh
+
+.PHONY: test-periodic-runtime
+test-periodic-runtime: ## Run deep/periodic Kind runtime checks (pending-upgrade, zookeeper, minio, kafka; PERIODIC_ARGS selects subset).
+	bash hack/test-periodic-runtime.sh $(PERIODIC_ARGS)
 
 .PHONY: helm-check
 helm-check: helm-lint helm-template helm-package verify-chart-crds test-helm-images test-helm-metrics ## Run all Helm chart checks.

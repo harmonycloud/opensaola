@@ -21,7 +21,7 @@ import (
 	"fmt"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/service/customresource"
 	"github.com/harmonycloud/opensaola/internal/service/status"
 	"github.com/harmonycloud/opensaola/internal/service/synchronizer"
@@ -41,6 +41,8 @@ const (
 	PrimaryResourceRebuildFailedReason = "PrimaryResourceRebuildFailed"
 	PrimaryResourceCheckFailedReason   = "PrimaryResourceCheckFailed"
 )
+
+var ensurePrimaryCRWatcherFunc = watcher.EnsureCRWatcher
 
 // RebuildMissingPrimaryCustomResource repairs only an absent primary resource.
 // Existing steady-state resources are never rendered or replayed. A failed
@@ -79,7 +81,7 @@ func RebuildMissingPrimaryCustomResource(ctx context.Context, cli client.Client,
 	if err != nil {
 		return false, fmt.Errorf("resolve primary resource for missing-resource recovery: %w", err)
 	}
-	writer := k8s.NewManagedResourceWriter(cli)
+	writer := apply.NewManagedResourceWriter(cli)
 	live := &unstructured.Unstructured{}
 	live.SetGroupVersionKind(*gvk)
 	err = writer.Reader.Get(ctx, client.ObjectKeyFromObject(m), live)
@@ -91,6 +93,7 @@ func RebuildMissingPrimaryCustomResource(ctx context.Context, cli client.Client,
 			if prior != nil && prior.Status == metav1.ConditionFalse && prior.ObservedGeneration == m.Generation && prior.Reason == PrimaryResourceCheckFailedReason {
 				status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeApplyCluster).Success(ctx, m.Generation)
 			}
+			ensurePrimaryCRStatusObservation(ctx, cli, m, live, *gvk)
 			return false, nil
 		}
 		// Create may have succeeded before intent recording failed. Complete only
@@ -127,6 +130,27 @@ func RebuildMissingPrimaryCustomResource(ctx context.Context, cli client.Client,
 		}
 	}()
 	return true, nil
+}
+
+func ensurePrimaryCRStatusObservation(ctx context.Context, cli client.Client, m *v1.Middleware, live *unstructured.Unstructured, gvk schema.GroupVersionKind) {
+	if m == nil || live == nil || synchronizer.GetNsInformerManager() == nil {
+		return
+	}
+	observedCR := live.DeepCopy()
+	observedCR.SetGroupVersionKind(gvk)
+	if _, _, watcherErr := ensurePrimaryCRWatcherFunc(ctx, cli, observedCR, m.Name, m.Namespace); watcherErr != nil {
+		log.FromContext(ctx).Error(watcherErr, "self-heal primary resource watcher failed", "gvk", gvk, "namespace", observedCR.GetNamespace(), "name", observedCR.GetName())
+		return
+	}
+	if synchronizer.IsSyncCustomResourceActive(m.Namespace, m.Name, gvk, observedCR.GetName()) {
+		return
+	}
+	observerMID := m.DeepCopy()
+	go func() {
+		if syncErr := synchronizer.SyncCustomResourceV2(ctx, cli, observedCR, observerMID); syncErr != nil {
+			log.FromContext(ctx).Error(syncErr, "self-healed primary resource sync exited", "gvk", gvk, "namespace", observedCR.GetNamespace(), "name", observedCR.GetName())
+		}
+	}()
 }
 
 func validateRebuildPrimaryOwner(m *v1.Middleware, cr *unstructured.Unstructured) error {

@@ -24,6 +24,8 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
+	"time"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/service/status"
@@ -36,8 +38,72 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+var cmdStepTimeout = 5 * time.Minute
+
+const (
+	maxActionCommandOutputBytes = 1 << 20
+	actionTruncatedSuffix       = "\n[output truncated]"
+)
+
+type cappedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func newCappedBuffer(limit int) *cappedBuffer {
+	return &cappedBuffer{limit: limit}
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	remaining := b.limit - b.buf.Len()
+	if remaining > 0 {
+		if len(p) <= remaining {
+			b.buf.Write(p)
+		} else {
+			b.buf.Write(p[:remaining])
+			b.truncated = true
+		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *cappedBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]byte, b.buf.Len(), b.buf.Len()+len(actionTruncatedSuffix))
+	copy(out, b.buf.Bytes())
+	if b.truncated {
+		out = append(out, actionTruncatedSuffix...)
+	}
+	return out
+}
+
+func runBoundedCommand(cmd *exec.Cmd) ([]byte, error) {
+	buf := newCappedBuffer(maxActionCommandOutputBytes)
+	cmd.Stdout = buf
+	cmd.Stderr = buf
+	err := cmd.Run()
+	return buf.Bytes(), err
+}
+
 // executeCmd executes a CMD step
 func executeCmd(ctx *context.Context, cli client.Client, step v1.Step, m *v1.MiddlewareAction) (err error) {
+	return executeCmdWithRunner(ctx, cli, step, m, runBoundedCommand)
+}
+
+func executeCmdWithRunner(ctx *context.Context, cli client.Client, step v1.Step, m *v1.MiddlewareAction, run func(*exec.Cmd) ([]byte, error)) (err error) {
 	conditionExecuteCmd := status.GetCondition(*ctx, &m.Status.Conditions, fmt.Sprintf("STEP-%s", step.Name))
 	var msg string
 	defer func() {
@@ -67,6 +133,8 @@ func executeCmd(ctx *context.Context, cli client.Client, step v1.Step, m *v1.Mid
 
 	if conditionExecuteCmd.Status != metav1.ConditionTrue {
 		var cmd *exec.Cmd
+		cmdCtx, cancel := context.WithTimeout(*ctx, cmdStepTimeout)
+		defer cancel()
 
 		if len(step.CMD.Command) == 0 {
 			return errors.New("command must not be empty")
@@ -74,27 +142,34 @@ func executeCmd(ctx *context.Context, cli client.Client, step v1.Step, m *v1.Mid
 			// SECURITY NOTE: Commands are executed via sh -c with user-provided arguments from MiddlewareAction CRD spec.
 			// Access to create/modify MiddlewareAction resources MUST be restricted via Kubernetes RBAC
 			// to prevent command injection by unauthorized users.
-			cmd = exec.Command("sh", "-c", strings.Join(step.CMD.Command, " "))
+			cmd = exec.CommandContext(cmdCtx, "sh", "-c", strings.Join(step.CMD.Command, " "))
 		}
 
 		log.FromContext(*ctx).V(1).Info("executing command step", "step", step.Name, "commandArgs", len(step.CMD.Command))
 
-		// Use CombinedOutput to capture both stdout and stderr
 		var output []byte
-		output, err = cmd.CombinedOutput()
+		output, err = run(cmd)
 		if err != nil {
+			if cmdCtx.Err() != nil {
+				err = fmt.Errorf("%w: %w", cmdCtx.Err(), err)
+			}
 			return commandStepError(err, output)
 		}
 		msg = commandStepSuccessMessage(output)
 
-		if step.Output.Expose {
-			if step.Output.Type == "string" {
-				output = bytes.ReplaceAll(output, []byte("\n"), nil)
-			}
-			return exposeStepOutput(ctx, step, output)
-		}
+		return exposeCommandOutput(ctx, step, output)
 	}
 	return nil
+}
+
+func exposeCommandOutput(ctx *context.Context, step v1.Step, output []byte) error {
+	if !step.Output.Expose {
+		return nil
+	}
+	if step.Output.Type == "string" {
+		output = bytes.ReplaceAll(output, []byte("\n"), nil)
+	}
+	return exposeStepOutput(ctx, step, output)
 }
 
 // exposeStepOutput decodes a command or HTTP response for subsequent step templates.

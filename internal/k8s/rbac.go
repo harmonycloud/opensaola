@@ -19,6 +19,7 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
@@ -100,16 +101,69 @@ func UpdateServiceAccount(ctx context.Context, cli client.Client, serviceAccount
 			return err
 		}
 		now.Labels = serviceAccount.Labels
-		now.Annotations = serviceAccount.Annotations
-		now.AutomountServiceAccountToken = serviceAccount.AutomountServiceAccountToken
-		now.ImagePullSecrets = serviceAccount.ImagePullSecrets
-		now.Secrets = serviceAccount.Secrets
+		if len(serviceAccount.Annotations) > 0 {
+			merged := maps.Clone(now.Annotations)
+			if merged == nil {
+				merged = make(map[string]string, len(serviceAccount.Annotations))
+			}
+			maps.Copy(merged, serviceAccount.Annotations)
+			now.Annotations = merged
+		}
+		if serviceAccount.AutomountServiceAccountToken != nil {
+			now.AutomountServiceAccountToken = serviceAccount.AutomountServiceAccountToken
+		}
+		if len(serviceAccount.ImagePullSecrets) > 0 {
+			now.ImagePullSecrets = mergeLocalObjectReferences(now.ImagePullSecrets, serviceAccount.ImagePullSecrets)
+		}
+		if len(serviceAccount.Secrets) > 0 {
+			now.Secrets = mergeObjectReferences(now.Secrets, serviceAccount.Secrets)
+		}
 		if err := cli.Update(ctx, now); err != nil {
 			return fmt.Errorf("update service account error: %w", err)
 		}
 		log.FromContext(ctx).Info("Update ServiceAccount succeeded", "name", serviceAccount.Name, "namespace", serviceAccount.Namespace)
 		return nil
 	})
+}
+
+func mergeLocalObjectReferences(existing, desired []corev1.LocalObjectReference) []corev1.LocalObjectReference {
+	out := make([]corev1.LocalObjectReference, 0, len(existing)+len(desired))
+	seen := make(map[string]struct{}, len(existing)+len(desired))
+	for _, ref := range existing {
+		if _, ok := seen[ref.Name]; ok {
+			continue
+		}
+		seen[ref.Name] = struct{}{}
+		out = append(out, ref)
+	}
+	for _, ref := range desired {
+		if _, ok := seen[ref.Name]; ok {
+			continue
+		}
+		seen[ref.Name] = struct{}{}
+		out = append(out, ref)
+	}
+	return out
+}
+
+func mergeObjectReferences(existing, desired []corev1.ObjectReference) []corev1.ObjectReference {
+	out := make([]corev1.ObjectReference, 0, len(existing)+len(desired))
+	seen := make(map[string]struct{}, len(existing)+len(desired))
+	for _, ref := range existing {
+		if _, ok := seen[ref.Name]; ok {
+			continue
+		}
+		seen[ref.Name] = struct{}{}
+		out = append(out, ref)
+	}
+	for _, ref := range desired {
+		if _, ok := seen[ref.Name]; ok {
+			continue
+		}
+		seen[ref.Name] = struct{}{}
+		out = append(out, ref)
+	}
+	return out
 }
 
 // CreateOrUpdateRole creates or updates a Role.
@@ -126,20 +180,15 @@ func CreateOrUpdateRole(ctx context.Context, cli client.Client, role *rbacv1.Rol
 
 // CreateRole creates a Role.
 func CreateRole(ctx context.Context, cli client.Client, role *rbacv1.Role) error {
-	var existRole = new(rbacv1.Role)
-
-	// Check if the Role already exists
-	err := cli.Get(ctx, client.ObjectKey{Name: role.Name}, existRole)
-	if err != nil && apierrors.IsNotFound(err) {
-		// Create the Role
-		err = cli.Create(ctx, role)
-		if err != nil {
+	existing, err := GetRole(ctx, cli, role.Name, role.Namespace)
+	switch {
+	case apierrors.IsNotFound(err):
+		if err := cli.Create(ctx, role); err != nil {
 			return fmt.Errorf("create role error: %w", err)
 		}
-	} else if err != nil {
-		return fmt.Errorf("get role error: %w", err)
-	}
-	if role.Name == existRole.Name && role.Namespace == existRole.Namespace && !cmp.Equal(role.Rules, existRole.Rules) {
+	case err != nil:
+		return err
+	case !cmp.Equal(role.Rules, existing.Rules):
 		return fmt.Errorf("role with same name but different rules already exists: %s", role.Name)
 	}
 	log.FromContext(ctx).Info("Create Role succeeded", "name", role.Name, "namespace", role.Namespace)
@@ -286,21 +335,15 @@ func CreateOrUpdateRoleBinding(ctx context.Context, cli client.Client, roleBindi
 
 // CreateRoleBinding creates a RoleBinding.
 func CreateRoleBinding(ctx context.Context, cli client.Client, rb *rbacv1.RoleBinding) error {
-	var existRb = new(rbacv1.RoleBinding)
-
-	// Check if the RoleBinding already exists
-	err := cli.Get(ctx, client.ObjectKey{Name: rb.Name}, existRb)
-	if err != nil && apierrors.IsNotFound(err) {
-		// Create the RoleBinding
-		err = cli.Create(ctx, rb)
-		if err != nil {
+	existing, err := GetRoleBinding(ctx, cli, rb.Name, rb.Namespace)
+	switch {
+	case apierrors.IsNotFound(err):
+		if err := cli.Create(ctx, rb); err != nil {
 			return fmt.Errorf("create role binding error: %w", err)
 		}
-	} else if err != nil {
-		return fmt.Errorf("get role error: %w", err)
-	}
-	if rb.Name == existRb.Name && rb.Namespace == existRb.Namespace &&
-		(!cmp.Equal(rb.Subjects, existRb.Subjects) || !cmp.Equal(rb.RoleRef, existRb.RoleRef)) {
+	case err != nil:
+		return err
+	case !cmp.Equal(rb.Subjects, existing.Subjects) || !cmp.Equal(rb.RoleRef, existing.RoleRef):
 		return fmt.Errorf("role binding with same name but different spec already exists: %s", rb.Name)
 	}
 	log.FromContext(ctx).Info("Create RoleBinding succeeded", "name", rb.Name, "namespace", rb.Namespace)

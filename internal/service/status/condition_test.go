@@ -18,6 +18,7 @@ package status
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
@@ -222,5 +223,21 @@ func TestGetCondition_MultipleCalls_SamePointer(t *testing.T) {
 	cond2 := GetCondition(ctx, &conds, v1.CondTypeChecked)
 	if cond2.Status != metav1.ConditionTrue {
 		t.Errorf("expected ConditionTrue after Success, got %v", cond2.Status)
+	}
+}
+
+func TestFieldTopologyRetrySurvivesTemporaryFailure(t *testing.T) {
+	c := Condition{&metav1.Condition{Type: "BuildExtraResource", ObservedGeneration: 7, Status: metav1.ConditionFalse, Message: "managed resource write blocked: pending field topology changed"}}
+	c.Failed(t.Context(), "API server temporarily unavailable", 7)
+	if !FieldTopologyRetry(*c.Condition, 7) || !strings.Contains(c.Message, "API server temporarily unavailable") {
+		t.Fatalf("missing retry context: %s", c.Message)
+	}
+	c.Success(t.Context(), 7)
+	if FieldTopologyRetry(*c.Condition, 7) {
+		t.Fatal("successful recovery still retries")
+	}
+	c.Failed(t.Context(), "another write failure", 7)
+	if FieldTopologyRetry(*c.Condition, 7) {
+		t.Fatal("unrelated write retried")
 	}
 }

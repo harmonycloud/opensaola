@@ -21,7 +21,10 @@ import (
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/service/middlewareoperatorbaseline"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -72,12 +75,48 @@ func TestHandleDeploymentSkipsDeletingMiddlewareOperator(t *testing.T) {
 // A failed status request can return NotFound for a missing /status endpoint.
 // Only a missing owner at lookup is terminal. A dependent failure must retry.
 func TestMiddlewareOperatorRetriesDependentNotFound(t *testing.T) {
+	middlewareoperatorbaseline.OperatorBaselineCache.Clear()
+	t.Cleanup(middlewareoperatorbaseline.OperatorBaselineCache.Clear)
+
 	scheme := runtime.NewScheme()
 	if err := v1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	mo := &v1.MiddlewareOperator{ObjectMeta: metav1.ObjectMeta{Name: "publish", Namespace: "test", Generation: 1, Finalizers: []string{v1.FinalizerMiddlewareOperator}}, Spec: v1.MiddlewareOperatorSpec{Baseline: "operator"}}
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(mo).WithObjects(mo).WithInterceptorFuncs(interceptor.Funcs{
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	const pkgName = "pkg-retry-notfound"
+	mob := &v1.MiddlewareOperatorBaseline{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "operator",
+			Labels: map[string]string{v1.LabelPackageName: pkgName},
+		},
+		Spec: v1.MiddlewareOperatorBaselineSpec{
+			GVKs:       []v1.GVK{{Name: "v1", Group: "apps", Version: "v1", Kind: "Deployment"}},
+			Deployment: &runtime.RawExtension{Raw: []byte("{}")},
+		},
+	}
+	mo := &v1.MiddlewareOperator{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "publish",
+			Namespace:  "test",
+			UID:        "mo-retry-uid",
+			Generation: 1,
+			Finalizers: []string{v1.FinalizerMiddlewareOperator},
+			Labels:     map[string]string{v1.LabelPackageName: pkgName},
+		},
+		Spec: v1.MiddlewareOperatorSpec{
+			Baseline: "operator",
+			Globe:    &runtime.RawExtension{Raw: []byte("{}")},
+		},
+	}
+	t.Cleanup(func() {
+		k8s.MiddlewareOperatorCache.Delete(client.ObjectKeyFromObject(mo).String())
+	})
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(mo).WithObjects(mob, mo).WithInterceptorFuncs(interceptor.Funcs{
 		SubResourceUpdate: func(ctx context.Context, c client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 			return apierrors.NewNotFound(schema.GroupResource{Group: v1.GroupVersion.Group, Resource: "middlewareoperators/status"}, obj.GetName())
 		},

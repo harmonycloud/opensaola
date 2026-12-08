@@ -21,7 +21,7 @@ import (
 	"fmt"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/packages"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -70,7 +70,7 @@ func cleanupDefinitions(ctx context.Context, cli client.Client, mp *v1.Middlewar
 		}
 	}
 	log.FromContext(ctx).Info("reading live package definition inventory for uninstall", "package", mp.Name, "archiveError", archiveErr.Error())
-	reader := k8s.NewManagedResourceWriter(cli).Reader
+	reader := apply.NewManagedResourceWriter(cli).Reader
 	var defs []*unstructured.Unstructured
 	for _, kind := range []string{"MiddlewareBaseline", "MiddlewareOperatorBaseline", "MiddlewareActionBaseline", "MiddlewareConfiguration"} {
 		list := &metav1.PartialObjectMetadataList{}

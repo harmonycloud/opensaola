@@ -22,7 +22,7 @@ import (
 	"slices"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -58,7 +58,7 @@ func readConfigurationCheckpoint(ctx context.Context, cli client.Client, owner c
 	default:
 		return nil, fmt.Errorf("unsupported Configuration owner %T", owner)
 	}
-	if err := k8s.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKeyFromObject(owner), live); err != nil {
+	if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKeyFromObject(owner), live); err != nil {
 		return nil, err
 	}
 	if live.GetUID() == "" || owner.GetUID() != live.GetUID() || owner.GetGeneration() != live.GetGeneration() {
@@ -180,13 +180,13 @@ func recoverConfigurationWrite(ctx context.Context, cli client.Client, owner cli
 	if p.ID == "" || entry.OwnerUID != owner.GetUID() || owner.GetUID() == "" || entry.ConfigurationName == "" || renderedConfigurationResourceKey(entry) == "" {
 		return fmt.Errorf("invalid pending Configuration record for %s", client.ObjectKeyFromObject(owner))
 	}
-	reader := k8s.NewManagedResourceWriter(cli).Reader
+	reader := apply.NewManagedResourceWriter(cli).Reader
 	gvk := schema.GroupVersionKind{Group: entry.Group, Version: entry.Version, Kind: entry.Kind}
 	live, err := getRecordedConfigurationResourceWithReader(ctx, cli, reader, entry, gvk)
 	if err != nil {
 		return fmt.Errorf("read pending Configuration target: %w", err)
 	}
-	if live != nil && p.ObservedUID == "" && k8s.HasConfigurationCreateReceipt(live, p.ID) && live.GetAnnotations()[v1.AnnotationConfigurationWriteID] != p.ID {
+	if live != nil && p.ObservedUID == "" && apply.HasConfigurationCreateReceipt(live, p.ID) && live.GetAnnotations()[v1.AnnotationConfigurationWriteID] != p.ID {
 		return fmt.Errorf("pending Configuration target %s has a creation receipt but its write marker changed", client.ObjectKeyFromObject(live))
 	}
 	if live == nil || p.ObservedUID != "" && p.ObservedUID != live.GetUID() || live.GetAnnotations()[v1.AnnotationConfigurationWriteID] != p.ID {
@@ -196,7 +196,7 @@ func recoverConfigurationWrite(ctx context.Context, cli client.Client, owner cli
 	if live.GetUID() == "" || !hasConfigurationLifecycleMarkers(owner, live, entry.ConfigurationName, entry.ConfigurationUID) {
 		return fmt.Errorf("pending Configuration write %s has inconsistent ownership markers on %s", p.ID, client.ObjectKeyFromObject(live))
 	}
-	if p.ObservedUID == "" && !k8s.HasConfigurationCreateReceipt(live, p.ID) {
+	if p.ObservedUID == "" && !apply.HasConfigurationCreateReceipt(live, p.ID) {
 		return fmt.Errorf("cannot verify creation of pending Configuration target %s; write %s lacks its creation receipt", client.ObjectKeyFromObject(live), p.ID)
 	}
 	if ref := metav1.GetControllerOf(live); ref != nil && !sameControllerOwner(owner, ref) {

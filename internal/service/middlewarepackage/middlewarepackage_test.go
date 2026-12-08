@@ -656,3 +656,138 @@ func TestAbsentSecretEventPreservesReplacementOrUsedPackage(t *testing.T) {
 		})
 	}
 }
+
+func TestHandleSecretInvalidatesPackageCacheOnCleanup(t *testing.T) {
+	prevNS := packages.DataNamespace
+	packages.SetDataNamespace("opensaola-data")
+	packages.SetAPIReader(nil)
+	t.Cleanup(func() {
+		packages.SetDataNamespace(prevNS)
+		packages.SetAPIReader(nil)
+	})
+
+	buildArchive := func(pkgName string) []byte {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		raw := []byte("name: redis\nversion: 1.0.0\n")
+		if err := tw.WriteHeader(&tar.Header{Name: pkgName + "/metadata.yaml", Size: int64(len(raw)), Typeflag: tar.TypeReg, Mode: 0o644}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		compressed, _, err := packages.Compress(buf.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return compressed
+	}
+
+	seedAndVerifyCached := func(t *testing.T, cli client.Client, strippedSecret *corev1.Secret) {
+		t.Helper()
+		pkgName := strippedSecret.Name
+		t.Cleanup(func() { packages.InvalidatePackageCache(pkgName) })
+		meta, err := packages.GetMetadata(t.Context(), cli, pkgName)
+		if err != nil || meta.Name != "redis" {
+			t.Fatalf("seed GetMetadata() = %#v, err=%v", meta, err)
+		}
+		strippedCli := newMiddlewarePackageTestClient(t, strippedSecret)
+		if cached, err := packages.Get(t.Context(), strippedCli, pkgName); err != nil || cached.Metadata.Name != "redis" {
+			t.Fatalf("expected package %s cached before cleanup, err=%v", pkgName, err)
+		}
+	}
+
+	assertEvicted := func(t *testing.T, strippedSecret *corev1.Secret) {
+		t.Helper()
+		// With Data=nil and matching RV, packages.Get returns cached Metadata ("redis")
+		// only if packageCache still holds the entry; a cache miss yields empty metadata.
+		strippedCli := newMiddlewarePackageTestClient(t, strippedSecret)
+		got, err := packages.Get(t.Context(), strippedCli, strippedSecret.Name)
+		if err == nil && got != nil && got.Metadata != nil && got.Metadata.Name == "redis" {
+			t.Fatalf("expected package %s cache entry to be evicted", strippedSecret.Name)
+		}
+	}
+
+	t.Run("HandleActionDelete invalidates package cache", func(t *testing.T) {
+		const pkgName = "pkg-cache-delete"
+		mp := &v1.MiddlewarePackage{ObjectMeta: metav1.ObjectMeta{Name: pkgName, UID: "uid-del"}}
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: pkgName, Namespace: packages.DataNamespace, ResourceVersion: "1"},
+			Data:       map[string][]byte{packages.Release: buildArchive(pkgName)},
+		}
+		stripped := secret.DeepCopy()
+		stripped.Data = nil
+		seedAndVerifyCached(t, newMiddlewarePackageTestClient(t, mp, secret), stripped)
+
+		cliDeleted := newMiddlewarePackageTestClient(t, mp)
+		if err := HandleSecret(t.Context(), cliDeleted, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: pkgName, Namespace: packages.DataNamespace}}, consts.HandleActionDelete); err != nil {
+			t.Fatalf("HandleSecret(Delete) error = %v", err)
+		}
+		if err := cliDeleted.Get(t.Context(), client.ObjectKeyFromObject(mp), &v1.MiddlewarePackage{}); !apiErrors.IsNotFound(err) {
+			t.Fatalf("expected MiddlewarePackage deleted, got err=%v", err)
+		}
+		assertEvicted(t, stripped)
+	})
+
+	t.Run("finalizePackageSecret invalidates package cache", func(t *testing.T) {
+		const pkgName = "pkg-cache-finalize"
+		now := metav1.Now()
+		mp := &v1.MiddlewarePackage{ObjectMeta: metav1.ObjectMeta{Name: pkgName, UID: "uid-fin"}}
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              pkgName,
+				Namespace:         packages.DataNamespace,
+				ResourceVersion:   "1",
+				Finalizers:        []string{v1.FinalizerPackageSecret},
+				DeletionTimestamp: &now,
+			},
+			Data: map[string][]byte{packages.Release: buildArchive(pkgName)},
+		}
+		stripped := secret.DeepCopy()
+		stripped.Data = nil
+		cli := newMiddlewarePackageTestClient(t, mp, secret)
+		seedAndVerifyCached(t, cli, stripped)
+
+		if err := HandleSecret(t.Context(), cli, secret.DeepCopy(), consts.HandleActionUpdate); err != nil {
+			t.Fatalf("HandleSecret(finalize) error = %v", err)
+		}
+		if err := cli.Get(t.Context(), client.ObjectKeyFromObject(mp), &v1.MiddlewarePackage{}); !apiErrors.IsNotFound(err) {
+			t.Fatalf("expected MiddlewarePackage finalized & deleted, got err=%v", err)
+		}
+		assertEvicted(t, stripped)
+	})
+
+	t.Run("uninstall invalidates package cache", func(t *testing.T) {
+		const pkgName = "pkg-cache-uninstall"
+		mp := &v1.MiddlewarePackage{ObjectMeta: metav1.ObjectMeta{Name: pkgName, UID: "uid-uninst"}}
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            pkgName,
+				Namespace:       packages.DataNamespace,
+				ResourceVersion: "1",
+				Labels:          map[string]string{v1.LabelEnabled: "true"},
+				Annotations:     map[string]string{v1.LabelUnInstall: "true"},
+			},
+			Data: map[string][]byte{packages.Release: buildArchive(pkgName)},
+		}
+		stripped := secret.DeepCopy()
+		stripped.Data = nil
+		cli := newMiddlewarePackageTestClient(t, mp, secret)
+		seedAndVerifyCached(t, cli, stripped)
+
+		if err := HandleSecret(t.Context(), cli, secret.DeepCopy(), consts.HandleActionUpdate); err != nil {
+			t.Fatalf("HandleSecret(uninstall) error = %v", err)
+		}
+		var updated corev1.Secret
+		if err := cli.Get(t.Context(), client.ObjectKeyFromObject(secret), &updated); err != nil {
+			t.Fatalf("get updated secret error = %v", err)
+		}
+		if updated.Labels[v1.LabelEnabled] != "false" {
+			t.Fatalf("expected uninstall to disable secret, labels=%v", updated.Labels)
+		}
+		assertEvicted(t, stripped)
+	})
+}

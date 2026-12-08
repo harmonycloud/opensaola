@@ -36,7 +36,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -103,17 +103,21 @@ var _ = Describe("Suspend reconcile", func() {
 				name := "pause-delta-" + randomSuffix()
 				labels := map[string]string{v1.LabelPackageName: name}
 				baseline := &v1.MiddlewareBaseline{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}, Spec: v1.MiddlewareBaselineSpec{GVK: v1.GVK{Group: "apps", Version: "v1", Kind: "Deployment"}}}
-				Expect(k8sClient.Create(ctx, baseline)).To(Succeed())
-				DeferCleanup(func() { _ = k8sClient.Delete(ctx, baseline) })
 				spec := map[string]any{
 					"replicas": int64(0), "selector": map[string]any{"matchLabels": map[string]any{"app": name}},
 					"template": map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": name}}, "spec": map[string]any{"containers": []any{
-						map[string]any{"name": "main", "image": "registry.k8s.io/pause:3.10", "ports": []any{map[string]any{"containerPort": int64(8080)}}, "env": []any{map[string]any{"name": "KEEP", "value": "old"}, map[string]any{"name": "REMOVE", "value": "old"}}},
+						map[string]any{"name": "main", "image": "registry.k8s.io/pause:3.10", "resources": map[string]any{"requests": map[string]any{"cpu": "100m"}}, "ports": []any{map[string]any{"containerPort": int64(8080)}}, "env": []any{map[string]any{"name": "KEEP", "value": "old"}, map[string]any{"name": "REMOVE", "value": "old"}}},
 					}}},
 				}
 				raw, err := json.Marshal(spec)
 				Expect(err).NotTo(HaveOccurred())
 				mid := &v1.Middleware{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", Labels: labels, Finalizers: []string{v1.FinalizerMiddleware}}, Spec: v1.MiddlewareSpec{Baseline: name, Parameters: runtime.RawExtension{Raw: raw}}}
+				if scenario == "env changes" {
+					baseline.Spec.Parameters = mid.Spec.Parameters
+					mid.Spec.Parameters = runtime.RawExtension{}
+				}
+				Expect(k8sClient.Create(ctx, baseline)).To(Succeed())
+				DeferCleanup(func() { _ = k8sClient.Delete(ctx, baseline) })
 				Expect(k8sClient.Create(ctx, mid)).To(Succeed())
 				primary := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": name, "namespace": "default"}, "spec": runtime.DeepCopyJSONValue(spec)}}
 				if legacy {
@@ -130,7 +134,7 @@ var _ = Describe("Suspend reconcile", func() {
 				Expect(k8sClient.Get(ctx, key, primary)).To(Succeed())
 				DeferCleanup(func() { _ = k8sClient.Delete(ctx, primary) })
 				if legacy {
-					Expect(primary.GetAnnotations()).NotTo(HaveKey(k8s.AnnotationResourceIntent))
+					Expect(primary.GetAnnotations()).NotTo(HaveKey(apply.AnnotationResourceIntent))
 				}
 				// Default fields must really exist before the pause, not just be
 				// introduced by the test fixture.
@@ -147,7 +151,7 @@ var _ = Describe("Suspend reconcile", func() {
 				_, err = reconcileMiddleware(name, "default")
 				Expect(err).NotTo(HaveOccurred())
 				Expect(k8sClient.Get(ctx, key, mid)).To(Succeed())
-				data, err := k8s.NewManagedResourceWriter(k8sClient).LoadReconcilePauseSnapshot(ctx, mid, mid.Status.ReconcilePause)
+				data, err := apply.NewManagedResourceWriter(k8sClient).LoadReconcilePauseSnapshot(ctx, mid, mid.Status.ReconcilePause)
 				Expect(err).NotTo(HaveOccurred())
 				snapshotRaw, err := json.Marshal(data.ActualSpec)
 				Expect(err).NotTo(HaveOccurred())
@@ -165,8 +169,9 @@ var _ = Describe("Suspend reconcile", func() {
 					wantPatch = `{"replicas":2}`
 				case "env changes":
 					container["env"] = []any{map[string]any{"name": "KEEP", "value": "new"}, map[string]any{"name": "NEW", "value": "added"}}
+					Expect(unstructured.SetNestedField(container, "500m", "resources", "requests", "cpu")).To(Succeed())
 					Expect(unstructured.SetNestedSlice(primary.Object, containers, "spec", "template", "spec", "containers")).To(Succeed())
-					wantPatch = `{"template":{"spec":{"containers":[{"name":"main","image":"registry.k8s.io/pause:3.10","ports":[{"containerPort":8080}],"env":[{"name":"KEEP","value":"new"},{"name":"NEW","value":"added"}]}]}}}`
+					wantPatch = `{"template":{"spec":{"containers":[{"name":"main","image":"registry.k8s.io/pause:3.10","resources":{"requests":{"cpu":"500m"}},"ports":[{"containerPort":8080}],"env":[{"name":"KEEP","value":"new"},{"name":"NEW","value":"added"}]}]}}}`
 				}
 				if scenario != "unchanged actual" {
 					Expect(k8sClient.Update(ctx, primary)).To(Succeed())
@@ -191,6 +196,7 @@ var _ = Describe("Suspend reconcile", func() {
 					Expect(mid.Spec.ReconcileOverrides).To(BeNil())
 				} else {
 					Expect(mid.Spec.ReconcileOverrides.SpecPatch.Raw).To(MatchJSON(wantPatch))
+					Expect(mid.Spec.ReconcileOverrides.BaseSpec.Raw).To(MatchJSON(raw))
 					Expect(string(mid.Spec.ReconcileOverrides.SpecPatch.Raw)).NotTo(ContainSubstring("terminationMessagePath"))
 					Expect(string(mid.Spec.ReconcileOverrides.SpecPatch.Raw)).NotTo(ContainSubstring("terminationMessagePolicy"))
 					Expect(string(mid.Spec.ReconcileOverrides.SpecPatch.Raw)).NotTo(ContainSubstring("protocol"))
@@ -241,45 +247,54 @@ var _ = Describe("Suspend reconcile", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(afterNextGeneration).To(MatchJSON(afterResume))
 				if scenario == "env changes" {
-					// Persisted overrides are JSON merge patches: containers remains
-					// one array boundary even though the writer merges named items.
-					// Adding another desired container deactivates this whole array
-					// override, so main's original env declaration wins again.
+					uid := primary.GetUID()
 					nextSpec := runtime.DeepCopyJSON(spec)
 					nextContainers, _, err := unstructured.NestedSlice(nextSpec, "template", "spec", "containers")
 					Expect(err).NotTo(HaveOccurred())
-					nextContainers = append(nextContainers, map[string]any{"name": "sidecar", "image": "registry.k8s.io/pause:3.10"})
-					Expect(unstructured.SetNestedSlice(nextSpec, nextContainers, "template", "spec", "containers")).To(Succeed())
-					nextRaw, err := json.Marshal(nextSpec)
-					Expect(err).NotTo(HaveOccurred())
-					Expect(k8sClient.Get(ctx, key, mid)).To(Succeed())
-					mid.Spec.Parameters = runtime.RawExtension{Raw: nextRaw}
-					Expect(k8sClient.Update(ctx, mid)).To(Succeed())
-					_, err = reconcileMiddleware(name, "default")
-					Expect(err).NotTo(HaveOccurred())
-					Expect(k8sClient.Get(ctx, key, primary)).To(Succeed())
-					currentContainers, _, err := unstructured.NestedSlice(primary.Object, "spec", "template", "spec", "containers")
-					Expect(err).NotTo(HaveOccurred())
-					Expect(currentContainers).To(HaveLen(2))
-					for _, item := range currentContainers {
-						current, ok := item.(map[string]any)
-						Expect(ok).To(BeTrue())
-						if current["name"] == "main" {
-							Expect(current["env"]).To(ConsistOf(map[string]any{"name": "KEEP", "value": "old"}, map[string]any{"name": "REMOVE", "value": "old"}))
-						}
+					main, ok := nextContainers[0].(map[string]any)
+					Expect(ok).To(BeTrue())
+					mainEnv, ok := main["env"].([]any)
+					Expect(ok).To(BeTrue())
+					main["env"] = append(mainEnv, map[string]any{"name": "BASELINE", "value": "new"})
+					metrics := map[string]any{"name": "metrics", "image": "registry.k8s.io/pause:3.10"}
+					createBaseline := func(suffix string, containers []any) string {
+						Expect(unstructured.SetNestedSlice(nextSpec, containers, "template", "spec", "containers")).To(Succeed())
+						render, err := json.Marshal(nextSpec)
+						Expect(err).NotTo(HaveOccurred())
+						next := &v1.MiddlewareBaseline{ObjectMeta: metav1.ObjectMeta{Name: name + suffix, Labels: labels}, Spec: v1.MiddlewareBaselineSpec{GVK: baseline.Spec.GVK, Parameters: runtime.RawExtension{Raw: render}}}
+						Expect(k8sClient.Create(ctx, next)).To(Succeed())
+						DeferCleanup(func() { _ = k8sClient.Delete(ctx, next) })
+						return next.Name
 					}
-					// Filtering does not mutate the stored override. Returning the
-					// array to its original base reactivates the adopted env values.
-					Expect(k8sClient.Get(ctx, key, mid)).To(Succeed())
-					Expect(mid.Spec.ReconcileOverrides.SpecPatch.Raw).To(MatchJSON(wantPatch))
-					mid.Spec.Parameters = runtime.RawExtension{Raw: raw}
-					Expect(k8sClient.Update(ctx, mid)).To(Succeed())
-					_, err = reconcileMiddleware(name, "default")
-					Expect(err).NotTo(HaveOccurred())
-					Expect(k8sClient.Get(ctx, key, primary)).To(Succeed())
-					afterReturnToBase, err := json.Marshal(primary.Object["spec"])
-					Expect(err).NotTo(HaveOccurred())
-					Expect(afterReturnToBase).To(MatchJSON(afterResume))
+					render := func(baselineName string, parameters []byte) []corev1.Container {
+						Expect(k8sClient.Get(ctx, key, mid)).To(Succeed())
+						Expect(mid.Spec.ReconcileOverrides.SpecPatch.Raw).To(MatchJSON(wantPatch))
+						mid.Spec.Baseline = baselineName
+						mid.Spec.Parameters = runtime.RawExtension{Raw: parameters}
+						Expect(k8sClient.Update(ctx, mid)).To(Succeed())
+						_, err := reconcileMiddleware(name, "default")
+						Expect(err).NotTo(HaveOccurred(), "reconcile baseline %s", baselineName)
+						var deployment appsv1.Deployment
+						Expect(k8sClient.Get(ctx, key, &deployment)).To(Succeed())
+						Expect(deployment.UID).To(Equal(uid))
+						return deployment.Spec.Template.Spec.Containers
+					}
+					checkMain := func(containers []corev1.Container, cpu string) {
+						Expect(containers).To(HaveLen(2))
+						Expect(containers).To(ContainElement(HaveField("Name", "metrics")))
+						var main corev1.Container
+						Expect(containers).To(ContainElement(HaveField("Name", "main"), &main))
+						Expect(main.Resources.Requests.Cpu().String()).To(Equal(cpu))
+						Expect(main.Env).To(ConsistOf(corev1.EnvVar{Name: "KEEP", Value: "new"}, corev1.EnvVar{Name: "NEW", Value: "added"}, corev1.EnvVar{Name: "BASELINE", Value: "new"}))
+					}
+					withMetrics := createBaseline("-metrics", []any{metrics, main})
+					checkMain(render(withMetrics, nil), "500m")
+					checkMain(render(withMetrics, []byte(`{"template":{"spec":{"containers":[{"name":"main","resources":{"requests":{"cpu":"800m"}}}]}}}`)), "800m")
+					withoutMain := createBaseline("-only-metrics", []any{metrics})
+					Expect(render(withoutMain, nil)).To(ConsistOf(HaveField("Name", "metrics")))
+					original := render(baseline.Name, nil)
+					Expect(original).To(HaveLen(1))
+					Expect(original[0].Resources.Requests.Cpu().String()).To(Equal("500m"))
 				}
 			})
 		}
@@ -390,7 +405,7 @@ var _ = Describe("Suspend reconcile", func() {
 		got := &v1.Middleware{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, got)).To(Succeed())
 		Expect(got.Status.ReconcilePause).NotTo(BeNil())
-		data, err := k8s.NewManagedResourceWriter(k8sClient).LoadReconcilePauseSnapshot(ctx, got, got.Status.ReconcilePause)
+		data, err := apply.NewManagedResourceWriter(k8sClient).LoadReconcilePauseSnapshot(ctx, got, got.Status.ReconcilePause)
 		Expect(err).NotTo(HaveOccurred())
 		snapshotRaw, err := json.Marshal(data.ActualSpec)
 		Expect(err).NotTo(HaveOccurred())

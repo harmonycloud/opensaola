@@ -31,6 +31,7 @@ type MiddlewareConfigurationSpec struct {
 type MiddlewareConfigurationStatus struct {
 	// The generation observed by the deployment controller.
 	// +optional
+	// +kubebuilder:validation:Minimum=0
 	ObservedGeneration int64 `json:"observedGeneration,omitempty" protobuf:"varint,1,opt,name=observedGeneration"`
 
 	// Conditions represent the latest available observations of the configuration's current state.

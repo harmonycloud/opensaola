@@ -26,8 +26,6 @@ import (
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/packages"
 	"github.com/harmonycloud/opensaola/internal/service/status"
-	"github.com/mohae/deepcopy"
-	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -56,57 +54,16 @@ func Check(ctx context.Context, cli client.Client, m *v1.MiddlewareBaseline) err
 var BaselineCache = cache.New[string, v1.MiddlewareBaseline](0)
 
 func Get(ctx context.Context, cli client.Client, name, pkgName string) (v1.MiddlewareBaseline, error) {
-	key := fmt.Sprintf("%s/%s", pkgName, name)
-
-	baseline, err := k8s.GetMiddlewareBaseline(ctx, cli, name)
-	if err != nil && !errors.IsNotFound(err) {
-		return v1.MiddlewareBaseline{}, err
-	}
-	if baseline != nil && baseline.GetLabels()[v1.LabelPackageName] == pkgName {
-		BaselineCache.Set(key, *baseline)
-		return *baseline, nil
-	}
-
-	cached, ok := BaselineCache.Get(key)
-	if ok {
-		result := deepcopy.Copy(cached)
-		middlewareBaseline, ok := result.(v1.MiddlewareBaseline)
-		if !ok {
-			return v1.MiddlewareBaseline{}, fmt.Errorf("cached middlewarebaseline %s has unexpected type %T", name, result)
-		}
-		return middlewareBaseline, nil
-	} else {
-
-		var baselines []*v1.MiddlewareBaseline
-		baselines, err = packages.GetMiddlewareBaselines(ctx, cli, pkgName)
-		if err != nil {
-			return v1.MiddlewareBaseline{}, err
-		}
-		for _, middlewareBaseline := range baselines {
-			if middlewareBaseline.Name == name {
-				var metadata *packages.Metadata
-				metadata, err = packages.GetMetadata(ctx, cli, pkgName)
-				if err != nil {
-					return v1.MiddlewareBaseline{}, err
-				}
-				lbs := make(labels.Set)
-				lbs[v1.LabelComponent] = metadata.Name
-				lbs[v1.LabelPackageVersion] = metadata.Version
-				lbs[v1.LabelPackageName] = pkgName
-				middlewareBaseline.Labels = lbs
-				BaselineCache.Set(key, *middlewareBaseline)
-				result := deepcopy.Copy(*middlewareBaseline)
-				copied, ok := result.(v1.MiddlewareBaseline)
-				if !ok {
-					return v1.MiddlewareBaseline{}, fmt.Errorf("middlewarebaseline %s copy has unexpected type %T", name, result)
-				}
-				return copied, nil
-			}
-		}
-	}
-
-	return v1.MiddlewareBaseline{}, fmt.Errorf("middlewarebaseline %s not found", name)
-
+	return packages.CachedLoader[v1.MiddlewareBaseline, *v1.MiddlewareBaseline]{
+		Cache:      BaselineCache,
+		GetCluster: k8s.GetMiddlewareBaseline,
+		FindInPackage: func(ctx context.Context, cli client.Client, p, n string) (*v1.MiddlewareBaseline, error) {
+			return packages.FindByName(ctx, cli, p, n, packages.GetMiddlewareBaselines)
+		},
+		NotFoundError: func(n, _ string) error {
+			return fmt.Errorf("middlewarebaseline %s not found", n)
+		},
+	}.Get(ctx, cli, name, pkgName)
 }
 
 // Deploy deploys a MiddlewareBaseline

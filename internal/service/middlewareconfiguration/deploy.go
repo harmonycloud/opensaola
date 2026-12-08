@@ -23,6 +23,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -147,7 +148,7 @@ func handleRenderedConfiguration(ctx context.Context, cli client.Client, owner m
 			Namespace: obj.GetNamespace(), Name: obj.GetName(), OwnerUID: owner.GetUID(),
 			Namespaced: resourceIsNamespaced, DisablePolicy: disablePolicy, ControllerReferenceRequired: &requireController,
 		}
-		writer := k8s.NewManagedResourceWriter(cli)
+		writer := apply.NewManagedResourceWriter(cli)
 		if seen != nil {
 			key := renderedConfigurationResourceKey(entry)
 			if other, found := seen[key]; found {
@@ -222,7 +223,7 @@ func prepareConfigurationWrite(ctx context.Context, cli client.Client, ownerObj 
 			uid = live.GetUID()
 		}
 		if prepared {
-			if uid != observedUID && !(observedUID == "" && live != nil && live.GetAnnotations()[v1.AnnotationConfigurationWriteID] == token && k8s.HasConfigurationCreateReceipt(live, token)) {
+			if uid != observedUID && !(observedUID == "" && live != nil && live.GetAnnotations()[v1.AnnotationConfigurationWriteID] == token && apply.HasConfigurationCreateReceipt(live, token)) {
 				return fmt.Errorf("configuration target changed during publication: %s", client.ObjectKeyFromObject(obj))
 			}
 			return nil

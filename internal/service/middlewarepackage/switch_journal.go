@@ -27,7 +27,7 @@ import (
 	"io"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/service/packages"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -137,7 +137,7 @@ func readSwitchPart(ctx context.Context, reader client.Reader, record *corev1.Se
 }
 
 func readSwitchJournal(ctx context.Context, cli client.Client, component string) (*corev1.Secret, *switchJournal, error) {
-	reader := k8s.NewManagedResourceWriter(cli).Reader
+	reader := apply.NewManagedResourceWriter(cli).Reader
 	record := new(corev1.Secret)
 	err := reader.Get(ctx, client.ObjectKey{Namespace: packages.DataNamespace, Name: switchRecordName(component)}, record)
 	if err != nil {
@@ -211,7 +211,7 @@ func stageSwitchSnapshot(ctx context.Context, cli client.Client, record *corev1.
 			if !apierrors.IsAlreadyExists(err) {
 				return nil, err
 			}
-			existing, err := readSwitchPart(ctx, k8s.NewManagedResourceWriter(cli).Reader, record, name)
+			existing, err := readSwitchPart(ctx, apply.NewManagedResourceWriter(cli).Reader, record, name)
 			if err != nil {
 				return nil, err
 			}

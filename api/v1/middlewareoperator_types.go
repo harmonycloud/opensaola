@@ -50,6 +50,7 @@ type MiddlewareOperatorSpec struct {
 type MiddlewareOperatorStatus struct {
 	// The generation observed by the deployment controller.
 	// +optional
+	// +kubebuilder:validation:Minimum=0
 	ObservedGeneration int64 `json:"observedGeneration,omitempty" protobuf:"varint,1,opt,name=observedGeneration"`
 
 	// Conditions represent the latest available observations of the operator's current state.
@@ -83,6 +84,7 @@ type MiddlewareOperatorStatus struct {
 	RenderedConfigurationResources []RenderedConfigurationResource `json:"renderedConfigurationResources,omitempty"`
 	// RenderedConfigurationResourcesGeneration is the generation that last successfully reconciled the inventory.
 	// It prevents an older status writer from overwriting a newer inventory snapshot.
+	// +kubebuilder:validation:Minimum=0
 	RenderedConfigurationResourcesGeneration int64 `json:"renderedConfigurationResourcesGeneration,omitempty"`
 }
 

@@ -41,7 +41,9 @@ type MiddlewareSpec struct {
 	// The schema varies by middleware type; common fields include port, password, and tuning knobs.
 	// Example: {"port": 6379, "maxmemory": "256mb", "databases": 16}
 	Parameters runtime.RawExtension `json:"parameters,omitempty"`
-	// ReconcileOverrides is an OpenSaola-managed RFC 7396 JSON Merge Patch
+	// ReconcileOverrides is the v1.4-compatible mirror of the adopted primary
+	// resource override in Status.ReconcileOverridesSecret. Existing instances
+	// are imported on first reconcile. It is an OpenSaola-managed RFC 7396 JSON Merge Patch
 	// applied to the rendered primary custom-resource spec after Baseline and
 	// template rendering. It persists accepted changes to the live primary CR
 	// made during a reconciliation pause when they cannot safely be represented
@@ -89,6 +91,7 @@ type ReconcilePauseStatus struct {
 	// recreated actual resource during the pause.
 	ResourceUID string `json:"resourceUID,omitempty"`
 	// Generation is the Middleware generation at snapshot capture time.
+	// +kubebuilder:validation:Minimum=0
 	Generation int64 `json:"generation,omitempty"`
 	// Hash is the SHA-256 of the complete Secret record and makes its identity
 	// visible to operators and conflict-safe updates.
@@ -105,6 +108,7 @@ type ReconcilePauseStatus struct {
 type MiddlewareStatus struct {
 	// The generation observed by the deployment controller.
 	// +optional
+	// +kubebuilder:validation:Minimum=0
 	ObservedGeneration int64 `json:"observedGeneration,omitempty" protobuf:"varint,1,opt,name=observedGeneration"`
 
 	// Conditions represent the latest available observations of the middleware's current state.
@@ -129,11 +133,16 @@ type MiddlewareStatus struct {
 	RenderedConfigurationResources []RenderedConfigurationResource `json:"renderedConfigurationResources,omitempty"`
 	// RenderedConfigurationResourcesGeneration is the generation that last successfully reconciled the inventory.
 	// It prevents an older status writer from overwriting a newer inventory snapshot.
+	// +kubebuilder:validation:Minimum=0
 	RenderedConfigurationResourcesGeneration int64 `json:"renderedConfigurationResourcesGeneration,omitempty"`
 
 	// ReconcilePause stores the durable baseline used to safely merge primary
 	// custom-resource changes made during a suspend-reconcile window.
 	ReconcilePause *ReconcilePauseStatus `json:"reconcilePause,omitempty"`
+
+	// ReconcileOverridesSecret names the verified, immutable Secret containing
+	// the current adopted override in this namespace. It outlives a pause.
+	ReconcileOverridesSecret string `json:"reconcileOverridesSecret,omitempty"`
 }
 
 // CustomResources holds the status of custom sub-resources created by the middleware operator.
@@ -145,6 +154,7 @@ type CustomResources struct {
 	// Resources holds the compute resource requirements (CPU, memory) of the custom resources.
 	Resources v1.ResourceRequirements `json:"resources,omitempty"`
 	// Replicas is the number of replicas reported by the custom resources.
+	// +kubebuilder:validation:Minimum=0
 	Replicas int `json:"replicas,omitempty"`
 	// Reason provides a human-readable explanation of the current phase.
 	Reason string `json:"reason,omitempty"`
@@ -169,6 +179,8 @@ type Gossip struct {
 	// AdvertiseAddress is the address this node advertises to peers for gossip communication.
 	AdvertiseAddress string `json:"advertiseAddress,omitempty"`
 	// AdvertisePort is the port this node advertises to peers for gossip communication.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=65535
 	AdvertisePort int64 `json:"advertisePort,omitempty"`
 	// Phase is the current phase of the gossip protocol.
 	Phase string `json:"phase,omitempty"`

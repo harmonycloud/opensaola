@@ -19,6 +19,7 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/harmonycloud/opensaola/internal/k8s/kubeclient"
@@ -30,7 +31,6 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/tools/cache"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -50,20 +50,16 @@ func NewInformerOptUnit(ctx context.Context, cli client.Client, stopCh <-chan st
 		}
 	}()
 
-	dynClient, err := kubeclient.GetDynClient()
+	dynClient, err := kubeclient.GetWatchDynClient()
 	if err != nil {
 		logger.Error(err, "Error building dynamic clientset")
 		return err
 	}
 
 	resyncPeriod := 30 * time.Second
-	cfg, err := ctrl.GetConfig()
+	discoveryClient, err := kubeclient.GetDiscoveryClient()
 	if err != nil {
-		return fmt.Errorf("get kubeconfig error: %w", err)
-	}
-	discoveryClient, err := discovery.NewDiscoveryClientForConfig(cfg)
-	if err != nil {
-		return fmt.Errorf("new discovery client error: %w", err)
+		return fmt.Errorf("get discovery client error: %w", err)
 	}
 	gvr, err := GetGroupVersionResource(discoveryClient, gvk)
 	if err != nil {
@@ -138,6 +134,9 @@ func GetGroupVersionResource(client discovery.ServerResourcesInterface, gvk sche
 	}
 
 	for _, resource := range resourceList.APIResources {
+		if strings.Contains(resource.Name, "/") {
+			continue
+		}
 		if resource.Kind == gvk.Kind {
 			return schema.GroupVersionResource{
 				Group:    gvk.Group,

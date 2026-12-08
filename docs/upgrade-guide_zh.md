@@ -31,17 +31,21 @@ kubectl get mob -o yaml > middlewareoperatorbaseline-backup.yaml
 kubectl get ma -A -o yaml > middlewareaction-backup.yaml
 kubectl get mab -o yaml > middlewareactionbaseline-backup.yaml
 kubectl get mp -o yaml > middlewarepackage-backup.yaml
-kubectl get mc -o yaml > middlewareconfiguration-backup.yaml
+kubectl get mcf -o yaml > middlewareconfiguration-backup.yaml
 ```
+
+备份有效的 `status.reconcilePause.snapshotSecret` 引用及其同命名空间 Secret。v1.4.0 至 v1.5.2 的长期采纳值在 MID 的 `spec.reconcileOverrides`；自 v1.6.0 起的目标控制器还需要对应 CRD，并用 `status.reconcileOverridesSecret` 引用独立的长期 Secret。升级后备份该引用和记录。v1.4.0 已开始的有效实际快照可继续恢复。更早、仅含 `desiredSpec` 的旧暂停应在原控制器结束。[暂停与恢复手册](reconcile-suspension_zh.md)
 
 ### 2. 检查当前版本
 
+示例使用名为 `opensaola` 的 Helm release。先将 `operator_ns` 设为该 release 所在的命名空间。
+
 ```bash
 # Check the running operator version
-helm list -n <operator-namespace>
+helm list -n "$operator_ns"
 
 # Check the operator pod image version
-kubectl get deployment opensaola -n <operator-namespace> -o jsonpath='{.spec.template.spec.containers[0].image}'
+kubectl get deployment opensaola -n "$operator_ns" -o jsonpath='{.spec.template.spec.containers[0].image}'
 ```
 
 ### 3. 查看 CHANGELOG 中的破坏性变更
@@ -59,7 +63,7 @@ kubectl get deployment opensaola -n <operator-namespace> -o jsonpath='{.spec.tem
 kubectl top nodes
 
 # Check existing operator pod resource usage
-kubectl top pod -l app.kubernetes.io/name=opensaola -n <operator-namespace>
+kubectl top pod -l app.kubernetes.io/name=opensaola -n "$operator_ns"
 ```
 
 ### 5. 验证所有中间件实例状态健康
@@ -79,111 +83,104 @@ kubectl get mid -A -o jsonpath='{range .items[?(@.status.state!="Available")]}{.
 
 ## 升级 OpenSaola Operator
 
-### 步骤 1：拉取最新源码分支
+### 步骤 1：选定目标 Chart 和控制器版本
+
+令 `chart_version` 为选定正式 Chart 的版本，核对 `appVersion` 与目标控制器。离线安装使用已经核实的同版本 Chart 归档。
 
 ```bash
-git pull --ff-only
+helm show chart oci://ghcr.io/harmonycloud/charts/opensaola --version "$chart_version"
 ```
 
 ### 步骤 2：查看新版本的配置值
 
 ```bash
-# 查看当前源码中的默认 values
-helm show values ./chart/opensaola
+# 查看选定正式 Chart 的默认 values
+helm show values oci://ghcr.io/harmonycloud/charts/opensaola --version "$chart_version"
 
 # 导出当前 release 的自定义 values，便于对比
-helm get values opensaola -n <operator-namespace> > current-values.yaml
+helm get values opensaola -n "$operator_ns" -o yaml > current-values.yaml
 ```
 
 ### 步骤 3：执行升级
 
+升级前核对 `current-values.yaml` 中的仓库及 `image.tag`，已有 tag 覆盖需与目标镜像一致。使用离线归档时将 OCI 引用换成本地 Chart 文件路径，省略 `--version`。
+
 ```bash
-# 使用现有自定义 values 升级
-helm upgrade --install opensaola ./chart/opensaola \
-  --namespace <operator-namespace> \
-  --create-namespace \
+helm upgrade opensaola oci://ghcr.io/harmonycloud/charts/opensaola \
+  --version "$chart_version" \
+  --namespace "$operator_ns" \
   -f current-values.yaml \
   --wait \
   --timeout 5m
-
-# 或者通过 --set 覆盖具体配置
-helm upgrade --install opensaola ./chart/opensaola \
-  --namespace <operator-namespace> \
-  --create-namespace \
-  --set image.tag=<new-tag> \
-  --wait \
-  --timeout 5m
-
-# 从源码目录部署时，这个包装命令会在可用时使用当前分支名作为镜像 tag
-make helm-deploy
 ```
 
 ### 步骤 4：验证 CRD 更新
 
-CRD 通过升级前的 Helm hook（一个 `kubectl apply` Job）进行管理。该 hook 在主 chart 资源升级之前运行。
+使用默认 CRD 管理方式时，Helm 先通过 `kubectl apply` Job 更新 CRD，再升级控制器。对照选定版本的 CRD 检查实际 schema，例如 v1.5.2 的 `pendingConfigurationWrite` 或 v1.6.0 的 `reconcileOverridesSecret`。
 
 ```bash
-# Verify CRDs are at the expected version
-kubectl get crds | grep middleware.cn
-
-# Check CRD details
-kubectl get crd middlewares.middleware.cn -o jsonpath='{.metadata.resourceVersion}'
+kubectl wait --for=condition=Established crd/middlewares.middleware.cn crd/middlewareoperators.middleware.cn --timeout=60s
+kubectl get crd middlewares.middleware.cn -o json | jq '.spec.versions[] | select(.served) | {name, storage, statusFields: (.schema.openAPIV3Schema.properties.status.properties | keys)}'
 ```
 
 ---
 
 ## 升级中间件软件包
 
-中间件软件包（如 Redis、MySQL）的升级独立于 OpenSaola operator。升级通过 Middleware 和 MiddlewareOperator 资源上的 Annotation 触发。
+以下步骤适用于源包已启用、已有 MID 且源和目标版本支持当前应用版本、拓扑及持久数据的情况。先从业务 Service 写入并读回一条可辨认的数据，记录原 MID、主资源、需保留 PVC 的 UID 以及适用的 MO 和基线。后续各阶段读回同一条数据。无状态服务可选定一条有明确预期的真实请求，在每阶段重复验证。
 
-### 步骤 1：上传新版本的软件包
+### 步骤 1：安装尚未发布的目标版本
 
-使用 `saola-cli` 上传新版本的软件包：
+将 `target_dir` 指向目标包目录，`pkg_ns` 设为平台的包数据命名空间。目标包的 `metadata.yaml` 保持同一组件 `name`，使用新的包 `version`。
 
 ```bash
-saola package upload --path <package-directory>
+saola install "$target_dir" --pkg-namespace "$pkg_ns" --wait 5m
 ```
 
-这将在数据命名空间中创建或更新一个包含新软件包内容的 Secret。
+省略 `--name` 会创建目标自己的 Secret，名称为小写的 `<name>-<version>`。源包保持启用，由控制器发布目标定义、启用目标包并停用源包。源归档仍供引用它的实例使用。若目标包已启用且内容符合预期，可直接检查发布结果。
+
+正式 saola-cli v1.1.0 的 `saola upgrade <目录>` 也会创建尚不存在的目标 Secret；目标名称已存在时，它会删除并重建该 Secret。跨版本发布需保留源归档，勿将源 Secret 名作为目标的 `--name`。
 
 ### 步骤 2：验证新软件包已发布
 
-```bash
-# Check the new MiddlewarePackage
-kubectl get mp -l middleware.cn/packageversion=<new-version>
-
-# Verify baselines are created
-kubectl get mb -l middleware.cn/packageversion=<new-version>
-kubectl get mob -l middleware.cn/packageversion=<new-version>
-```
-
-### 步骤 3：触发中间件升级
-
-设置 `middleware.cn/update` 和 `middleware.cn/baseline` Annotation 以触发升级：
+`component` 和 `target_version` 分别取自目标包 `metadata.yaml` 的 `name`、`version`。组件标签保留大小写。
 
 ```bash
-# Upgrade a MiddlewareOperator
-kubectl annotate mo <name> -n <namespace> \
-  middleware.cn/update=<new-version> \
-  middleware.cn/baseline=<new-operator-baseline-name>
-
-# Upgrade a Middleware
-kubectl annotate mid <name> -n <namespace> \
-  middleware.cn/update=<new-version> \
-  middleware.cn/baseline=<new-baseline-name>
+kubectl get secret -n "$pkg_ns" -l "middleware.cn/component=$component" -L middleware.cn/packageversion,middleware.cn/enabled
+kubectl get mp,mb,mob -l "middleware.cn/component=$component,middleware.cn/packageversion=$target_version" -L middleware.cn/packagename
 ```
 
-### 步骤 4：监控升级过程
+核对目标 Secret 的启用标签为 `true`、旧 Secret 仍存在且已撤下启用标记、选定基线归属目标包。此时原实例仍引用源包，先通过 Service 复核升级前的业务结果。
+
+### 步骤 3：依次升级匹配的 MO 和原 MID
+
+设置实例命名空间 `ns`、原 MO 名 `mo` 和原 MID 名 `mid`。对于 Operator 模式，MID 的 `spec.operatorBaseline.name` 对应 MO 的 `spec.baseline`。若需要改选基线，在相应命令添加 `--baseline` 和目标基线名。
 
 ```bash
-# Watch the state transition
-kubectl get mid <name> -n <namespace> -w
-
-# Check the Updating condition
-kubectl get mid <name> -n <namespace> -o jsonpath='{.status.conditions}' | jq '.[] | select(.type == "Updating")'
+# 仅 Operator 模式执行
+saola upgrade operator "$mo" -n "$ns" --to-version "$target_version" --wait 5m
 ```
 
-资源将经历以下状态转换：`Available` -> `Updating` -> `Available`（成功时）或 `Unavailable`（失败时）。
+核实原 MO 已选定目标包和基线，主 Deployment 完成目标镜像的滚动更新，源版本 MID 仍能提供原业务结果。MO 切包保留 `globe` 和 `preActions`，其余字段从目标基线重新生成。升级前记录需要继续使用的 Deployment、权限及附加配置覆盖，按实际需要重新声明并核实。
+
+```bash
+saola upgrade middleware "$mid" -n "$ns" --to-version "$target_version" --wait 5m
+kubectl get mid "$mid" -n "$ns" -o json | jq '{
+  uid: .metadata.uid, package: .metadata.labels["middleware.cn/packagename"],
+  version: .metadata.labels["middleware.cn/packageversion"], baseline: .spec.baseline,
+  generation: .metadata.generation, observed: .status.observedGeneration,
+  state: .status.state, conditions: .status.conditions}'
+```
+
+直接 GVK 模式从原 MID 这一步开始升级实例。核对目标版本、基线、当前代对应的状态和下层目标字段，确认原 MID、主资源和保留卷的身份，并从业务 Service 和相关后端读回升级前的数据。同名基线升级可能保持同一 generation。若目标发布或 MO 因镜像拉取受阻，记录实际事件和未执行的后续阶段。
+
+### 步骤 4：区分切包前失败与切包后重试
+
+切包前，目标包安装失败可能使旧 MID 回到 Available；正式 saola-cli v1.1.0 的 `--wait` 可能报成功。核对目标包 Secret 的安装错误、原 MID 的版本和实际工作负载后再判定本次升级。
+
+切包后，v1.5.2 同名基线的主资源写入失败可能在故障解除后仍未继续。自 v1.6.0 起新增 `middleware.cn/pending-upgrade` 注解，记录 MID 与 MO 切包后的目标包、基线和发布进度。临时错误时对象保持未收敛状态，故障解除后在同一 generation 接续，确认发布完成后自动清除记录。
+
+在带上述进度记录的版本，前置命令的执行结果和 CUE 输出保存在 MID 所在命名空间的专用 Secret 中。每个 MID 只保留最近一次有前置动作的升级记录。若控制器在命令执行与保存结果之间中断，MID 的原因会显示 `unconfirmed`。此时应先核对命令对外部系统的实际影响，再决定是否重新发起升级。
 
 ---
 
@@ -195,13 +192,14 @@ kubectl get mid <name> -n <namespace> -o jsonpath='{.status.conditions}' | jq '.
 
 ```bash
 # Verify the operator pod is running
-kubectl get pods -l app.kubernetes.io/name=opensaola -n <operator-namespace>
+kubectl get pods -l app.kubernetes.io/name=opensaola -n "$operator_ns"
 
 # Check for any restarts
-kubectl describe pod -l app.kubernetes.io/name=opensaola -n <operator-namespace> | grep -A2 "Restart Count"
+kubectl describe pod -l app.kubernetes.io/name=opensaola -n "$operator_ns" | grep -A2 "Restart Count"
 
-# Verify the new image is running
-kubectl get pods -l app.kubernetes.io/name=opensaola -n <operator-namespace> -o jsonpath='{.items[0].spec.containers[0].image}'
+# Verify the manager image and running image ID on every release Pod
+kubectl get pods -n "$operator_ns" -l app.kubernetes.io/instance=opensaola,app.kubernetes.io/name=opensaola -o json |
+  jq -r '.items[] | .metadata.name as $pod | .status.containerStatuses[]? | select(.name == "manager") | [$pod, .image, .imageID, .ready] | @tsv'
 ```
 
 ### 验证 CRD 版本
@@ -233,7 +231,7 @@ kubectl get mp -o custom-columns='NAME:.metadata.name,STATE:.status.state'
 ### 检查 operator 日志中的错误
 
 ```bash
-kubectl logs -l app.kubernetes.io/name=opensaola -n <operator-namespace> --tail=200 | grep -i "error\|fail\|panic"
+kubectl logs -l app.kubernetes.io/name=opensaola -n "$operator_ns" --tail=200 | grep -i "error\|fail\|panic"
 ```
 
 ---
@@ -242,45 +240,35 @@ kubectl logs -l app.kubernetes.io/name=opensaola -n <operator-namespace> --tail=
 
 ### 回滚 operator
 
+回退前先核对下方 CRD 与写入历史限制。使用 `helm history` 选定可回退的修订号并设置 `revision`。
+
 ```bash
 # View Helm release history
-helm history opensaola -n <operator-namespace>
+helm history opensaola -n "$operator_ns"
 
 # Rollback to a previous revision
-helm rollback opensaola <revision-number> -n <operator-namespace>
+helm rollback opensaola "$revision" -n "$operator_ns"
 
 # Verify the rollback
-helm list -n <operator-namespace>
-kubectl get pods -l app.kubernetes.io/name=opensaola -n <operator-namespace>
+helm list -n "$operator_ns"
+kubectl get pods -l app.kubernetes.io/name=opensaola -n "$operator_ns"
 ```
 
 ### CRD 回滚注意事项
 
-CRD **不会**被 `helm rollback` 自动回滚，因为它们是通过升级前的 hook Job 应用的。如果新版本的 CRD 是向后兼容的（即仅添加了新的可选字段），则不需要回滚 CRD。如果新版本的 CRD 引入了破坏性变更：
+默认 Chart 开启 `kubectl.installCRDs`，`pre-rollback` Job 会应用目标修订版随包交付的 CRD。自行管理 CRD 或禁用该钩子时，按实际安装方式处理。
 
-1. 手动应用旧版本的 CRD 定义：
-   ```bash
-   kubectl apply -f <old-crd-definitions-directory>/
-   ```
-2. 验证现有资源在旧版本 CRD schema 下仍然有效
+回退到 v1.4.0 前，先让在途恢复完成，确认已采纳的最新值或撤销结果已同步至 `spec.reconcileOverrides`。旧控制器通过这个兼容字段读取采纳结果。切换期间，同一时间只运行一个负责写入的控制器版本。还要核对普通受管资源的写入历史：v1.5.0 起生成的 v2 历史会阻止 v1.4.0 继续更新相应资源。回退 CRD 和镜像不会转换这些历史，详见[写入历史的回退限制](resource-intent_zh.md#回退)。
 
 ### 回滚中间件软件包
 
-中间件软件包的升级可以通过重新触发升级到先前版本来回滚：
+确认该包、厂商 Operator 与业务数据支持回退到选定版本后，启用经核实的旧版本归档，再切换匹配的 MO 和原 MID，逐阶段检查实际版本、对象和数据。若原归档仍存在且已停用，可以在核实包数据命名空间、名称和版本后，通过安装注解请求重新启用它。
 
 ```bash
-# Set the update annotation to the previous version
-kubectl annotate mid <name> -n <namespace> \
-  middleware.cn/update=<previous-version> \
-  middleware.cn/baseline=<previous-baseline-name> \
-  --overwrite
+kubectl annotate secret "$previous_archive" -n "$pkg_ns" middleware.cn/install=true --overwrite
 ```
 
-或者，如果升级 Annotation 仍然存在且升级尚未完成，可以移除它们来中止升级：
-
-```bash
-kubectl annotate mid <name> -n <namespace> middleware.cn/update- middleware.cn/baseline-
-```
+确认启用状态和基线归属后再切实例。正在进行的升级应先核实实际包、下层写入和前置动作；移除请求注解没有撤销已完成步骤或恢复旧数据的作用。
 
 ---
 
@@ -293,6 +281,8 @@ kubectl annotate mid <name> -n <namespace> middleware.cn/update- middleware.cn/b
 - 卸载 Helm release 时 CRD **不会被删除**（这是 Helm 对 CRD 的标准行为）
 
 ### 向后兼容性规则
+
+下表描述 Kubernetes API 对 CRD 结构的兼容性。对已有写入历史的对象还要验证控制器能否在新模型上继续写：v1.5.2 可能因旧指纹与新模型不同拒绝一次 API 可接受的更新。使用目标平台从已有实例验证实际写入和数据读回。
 
 | 变更类型 | 是否向后兼容？ | 说明 |
 |---------|--------------|------|
@@ -326,7 +316,7 @@ kubectl annotate mid <name> -n <namespace> middleware.cn/update- middleware.cn/b
 | 症状 | 可能原因 | 解决方案 |
 |-----|---------|---------|
 | 新 Pod 卡在 `CrashLoopBackOff` | 缺少 CRD 或配置不兼容 | 使用 `--previous` 参数检查 Pod 日志 |
-| CRD hook Job 失败 | RBAC 或网络问题 | 检查 Job 日志：`kubectl logs job/opensaola-crd-install -n <ns>` |
+| CRD hook Job 失败 | RBAC 或网络问题 | 检查 Job 日志：`kubectl logs job/opensaola-install-crds -n "$operator_ns"` |
 | 升级后现有资源变为 `Unavailable` | 破坏性 CRD 变更或 reconcile 逻辑变更 | 检查 Condition，查看发布说明 |
 
 ### 软件包升级问题
@@ -335,7 +325,7 @@ kubectl annotate mid <name> -n <namespace> middleware.cn/update- middleware.cn/b
 |-----|---------|---------|
 | Middleware 卡在 `Updating` 状态 | 新 Baseline 未找到或模板错误 | 检查 `Updating` Condition 消息 |
 | 升级 Annotation 被忽略 | 资源因先前尝试已处于 `Updating` 状态 | 先检查并解决当前状态 |
-| 新 Baseline 未创建 | Package Secret 缺少 Label 或已损坏 | 使用 `saola-cli` 重新上传 |
+| 新 Baseline 未创建 | Package Secret 缺少 Label 或已损坏 | 检查目标 Secret 的安装错误和包定义；修正内容后用新包版本发布 |
 
 ### 延伸阅读
 

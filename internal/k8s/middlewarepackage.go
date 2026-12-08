@@ -20,10 +20,7 @@ import (
 	"context"
 	"fmt"
 
-	"k8s.io/apimachinery/pkg/types"
-
 	"github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/cache"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/retry"
@@ -75,8 +72,6 @@ func UpdateMiddlewarePackage(ctx context.Context, cli client.Client, m *v1.Middl
 	})
 }
 
-var MiddlewarePackageCache = cache.New[string, v1.MiddlewarePackage](0)
-
 // GetMiddlewarePackage retrieves a MiddlewarePackage.
 func GetMiddlewarePackage(ctx context.Context, cli client.Client, name string) (*v1.MiddlewarePackage, error) {
 	m := new(v1.MiddlewarePackage)
@@ -87,8 +82,6 @@ func GetMiddlewarePackage(ctx context.Context, cli client.Client, name string) (
 		if err != nil {
 			return fmt.Errorf("get middleware package error: %w", err)
 		}
-		// Cache the MiddlewarePackage
-		MiddlewarePackageCache.Set(types.NamespacedName{Name: name}.String(), *m)
 		return nil
 	})
 }
@@ -120,9 +113,9 @@ func UpdateMiddlewarePackageStatus(ctx context.Context, cli client.Client, m *v1
 			now *v1.MiddlewarePackage
 			err error
 		)
-		if attempt > 0 && statusAPIReader != nil {
+		if reader := getStatusAPIReader(); attempt > 0 && reader != nil {
 			now = new(v1.MiddlewarePackage)
-			if err = statusAPIReader.Get(ctx, client.ObjectKey{Name: m.Name}, now); err != nil {
+			if err = reader.Get(ctx, client.ObjectKey{Name: m.Name}, now); err != nil {
 				return fmt.Errorf("get middleware package error: %w", err)
 			}
 		} else {

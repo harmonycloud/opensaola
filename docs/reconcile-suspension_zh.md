@@ -12,7 +12,7 @@
 - 不自动采纳 CR metadata、Configuration、PreAction 或 MiddlewareOperator 的变更；这些资源需要分别回写期望配置。
 - 暂停开始时的实际 `spec` 和旧 overrides 保存在 MID 同命名空间的不可变 Secret，复用快速 zstd 压缩（压缩无收益时保存 JSON）。`.status.reconcilePause` 只保存 `snapshotSecret` 引用、目标身份、hash 和时间，不保存完整内容，也不依赖进程内缓存。
 - 不设应用层快照大小上限，由 Kubernetes 校验存储后的 Secret 和资源大小。暂停开始时通过 GET 保存实际 `spec`；恢复时只比较该快照与当前实际 `spec`。暂停前已存在且没有变化的默认字段、`null` 和已有漂移不会采纳到 MID。关联列表按 API schema 的键比较，set 按成员比较，schema 声明为 atomic 的值按整体处理。
-- 若主 CR 被删除重建，或 GVK、名称、命名空间发生变化，恢复会失败关闭，绝不会把补丁套用到另一个对象。
+- 暂停期间切换同一 CRD 的 API 版本时，`merge` 核对对象 UID、管理者和新旧字段结构。在 `None` 转换下可沿用兼容的暂停快照和已采纳修改。主 CR 被替换、字段无法对应或使用无法验证的转换 Webhook 时，恢复停在原快照。
 
 ## MID：暂停、修改和合并恢复
 
@@ -57,7 +57,7 @@ kubectl annotate mid <mid-name> -n <namespace> \
   middleware.cn/resume-policy=merge --overwrite
 ```
 
-控制器比较暂停开始时的实际 `spec` 和恢复前的实际 `spec`，将期间新增、修改、删除的差异应用到当前渲染期望，再写入 `spec.reconcileOverrides`。仅在实际发生变化的路径上采纳当前 CR 值；当前 MID 的其他配置保留。暂停期间同一路径也修改了 MID 时，本次 `merge` 以 CR 的期间变更为准；后续显式 MID/Baseline 修改仍按既有规则优先。
+控制器比较暂停开始时的实际 `spec` 和恢复前的实际 `spec`，将期间新增、修改、删除的差异应用到当前渲染期望，将需要保留的差异写入持久 Secret，并同步到 `spec.reconcileOverrides` 供 v1.4.0 读取。仅在实际发生变化的路径上采纳当前 CR 值；当前 MID 的其他配置保留。暂停期间同一路径也修改了 MID 时，本次 `merge` 以 CR 的期间变更为准；后续显式 MID/Baseline 修改仍按既有规则优先。
 
 下一次主 CR 写入前，会再次核对实际 `spec` 没有变化；若再次修改，重新计算差异。快照 Secret 中的 `previousOverrides` 保存暂停前已有的采纳补丁，重试从它开始计算，避免留下已被撤回的中间修改。
 
@@ -68,12 +68,23 @@ kubectl get mid <mid-name> -n <namespace> -o json | jq '{
   suspend: .metadata.annotations["middleware.cn/suspend-reconcile"],
   resumePolicy: .metadata.annotations["middleware.cn/resume-policy"],
   reconcilePause: .status.reconcilePause,
+  overridesSecret: .status.reconcileOverridesSecret,
   conditions: [.status.conditions[] | select(.type == "ReconcilePaused" or .type == "ReconcileAdoption")],
   reconcileOverrides: .spec.reconcileOverrides
 }'
 ```
 
-成功后控制器会清理 status 中的快照引用、两个恢复注解，并删除本次暂停 Secret。删除失败或进程中断留下的记录由已有后台回收器重试清理（默认每 10 分钟扫描、至少保留 30 分钟）；仍被暂停会话引用的 Secret 不会因时间过长被删除。MID 删除时，Secret 随 controller ownerReference 自动回收。Secret 缺失、身份不符或 hash 异常时，`merge` 保持保护，不会在恢复时重拍快照。`spec.reconcileOverrides` 可以继续存在，用于保存已采纳的暂停期间差异；只有 MID/Baseline 后续在同一路径显式变更期望态时，才会覆盖该路径。
+恢复成功后，控制器清理快照引用和两个恢复注解，并删除本次暂停的 Secret。删除失败或进程中断后，后台回收器会重试（默认每 10 分钟扫描，记录至少保留 30 分钟）。仍被暂停会话引用的快照会持续保留。MID 删除时，Kubernetes 根据 controller ownerReference 回收 Secret。暂停快照缺失、身份不符或校验失败时，`merge` 会停止，直到原快照恢复。
+
+需要保留的差异会写入单独的持久 Secret，并同步到旧版读取的 `spec.reconcileOverrides`。记录中的 `baseSpec` 是合并时应用采纳值之前渲染出的完整主资源 `.spec`，例如 Deployment 的 Pod 模板也在其中。`specPatch` 是相对这份 `baseSpec` 的 JSON Merge Patch。采纳的值作用于主资源，MID 的 `.spec.parameters` 仍由用户声明。
+
+后续渲染按 API schema 的列表键匹配成员。暂停时将 `main` 的 CPU 从 `100m` 调到 `500m` 后，新基线新增 `metrics` 时，`main` 继续使用 `500m`。若新基线或 MID 将同一 CPU 改为 `800m`，则使用 `800m`。集合按成员值比较，原子列表按整个列表比较。
+
+### 从 v1.4.0 接管已有实例
+
+先安装对应版本的 MID CRD。控制器首次接管时会将旧字段中的完整记录保存到 MID 同命名空间的不可变 Secret，读回验证后在 `status.reconcileOverridesSecret` 登记名称。此前没有采纳记录的 MID 跳过迁移。正在暂停的实例继续使用原 `status.reconcilePause.snapshotSecret`、目标 UID 和校验值。
+
+恢复完成后，`status.reconcileOverridesSecret` 指向持续生效的记录。后续整段更新 MID spec 漏掉兼容字段时，控制器从这份记录修复旧字段。每次新采纳或撤销都会同步旧字段。撤销期间保留空记录，确认旧字段也清空后才移除引用。当前引用的 Secret 缺失、校验失败或所有者不符时，控制器停止该 MID 的正常发布并产生 `ReconcileOverridesUnavailable` 事件。可从备份恢复同名、同实例的已验证记录。MID 删除时由 Kubernetes 回收其 Secret，失效的旧记录由平台后台回收。
 
 ## MID：明确放弃暂停期间改动
 

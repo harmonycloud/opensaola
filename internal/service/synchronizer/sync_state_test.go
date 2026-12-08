@@ -19,21 +19,24 @@ package synchronizer
 import (
 	"context"
 	"testing"
+
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 func TestSyncCustomResourceSession_OldReleasePreservesReplacement(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: "test.io", Version: "v1", Kind: "Demo"}
 	key := t.Name()
 	t.Cleanup(func() {
 		StopSyncCustomResource(key)
 	})
 
-	first, owner, err := acquireSyncCustomResourceSession(context.Background(), key)
+	first, owner, err := acquireSyncCustomResourceSession(context.Background(), key, gvk, "demo-cr")
 	if err != nil || !owner {
 		t.Fatalf("first acquire = owner:%v err:%v, want owner", owner, err)
 	}
 
 	StopSyncCustomResource(key)
-	second, owner, err := acquireSyncCustomResourceSession(context.Background(), key)
+	second, owner, err := acquireSyncCustomResourceSession(context.Background(), key, gvk, "demo-cr")
 	if err != nil || !owner {
 		t.Fatalf("replacement acquire = owner:%v err:%v, want owner", owner, err)
 	}
@@ -69,7 +72,7 @@ func TestStopAllSyncCustomResources_StopsAndRemovesSessions(t *testing.T) {
 		StopSyncCustomResource(key)
 	})
 
-	session, owner, err := acquireSyncCustomResourceSession(context.Background(), key)
+	session, owner, err := acquireSyncCustomResourceSession(context.Background(), key, schema.GroupVersionKind{Group: "test.io", Version: "v1", Kind: "Demo"}, "demo-cr")
 	if err != nil || !owner {
 		t.Fatalf("acquire = owner:%v err:%v, want owner", owner, err)
 	}
@@ -87,7 +90,7 @@ func TestStopAllSyncCustomResources_StopsAndRemovesSessions(t *testing.T) {
 }
 
 func TestSyncCustomResourceSession_RegisterIfActiveRejectsStoppedSession(t *testing.T) {
-	session := newSyncCustomResourceSession(context.Background())
+	session := newSyncCustomResourceSession(context.Background(), schema.GroupVersionKind{Group: "test.io", Version: "v1", Kind: "Demo"}, "demo-cr")
 	t.Cleanup(func() {
 		session.release(t.Name())
 	})
@@ -116,7 +119,8 @@ func TestAcquireSyncCustomResourceSession_ReplacesStoppedEntry(t *testing.T) {
 		StopSyncCustomResource(key)
 	})
 
-	stopped, owner, err := acquireSyncCustomResourceSession(context.Background(), key)
+	gvk := schema.GroupVersionKind{Group: "test.io", Version: "v1", Kind: "Demo"}
+	stopped, owner, err := acquireSyncCustomResourceSession(context.Background(), key, gvk, "demo-cr")
 	if err != nil || !owner {
 		t.Fatalf("first acquire = owner:%v err:%v, want owner", owner, err)
 	}
@@ -124,7 +128,7 @@ func TestAcquireSyncCustomResourceSession_ReplacesStoppedEntry(t *testing.T) {
 	// window between Stop signaling and registry cleanup.
 	stopped.stop()
 
-	replacement, owner, err := acquireSyncCustomResourceSession(context.Background(), key)
+	replacement, owner, err := acquireSyncCustomResourceSession(context.Background(), key, gvk, "demo-cr")
 	if err != nil || !owner {
 		t.Fatalf("replacement acquire = owner:%v err:%v, want owner", owner, err)
 	}
@@ -135,4 +139,47 @@ func TestAcquireSyncCustomResourceSession_ReplacesStoppedEntry(t *testing.T) {
 	if !ok || actual != replacement {
 		t.Fatalf("session registry = %#v, want replacement session", actual)
 	}
+}
+
+func TestAcquireSyncCustomResourceSession_GVKHandover(t *testing.T) {
+	key := SyncCustomResourceSessionKey("ns-handover", "mid-a")
+	t.Cleanup(func() {
+		StopSyncCustomResource(key)
+	})
+
+	oldGVK := schema.GroupVersionKind{Group: "apps.io", Version: "v1alpha1", Kind: "DemoCluster"}
+	newGVK := schema.GroupVersionKind{Group: "apps.io", Version: "v1", Kind: "DemoCluster"}
+
+	first, owner, err := acquireSyncCustomResourceSession(context.Background(), key, oldGVK, "demo-a")
+	if err != nil || !owner {
+		t.Fatalf("first acquire = owner:%v err:%v, want owner", owner, err)
+	}
+
+	// Same Middleware + same GVK + same CR name reuses the existing active session.
+	reused, owner, err := acquireSyncCustomResourceSession(context.Background(), key, oldGVK, "demo-a")
+	if err != nil || owner || reused != first {
+		t.Fatalf("same-target acquire = owner:%v same:%v err:%v, want reused existing session", owner, reused == first, err)
+	}
+
+	// Same Middleware + new GVK stops old session and takes ownership cleanly.
+	second, owner, err := acquireSyncCustomResourceSession(context.Background(), key, newGVK, "demo-a")
+	if err != nil || !owner {
+		t.Fatalf("handover acquire = owner:%v err:%v, want new owner", owner, err)
+	}
+	if !first.isStopped() {
+		t.Fatal("superseded GVK session was not stopped on handover")
+	}
+	select {
+	case <-first.stopCh:
+	default:
+		t.Fatal("superseded GVK session stopCh was not closed")
+	}
+
+	// Old goroutine deferred cleanup must not remove the replacement session.
+	first.release(key)
+	actual, ok := SyncCustomResourceStopChanMap.Load(key)
+	if !ok || actual != second {
+		t.Fatalf("session registry = %#v, want replacement session after old release", actual)
+	}
+	second.release(key)
 }

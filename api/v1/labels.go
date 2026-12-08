@@ -34,6 +34,9 @@ const (
 	LabelInstall   = "middleware.cn/install"
 	LabelUnInstall = "middleware.cn/uninstall"
 
+	// AnnotationPendingUpgrade identifies an unfinished MID package publication.
+	AnnotationPendingUpgrade = "middleware.cn/pending-upgrade"
+
 	AnnotationInstallDigest  = "middleware.cn/installDigest"
 	AnnotationInstallError   = "middleware.cn/installError"
 	AnnotationUninstallError = "middleware.cn/uninstallError"

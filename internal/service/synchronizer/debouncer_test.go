@@ -17,170 +17,196 @@ limitations under the License.
 package synchronizer
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestDebouncer_SingleNotify(t *testing.T) {
-	fired := make(chan struct{}, 1)
-	d := &Debouncer{
-		window:    50 * time.Millisecond,
-		maxDelay:  5 * time.Second,
-		triggerFn: func() { fired <- struct{}{} },
-	}
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		fired := make(chan struct{}, 1)
+		d := &Debouncer{
+			window:    50 * time.Millisecond,
+			maxDelay:  5 * time.Second,
+			triggerFn: func() { fired <- struct{}{} },
+		}
+		defer d.Stop()
 
-	d.Notify()
+		d.Notify()
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
 
-	select {
-	case <-fired:
-		// success
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("callback did not fire within timeout")
-	}
+		select {
+		case <-fired:
+			// success
+		default:
+			t.Fatal("callback did not fire after debounce window")
+		}
+	})
 }
 
 func TestDebouncer_RapidNotify_Coalesced(t *testing.T) {
-	count := make(chan struct{}, 10)
-	d := &Debouncer{
-		window:    100 * time.Millisecond,
-		maxDelay:  5 * time.Second,
-		triggerFn: func() { count <- struct{}{} },
-	}
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		count := make(chan struct{}, 10)
+		d := &Debouncer{
+			window:    100 * time.Millisecond,
+			maxDelay:  5 * time.Second,
+			triggerFn: func() { count <- struct{}{} },
+		}
+		defer d.Stop()
 
-	// Send multiple rapid notifications.
-	for i := 0; i < 5; i++ {
-		d.Notify()
-	}
+		// Send multiple rapid notifications.
+		for i := 0; i < 5; i++ {
+			d.Notify()
+		}
 
-	// Wait for one fire.
-	select {
-	case <-count:
-		// expected
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("callback did not fire within timeout")
-	}
+		// Advance past debounce window and wait for any pending timer callbacks.
+		time.Sleep(300 * time.Millisecond)
+		synctest.Wait()
 
-	// Give extra time to see if additional fires occur.
-	time.Sleep(200 * time.Millisecond)
-
-	// Drain channel and count.
-	close(count)
-	total := 1
-	for range count {
-		total++
-	}
-	if total != 1 {
-		t.Errorf("expected exactly 1 callback fire, got %d", total)
-	}
+		close(count)
+		total := 0
+		for range count {
+			total++
+		}
+		if total != 1 {
+			t.Errorf("expected exactly 1 callback fire, got %d", total)
+		}
+	})
 }
 
 func TestDebouncer_MaxDelayForcesTrigger(t *testing.T) {
-	fired := make(chan struct{}, 5)
-	d := &Debouncer{
-		window:    100 * time.Millisecond,
-		maxDelay:  300 * time.Millisecond,
-		triggerFn: func() { fired <- struct{}{} },
-	}
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		fired := make(chan struct{}, 5)
+		d := &Debouncer{
+			window:    100 * time.Millisecond,
+			maxDelay:  300 * time.Millisecond,
+			triggerFn: func() { fired <- struct{}{} },
+		}
+		defer d.Stop()
 
-	// First Notify arms the timer; it fires after window (100ms) and sets lastFire.
-	d.Notify()
-	select {
-	case <-fired:
-		// Initial fire — expected around 100ms.
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("initial callback did not fire within timeout")
-	}
+		// First Notify arms the timer; it fires after window (100ms) and sets lastFire.
+		d.Notify()
+		select {
+		case <-fired:
+			// Initial fire — expected at 100ms virtual time.
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("initial callback did not fire within timeout")
+		}
 
-	// Now continuously send Notify every 80ms so the debounce window never
-	// expires on its own. The maxDelay ceiling (300ms) should force a fire.
-	done := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(80 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				d.Notify()
-			case <-done:
-				return
+		// Now continuously send Notify every 80ms so the debounce window never
+		// expires on its own. The maxDelay ceiling (300ms) should force a fire.
+		done := make(chan struct{})
+		tickerDone := make(chan struct{})
+		go func() {
+			defer close(tickerDone)
+			ticker := time.NewTicker(80 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					d.Notify()
+				case <-done:
+					return
+				}
 			}
-		}
-	}()
+		}()
 
-	start := time.Now()
-	select {
-	case <-fired:
-		elapsed := time.Since(start)
-		// The maxDelay ceiling (300ms from lastFire) may cause a fire before 300ms
-		// from our measurement start because lastFire was set slightly before start.
-		// Also, intermediate window-based fires may occur. The key assertion is that
-		// a fire happens well before the debounce window would naturally allow without
-		// maxDelay (i.e., the continuous notifications would otherwise keep resetting).
-		// Accept anything within a generous range.
-		if elapsed > 800*time.Millisecond {
-			t.Errorf("maxDelay fire elapsed = %v, expected within 800ms", elapsed)
+		start := time.Now()
+		select {
+		case <-fired:
+			elapsed := time.Since(start)
+			if elapsed > 800*time.Millisecond {
+				t.Errorf("maxDelay fire elapsed = %v, expected within 800ms", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			close(done)
+			<-tickerDone
+			t.Fatal("maxDelay did not force a callback fire within timeout")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("maxDelay did not force a callback fire within timeout")
-	}
 
-	close(done)
-	d.Stop()
+		close(done)
+		<-tickerDone
+		d.Stop()
+		synctest.Wait()
+	})
 }
 
 func TestDebouncer_Stop(t *testing.T) {
-	fired := make(chan struct{}, 1)
-	d := &Debouncer{
-		window:    50 * time.Millisecond,
-		maxDelay:  5 * time.Second,
-		triggerFn: func() { fired <- struct{}{} },
-	}
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		fired := make(chan struct{}, 1)
+		d := &Debouncer{
+			window:    50 * time.Millisecond,
+			maxDelay:  5 * time.Second,
+			triggerFn: func() { fired <- struct{}{} },
+		}
 
-	d.Notify()
-	d.Stop()
+		d.Notify()
+		d.Stop()
 
-	select {
-	case <-fired:
-		t.Fatal("callback should not fire after Stop")
-	case <-time.After(200 * time.Millisecond):
-		// success — no fire
-	}
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+
+		select {
+		case <-fired:
+			t.Fatal("callback should not fire after Stop")
+		default:
+			// success — no fire
+		}
+	})
 }
 
 func TestNsDebounceRegistry_NotifyMiddleware(t *testing.T) {
-	targetFired := make(chan struct{}, 1)
-	otherFired := make(chan struct{}, 1)
-	r := &NsDebounceRegistry{
-		debouncers: map[string]*Debouncer{
-			registryKey("ns1", "target"): {
-				window:    time.Millisecond,
-				maxDelay:  time.Second,
-				triggerFn: func() { targetFired <- struct{}{} },
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		targetFired := make(chan struct{}, 1)
+		otherFired := make(chan struct{}, 1)
+		r := &NsDebounceRegistry{
+			debouncers: map[string]*Debouncer{
+				registryKey("ns1", "target"): {
+					window:    time.Millisecond,
+					maxDelay:  time.Second,
+					triggerFn: func() { targetFired <- struct{}{} },
+				},
+				registryKey("ns1", "other"): {
+					window:    time.Millisecond,
+					maxDelay:  time.Second,
+					triggerFn: func() { otherFired <- struct{}{} },
+				},
 			},
-			registryKey("ns1", "other"): {
-				window:    time.Millisecond,
-				maxDelay:  time.Second,
-				triggerFn: func() { otherFired <- struct{}{} },
-			},
-		},
-	}
+		}
+		defer func() {
+			r.Unregister("ns1", "target")
+			r.Unregister("ns1", "other")
+			synctest.Wait()
+		}()
 
-	if ok := r.NotifyMiddleware("ns1", "target"); !ok {
-		t.Fatal("NotifyMiddleware returned false for registered middleware")
-	}
-	select {
-	case <-targetFired:
-	case <-time.After(time.Second):
-		t.Fatal("target middleware was not notified")
-	}
-	select {
-	case <-otherFired:
-		t.Fatal("other middleware should not be notified")
-	default:
-	}
-	if ok := r.NotifyMiddleware("ns1", "missing"); ok {
-		t.Fatal("NotifyMiddleware returned true for missing middleware")
-	}
+		if ok := r.NotifyMiddleware("ns1", "target"); !ok {
+			t.Fatal("NotifyMiddleware returned false for registered middleware")
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+
+		select {
+		case <-targetFired:
+		default:
+			t.Fatal("target middleware was not notified")
+		}
+		select {
+		case <-otherFired:
+			t.Fatal("other middleware should not be notified")
+		default:
+		}
+		if ok := r.NotifyMiddleware("ns1", "missing"); ok {
+			t.Fatal("NotifyMiddleware returned true for missing middleware")
+		}
+	})
 }
 
 func TestNsDebounceRegistry_UnregisterIfCurrentPreservesReplacement(t *testing.T) {
@@ -204,4 +230,93 @@ func TestNsDebounceRegistry_UnregisterIfCurrentPreservesReplacement(t *testing.T
 	if r.NotifyMiddleware("ns1", "mid-a") {
 		t.Fatal("removed Debouncer remained registered")
 	}
+}
+
+func TestDebouncer_SingleFlightNoOverlap(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var inFlight atomic.Int32
+		var maxConcurrent atomic.Int32
+		var totalCalls atomic.Int32
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var enterOnce sync.Once
+
+		d := &Debouncer{
+			window:   20 * time.Millisecond,
+			maxDelay: 50 * time.Millisecond,
+			triggerFn: func() {
+				cur := inFlight.Add(1)
+				for {
+					prev := maxConcurrent.Load()
+					if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				totalCalls.Add(1)
+				enterOnce.Do(func() {
+					close(entered)
+					<-release
+				})
+				inFlight.Add(-1)
+			},
+		}
+		defer d.Stop()
+
+		d.TriggerNow()
+		<-entered
+
+		// Burst Notify calls across maxDelay while triggerFn is blocked.
+		for range 5 {
+			d.Notify()
+			time.Sleep(30 * time.Millisecond)
+		}
+		d.TriggerNow()
+
+		close(release)
+		synctest.Wait()
+
+		if got := maxConcurrent.Load(); got != 1 {
+			t.Fatalf("maxConcurrent = %d, want 1", got)
+		}
+		if got := totalCalls.Load(); got != 2 {
+			t.Fatalf("totalCalls = %d, want 2 (initial + single trailing rerun)", got)
+		}
+	})
+}
+
+func TestDebouncer_StopPreventsTrailingRerun(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var totalCalls atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var enterOnce sync.Once
+
+		d := &Debouncer{
+			window:   20 * time.Millisecond,
+			maxDelay: 50 * time.Millisecond,
+			triggerFn: func() {
+				totalCalls.Add(1)
+				enterOnce.Do(func() {
+					close(entered)
+					<-release
+				})
+			},
+		}
+
+		d.TriggerNow()
+		<-entered
+
+		d.Notify()
+		d.Stop()
+		close(release)
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+
+		if got := totalCalls.Load(); got != 1 {
+			t.Fatalf("totalCalls = %d, want 1 (Stop must prevent trailing rerun)", got)
+		}
+	})
 }

@@ -8,13 +8,15 @@ import sys
 import time
 import uuid
 
+from matrix_workload import apply_dependencies, available_at_generation
+
 
 def run(*args, stdin=None, timeout=120):
     return subprocess.run(args, input=stdin, text=True, stdout=subprocess.PIPE,
                           timeout=timeout, check=True).stdout
 
 
-def wait_for(description, read):
+def wait_for(description, read, diagnose=None):
     deadline = time.monotonic() + int(os.environ.get("KAFKA_READY_SECONDS", "900"))
     while time.monotonic() < deadline:
         result = read()
@@ -22,6 +24,8 @@ def wait_for(description, read):
             print(description, flush=True)
             return result
         time.sleep(3)
+    if diagnose:
+        diagnose()
     raise RuntimeError("Timed out waiting for " + description)
 
 
@@ -46,14 +50,8 @@ def ready_broker(ns, name, mounted):
         matches = not paths and not volumes
     if matches:
         mid = get(ns, "mid", name)
-        if available(mid):
+        if available_at_generation(mid, "ApplyCluster"):
             return pod
-
-
-def available(obj):
-    status = obj.get("status", {})
-    return bool(obj and obj["metadata"]["generation"] == status.get("observedGeneration")
-                and status.get("state") == "Available")
 
 
 def verify_writable(exec_cmd):
@@ -82,7 +80,9 @@ def protocol(exec_cmd, pod, name, topic, operation):
             printf '%s\n' "$3" | ./kafka-console-producer.sh --bootstrap-server "$1" --producer.config "$2" --producer-property acks=all --topic "$3"
         """,
         "consume": """
-            ./kafka-console-consumer.sh --bootstrap-server "$1" --consumer.config "$2" --topic "$3" --from-beginning --max-messages 1 --timeout-ms 30000
+            ./kafka-console-consumer.sh --bootstrap-server "$1" --consumer.config "$2" --topic "$3" --partition 0 --offset 0 --max-messages 1 --timeout-ms 30000
+        """,
+        "delete": """
             ./kafka-topics.sh --bootstrap-server "$1" --command-config "$2" --delete --topic "$3"
         """,
     }
@@ -92,8 +92,10 @@ def protocol(exec_cmd, pod, name, topic, operation):
           export KAFKA_HEAP_OPTS='-Xms64m -Xmx256m'
           cd /opt/kafka/bin
         """ + commands[operation], "_", name + "-headless-svc:9092", config, topic, timeout=240)
-        if operation == "consume" and topic not in output.splitlines():
-            raise RuntimeError("Consumer did not return the message written before rollout")
+        if operation == "consume":
+            if output.splitlines() != [topic]:
+                raise RuntimeError(f"Kafka partition 0, offset 0 did not return the original message for {topic}")
+            print(f"Read original message from {topic}, partition 0, offset 0", flush=True)
     finally:
         run(*exec_cmd, "rm", "-f", config)
 
@@ -102,6 +104,14 @@ def update_parameters(ns, name, params):
     patch = [{"op": "replace", "path": "/spec/parameters", "value": params}]
     run("kubectl", "-n", ns, "patch", "mid", name, "--type=json", "--patch-file=/dev/stdin",
         stdin=json.dumps(patch))
+
+
+def report_phase(name):
+    location = os.environ.get("MATRIX_PROGRESS")
+    if location:
+        path = Path(location)
+        entries = json.loads(path.read_text()) if path.exists() else []
+        path.write_text(json.dumps([*entries, name]))
 
 
 def main():
@@ -116,6 +126,10 @@ def main():
         raise ValueError("The MO and MID fixtures must use the same test namespace")
     saola = os.environ.get("SAOLA_BIN", "saola")
     cli = [saola, "--kubeconfig", os.environ["KUBECONFIG"], "--context", ctx]
+    def check_broker_image():
+        from matrix_registry import check_pull_blocker
+        check_pull_blocker(ns, [get(ns, "pod", name + "-broker-0")])
+
     phase = sys.argv[1]
     checkpoint = Path(os.environ["KUBECONFIG"]).with_name("checkpoint.json")
     exec_cmd = ["kubectl", "-n", ns, "exec", "-i", name + "-broker-0", "-c", "broker", "--"]
@@ -124,11 +138,14 @@ def main():
         package_ns = "middleware-operator"
         if ns != package_ns:
             run("kubectl", "create", "namespace", package_ns)
-        run("kubectl", "apply", "-n", ns, "-f", str(fixtures / "dependencies.yaml"))
+        apply_dependencies(ns, fixtures / "dependencies.yaml")
         run(*cli, "validate", os.environ["KAFKA_PACKAGE_DIR"])
         run(*cli, "install", os.environ["KAFKA_PACKAGE_DIR"], "--pkg-namespace", package_ns, "--wait", "3m", timeout=210)
+        report_phase("install")
         run(*cli, "create", "-f", str(fixtures / "mo.json"))
-        wait_for("Kafka operator available", lambda: available(get(ns, "mo", mo["metadata"]["name"])))
+        operator = mo["metadata"]["name"]
+        wait_for("Kafka operator available", lambda: available_at_generation(get(ns, "mo", operator), "ApplyOperator"))
+        run("kubectl", "-n", ns, "rollout", "status", "deployment/" + operator, "--timeout=5m", timeout=315)
 
         params = mid["spec"].setdefault("parameters", {})
         component = copy.deepcopy(params.get("statefulsetComponent", {}))
@@ -149,10 +166,15 @@ def main():
         mounted_file = Path(os.environ["KUBECONFIG"]).with_name("mounted-mid.json")
         mounted_file.write_text(json.dumps(mid))
         run(*cli, "create", "-f", str(mounted_file))
-        before = wait_for("Ready broker with declared volume", lambda: ready_broker(ns, name, True))
+        before = wait_for("Ready broker with declared volume", lambda: ready_broker(ns, name, True), check_broker_image)
+        report_phase("publish")
         verify_writable(exec_cmd)
+        report_phase("mount-write")
         topic = "field-test-" + uuid.uuid4().hex
         protocol(exec_cmd, before, name, topic, "produce")
+        report_phase("SCRAM-produce")
+        protocol(exec_cmd, before, name, topic, "consume")
+        report_phase("SCRAM-read-before-rollout")
         cr = get(ns, "kafkacluster", name)
         history = cr["metadata"]["annotations"]["middleware.cn/resource-intent"]
         record = get(ns, "secret", history)
@@ -193,7 +215,7 @@ def main():
             meta = get(ns, "secret", name_on_cr).get("metadata", {})
             if (meta.get("labels", {}).get("middleware.cn/field-history") != "v1"
                     or meta.get("annotations", {}).get("middleware.cn/resource-intent-operation")
-                    or not available(get(ns, "mid", name))):
+                    or not available_at_generation(get(ns, "mid", name), "ApplyCluster")):
                 return
             if saved["immutable"]:
                 if name_on_cr != saved["record"] and meta["uid"] != saved["recordUID"]:
@@ -205,24 +227,37 @@ def main():
         print(f"Candidate writer confirmed ledger v1 history {meta['uid']} "
               f"at resourceVersion {meta['resourceVersion']}", flush=True)
     update_parameters(ns, name, original)
-    after = wait_for("Ready broker after mount withdrawal", lambda: ready_broker(ns, name, False))
+    after = wait_for("Ready broker after mount withdrawal", lambda: ready_broker(ns, name, False), check_broker_image)
     if saved["podUID"] == after["metadata"]["uid"]:
         raise RuntimeError("Expected the broker to roll after withdrawal")
     run(*exec_cmd, "sh", "-ec", """awk '$2 == "/root/logs" {bad=1} END {exit bad}' /proc/mounts""")
     protocol(exec_cmd, after, name, saved["topic"], "consume")
+    report_phase("withdraw-SCRAM-consume")
     mounted_file = Path(os.environ["KUBECONFIG"]).with_name("mounted-mid.json")
     update_parameters(ns, name, json.loads(mounted_file.read_text())["spec"]["parameters"])
     remounted = wait_for("Existing Ready Kafka accepted the MID volume and mount",
-                         lambda: ready_broker(ns, name, True))
+                         lambda: ready_broker(ns, name, True), check_broker_image)
     if remounted["metadata"]["uid"] == after["metadata"]["uid"]:
         raise RuntimeError("Expected the broker to roll after adding the mount")
     verify_writable(exec_cmd)
+    protocol(exec_cmd, remounted, name, saved["topic"], "consume")
+    report_phase("remount-SCRAM-consume")
+    protocol(exec_cmd, remounted, name, saved["topic"], "delete")
     if (get(ns, "mid", name)["metadata"]["uid"] != saved["midUID"]
             or get(ns, "kafkacluster", name)["metadata"]["uid"] != saved["crUID"]):
         raise RuntimeError("MID or primary Kafka CR was replaced")
     print(f"Same MID {saved['midUID']} and Kafka CR {saved['crUID']}; "
           f"Ready Pod UIDs {saved['podUID']} -> {after['metadata']['uid']} -> {remounted['metadata']['uid']}")
+    report_phase("remount")
     print("Kafka mount read/write, unmount and SASL produce/consume passed")
+    package = get(ns, "mid", name)["metadata"]["labels"]["middleware.cn/packagename"]
+    run(*cli, "delete", "middleware", name, "-n", ns, "--wait", "5m", timeout=330)
+    wait_for("Kafka CR and broker removed", lambda: not get(ns, "kafkacluster", name)
+             and not get(ns, "pod", name + "-broker-0"))
+    run(*cli, "delete", "operator", mo["metadata"]["name"], "-n", ns, "--wait", "5m", timeout=330)
+    run(*cli, "uninstall", package, "--wait", "5m", timeout=330)
+    wait_for("Kafka package removed", lambda: not get(ns, "middlewarepackage", package))
+    report_phase("delete-uninstall")
 
 
 if __name__ == "__main__":

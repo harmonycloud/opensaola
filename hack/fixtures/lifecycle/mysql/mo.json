@@ -1,0 +1,15 @@
+{
+  "apiVersion": "middleware.cn/v1",
+  "kind": "MiddlewareOperator",
+  "metadata": {
+    "name": "mysql-operator",
+    "namespace": "lifecycle"
+  },
+  "spec": {
+    "baseline": "mysql-operator-standard",
+    "globe": {
+      "repository": "harbor.middleware.com",
+      "project": "middleware"
+    }
+  }
+}

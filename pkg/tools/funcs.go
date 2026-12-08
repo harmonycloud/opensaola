@@ -20,10 +20,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
+	"sort"
+	"strconv"
 	"strings"
 	"text/template"
 
+	"cuelang.org/go/cue/literal"
 	"github.com/BurntSushi/toml"
 	"github.com/Masterminds/sprig/v3"
 	"sigs.k8s.io/yaml"
@@ -178,11 +182,11 @@ func fromJSONArray(str string) []interface{} {
 	return a
 }
 
-// toCue custom function - converts a data structure to CUE format (single-line output), handling double quotes in strings.
+// toCue custom function - converts a data structure to deterministic CUE syntax.
 func toCue(data interface{}) string {
 	var buf strings.Builder
 
-	// Recursively process the data structure
+	// Recursively process the data structure.
 	var writeCue func(interface{})
 	writeCue = func(v interface{}) {
 		if v == nil {
@@ -190,64 +194,87 @@ func toCue(data interface{}) string {
 			return
 		}
 
-		switch reflect.TypeOf(v).Kind() {
+		rv := reflect.ValueOf(v)
+		for rv.Kind() == reflect.Ptr || rv.Kind() == reflect.Interface {
+			if rv.IsNil() {
+				buf.WriteString("null")
+				return
+			}
+			rv = rv.Elem()
+		}
+
+		switch rv.Kind() {
 		case reflect.Map:
 			buf.WriteString("{")
-			keys := reflect.ValueOf(v).MapKeys()
-			for i, key := range keys {
-				keyStr := fmt.Sprintf(`"%s"`, key.String())
-				buf.WriteString(keyStr)
+			rawKeys := rv.MapKeys()
+			type mapEntry struct {
+				keyStr string
+				val    reflect.Value
+			}
+			entries := make([]mapEntry, 0, len(rawKeys))
+			for _, key := range rawKeys {
+				entries = append(entries, mapEntry{
+					keyStr: fmt.Sprint(key.Interface()),
+					val:    rv.MapIndex(key),
+				})
+			}
+			sort.Slice(entries, func(i, j int) bool {
+				return entries[i].keyStr < entries[j].keyStr
+			})
+			for i, entry := range entries {
+				buf.WriteString(literal.String.Quote(entry.keyStr))
 				buf.WriteString(": ")
-				value := reflect.ValueOf(v).MapIndex(key).Interface()
-				writeCue(value)
-
-				if i < len(keys)-1 {
+				writeCue(entry.val.Interface())
+				if i < len(entries)-1 {
 					buf.WriteString(", ")
 				}
 			}
 			buf.WriteString("}")
 
-		case reflect.Slice:
+		case reflect.Slice, reflect.Array:
+			if rv.Kind() == reflect.Slice && rv.IsNil() {
+				buf.WriteString("null")
+				return
+			}
 			buf.WriteString("[")
-			slice := reflect.ValueOf(v)
-			for i := 0; i < slice.Len(); i++ {
-				value := slice.Index(i).Interface()
-				writeCue(value)
-
-				// Only add a comma when not the last element
-				if i < slice.Len()-1 {
+			for i := 0; i < rv.Len(); i++ {
+				writeCue(rv.Index(i).Interface())
+				if i < rv.Len()-1 {
 					buf.WriteString(", ")
 				}
 			}
 			buf.WriteString("]")
 
 		case reflect.String:
-			// Escape double quotes in the string
-			str, ok := v.(string)
-			if !ok {
-				buf.WriteString(fmt.Sprintf("%v", v))
-				return
-			}
-			escapedStr := strings.ReplaceAll(str, `"`, `\"`)
-			buf.WriteString(fmt.Sprintf(`"%s"`, escapedStr))
+			buf.WriteString(literal.String.Quote(rv.String()))
 
 		case reflect.Bool:
-			boolValue, ok := v.(bool)
-			if !ok {
-				buf.WriteString(fmt.Sprintf("%v", v))
-				return
-			}
-			buf.WriteString(fmt.Sprintf("%t", boolValue))
+			buf.WriteString(strconv.FormatBool(rv.Bool()))
 
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			buf.WriteString(fmt.Sprintf("%d", v))
+			buf.WriteString(strconv.FormatInt(rv.Int(), 10))
 
-		case reflect.Float32, reflect.Float64:
-			buf.WriteString(fmt.Sprintf("%g", v))
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+			buf.WriteString(strconv.FormatUint(rv.Uint(), 10))
+
+		case reflect.Float32:
+			f := rv.Float()
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				buf.WriteString("null")
+				return
+			}
+			buf.WriteString(strconv.FormatFloat(f, 'g', -1, 32))
+
+		case reflect.Float64:
+			f := rv.Float()
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				buf.WriteString("null")
+				return
+			}
+			buf.WriteString(strconv.FormatFloat(f, 'g', -1, 64))
 
 		default:
-			// Handle other types
-			buf.WriteString(fmt.Sprintf("%v", v))
+			buf.WriteString(literal.String.Quote(fmt.Sprint(rv.Interface())))
 		}
 	}
 

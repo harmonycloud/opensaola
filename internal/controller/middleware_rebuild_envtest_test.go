@@ -26,7 +26,7 @@ import (
 	"time"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s/kubeclient"
 	"github.com/harmonycloud/opensaola/internal/service/middleware"
 	"github.com/harmonycloud/opensaola/internal/service/synchronizer"
@@ -98,7 +98,7 @@ var _ = Describe("Missing primary resource event recovery", func() {
 			g.Expect(mid.Status.ObservedGeneration).To(Equal(mid.Generation))
 			g.Expect(mid.Status.State).To(Equal(v1.StateAvailable))
 			g.Expect(k8sClient.Get(ctx, key, primary)).To(Succeed())
-			g.Expect(primary.Annotations[k8s.AnnotationResourceIntent]).NotTo(BeEmpty())
+			g.Expect(primary.Annotations[apply.AnnotationResourceIntent]).NotTo(BeEmpty())
 		}).WithTimeout(20 * time.Second).Should(Succeed())
 		Eventually(listed).WithTimeout(10 * time.Second).Should(BeClosed())
 		generation := mid.Generation
@@ -107,7 +107,7 @@ var _ = Describe("Missing primary resource event recovery", func() {
 		Eventually(func(g Gomega) {
 			g.Expect(k8sClient.Get(ctx, key, primary)).To(Succeed())
 			g.Expect(primary.UID).NotTo(Equal(oldUID))
-			g.Expect(primary.Annotations[k8s.AnnotationResourceIntent]).NotTo(BeEmpty())
+			g.Expect(primary.Annotations[apply.AnnotationResourceIntent]).NotTo(BeEmpty())
 			g.Expect(k8sClient.Get(ctx, key, mid)).To(Succeed())
 			g.Expect(mid.Generation).To(Equal(generation))
 			g.Expect(mid.Status.State).To(Equal(v1.StateAvailable))

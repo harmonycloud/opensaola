@@ -18,13 +18,17 @@ package k8s
 
 import (
 	"context"
+	"net/http"
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestUpdateMiddlewareStatusPreservesCustomResources(t *testing.T) {
@@ -150,7 +154,7 @@ func TestUpdateMiddlewareStatusPreservesNewerRenderedConfigurationInventory(t *t
 	}
 }
 
-func TestUpdateMiddlewareStatusPreservesPauseSnapshotAndDedicatedPatchCanClearIt(t *testing.T) {
+func TestUpdateMiddlewareStatusPreservesCurrentPauseAndOverrideReferences(t *testing.T) {
 	t.Parallel()
 
 	scheme := runtime.NewScheme()
@@ -159,13 +163,17 @@ func TestUpdateMiddlewareStatusPreservesPauseSnapshotAndDedicatedPatchCanClearIt
 	}
 	live := &v1.Middleware{
 		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "middleware"},
-		Status: v1.MiddlewareStatus{ReconcilePause: &v1.ReconcilePauseStatus{
-			SnapshotSecret: "pause-snapshot-secret",
-			Hash:           "pause-snapshot",
-		}},
+		Status: v1.MiddlewareStatus{
+			ReconcilePause: &v1.ReconcilePauseStatus{
+				SnapshotSecret: "pause-snapshot-secret",
+				Hash:           "pause-snapshot",
+			},
+			ReconcileOverridesSecret: "adopted-overrides",
+		},
 	}
 	stale := live.DeepCopy()
 	stale.Status.ReconcilePause = nil
+	stale.Status.ReconcileOverridesSecret = ""
 	stale.Status.State = v1.StateAvailable
 	cli := fake.NewClientBuilder().
 		WithScheme(scheme).
@@ -183,116 +191,30 @@ func TestUpdateMiddlewareStatusPreservesPauseSnapshotAndDedicatedPatchCanClearIt
 	if stored.Status.ReconcilePause == nil || stored.Status.ReconcilePause.Hash != "pause-snapshot" {
 		t.Fatalf("pause snapshot was lost: %#v", stored.Status.ReconcilePause)
 	}
+	if stored.Status.ReconcileOverridesSecret != "adopted-overrides" {
+		t.Fatalf("override reference was lost: %q", stored.Status.ReconcileOverridesSecret)
+	}
 
 	if err := PatchMiddlewareStatusFields(context.Background(), cli, live.Name, live.Namespace, func(status *v1.MiddlewareStatus) {
 		status.ReconcilePause = nil
+		status.ReconcileOverridesSecret = ""
 	}); err != nil {
 		t.Fatalf("PatchMiddlewareStatusFields() clear error = %v", err)
 	}
+	stale.Status.ReconcilePause = stored.Status.ReconcilePause
+	stale.Status.ReconcileOverridesSecret = stored.Status.ReconcileOverridesSecret
 	if err := UpdateMiddlewareStatus(context.Background(), cli, stale); err != nil {
 		t.Fatalf("stale UpdateMiddlewareStatus() error = %v", err)
 	}
+	stored = v1.Middleware{}
 	if err := cli.Get(context.Background(), client.ObjectKey{Name: live.Name, Namespace: live.Namespace}, &stored); err != nil {
 		t.Fatalf("get cleared Middleware: %v", err)
 	}
 	if stored.Status.ReconcilePause != nil {
 		t.Fatalf("stale status write restored cleared pause snapshot: %#v", stored.Status.ReconcilePause)
 	}
-}
-
-func TestCompleteAndFinalizeMiddlewareReconcileResume(t *testing.T) {
-	t.Parallel()
-
-	scheme := runtime.NewScheme()
-	if err := v1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add scheme: %v", err)
-	}
-	live := &v1.Middleware{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "demo",
-			Namespace: "middleware",
-			Annotations: map[string]string{
-				v1.AnnotationSuspendReconcile: "true",
-				v1.AnnotationResumePolicy:     string(v1.ReconcileResumePolicyMerge),
-				"example.com/keep":            "value",
-			},
-		},
-		Status: v1.MiddlewareStatus{ReconcilePause: &v1.ReconcilePauseStatus{Hash: "pause-snapshot"}},
-	}
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1.Middleware{}).WithObjects(live).Build()
-	overrides := &v1.ReconcileOverrides{SpecPatch: runtime.RawExtension{Raw: []byte(`{"replicas":5}`)}}
-	if err := CompleteMiddlewareReconcileResume(context.Background(), cli, live.Name, live.Namespace, live.Generation, "pause-snapshot", v1.ReconcileResumePolicyMerge, overrides); err != nil {
-		t.Fatalf("CompleteMiddlewareReconcileResume() error = %v", err)
-	}
-	var stored v1.Middleware
-	if err := cli.Get(context.Background(), client.ObjectKey{Name: live.Name, Namespace: live.Namespace}, &stored); err != nil {
-		t.Fatalf("get stored Middleware: %v", err)
-	}
-	if _, exists := stored.Annotations[v1.AnnotationSuspendReconcile]; exists {
-		t.Fatalf("suspend annotation was not removed: %#v", stored.Annotations)
-	}
-	if got := stored.Annotations[v1.AnnotationResumePolicy]; got != string(v1.ReconcileResumePolicyMerge) {
-		t.Fatalf("resume policy = %q, want merge", got)
-	}
-	if got := stored.Annotations["example.com/keep"]; got != "value" {
-		t.Fatalf("unrelated annotation changed: %#v", stored.Annotations)
-	}
-	if stored.Spec.ReconcileOverrides == nil || string(stored.Spec.ReconcileOverrides.SpecPatch.Raw) != `{"replicas":5}` {
-		t.Fatalf("reconcile overrides = %#v", stored.Spec.ReconcileOverrides)
-	}
-
-	if err := FinalizeMiddlewareReconcileResume(context.Background(), cli, live.Name, live.Namespace, "pause-snapshot", v1.ReconcileResumePolicyMerge); err != nil {
-		t.Fatalf("FinalizeMiddlewareReconcileResume() error = %v", err)
-	}
-	if err := cli.Get(context.Background(), client.ObjectKey{Name: live.Name, Namespace: live.Namespace}, &stored); err != nil {
-		t.Fatalf("get finalized Middleware: %v", err)
-	}
-	if _, exists := stored.Annotations[v1.AnnotationResumePolicy]; exists {
-		t.Fatalf("resume policy was not removed: %#v", stored.Annotations)
-	}
-}
-
-func TestCompleteMiddlewareReconcileResumeRejectsPolicyChange(t *testing.T) {
-	t.Parallel()
-
-	scheme := runtime.NewScheme()
-	if err := v1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add scheme: %v", err)
-	}
-	live := &v1.Middleware{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "demo-policy-change",
-			Namespace: "middleware",
-			Annotations: map[string]string{
-				v1.AnnotationSuspendReconcile: "true",
-				v1.AnnotationResumePolicy:     string(v1.ReconcileResumePolicyApply),
-			},
-		},
-		Status: v1.MiddlewareStatus{ReconcilePause: &v1.ReconcilePauseStatus{Hash: "pause-snapshot"}},
-	}
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1.Middleware{}).WithObjects(live).Build()
-	err := CompleteMiddlewareReconcileResume(
-		context.Background(),
-		cli,
-		live.Name,
-		live.Namespace,
-		live.Generation,
-		"pause-snapshot",
-		v1.ReconcileResumePolicyMerge,
-		&v1.ReconcileOverrides{SpecPatch: runtime.RawExtension{Raw: []byte(`{"replicas":5}`)}},
-	)
-	if err == nil {
-		t.Fatal("CompleteMiddlewareReconcileResume() succeeded after policy changed")
-	}
-	var stored v1.Middleware
-	if getErr := cli.Get(context.Background(), client.ObjectKey{Name: live.Name, Namespace: live.Namespace}, &stored); getErr != nil {
-		t.Fatalf("get stored Middleware: %v", getErr)
-	}
-	if _, exists := stored.Annotations[v1.AnnotationSuspendReconcile]; !exists {
-		t.Fatalf("suspend annotation was consumed despite policy mismatch: %#v", stored.Annotations)
-	}
-	if stored.Spec.ReconcileOverrides != nil {
-		t.Fatalf("override was persisted despite policy mismatch: %#v", stored.Spec.ReconcileOverrides)
+	if stored.Status.ReconcileOverridesSecret != "" {
+		t.Fatalf("stale status write restored cleared override reference: %q", stored.Status.ReconcileOverridesSecret)
 	}
 }
 
@@ -325,5 +247,170 @@ func TestControllerStatusCannotMarkReplacementProcessed(t *testing.T) {
 	}
 	if mid.Status.ObservedGeneration != 0 || mo.Status.ObservedGeneration != 0 {
 		t.Fatal("replacement was marked processed")
+	}
+}
+
+func TestUpdateMiddlewareActionBaselineStatus_UsesStatusAPIReaderOnConflictRetry(t *testing.T) {
+	origReader := getStatusAPIReader()
+	t.Cleanup(func() {
+		SetStatusAPIReader(origReader)
+	})
+
+	scheme := runtime.NewScheme()
+	if err := v1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	live := &v1.MiddlewareActionBaseline{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "mab-retry",
+			Generation:      2,
+			ResourceVersion: "10",
+		},
+	}
+
+	// Simulate fresh APIReader reading from the real server store while staleCli's
+	// local cache returns rv=10 on Get.
+	backing := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1.MiddlewareActionBaseline{}).
+		WithObjects(live).
+		Build()
+	SetStatusAPIReader(backing)
+
+	staleCli := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1.MiddlewareActionBaseline{}).
+		WithObjects(live).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, _ client.Client, _ string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if obj.GetResourceVersion() == "10" {
+					// Simulate another writer advancing rv to 11 on the real server while staleCli's cache stays at rv=10.
+					var bump v1.MiddlewareActionBaseline
+					if err := backing.Get(ctx, client.ObjectKey{Name: obj.GetName()}, &bump); err == nil {
+						bump.Status.State = v1.StateUpdating
+						_ = backing.Status().Update(ctx, &bump)
+					}
+					return apierrors.NewConflict(schema.GroupResource{Group: "middleware.cn", Resource: "middlewareactionbaselines"}, obj.GetName(), http.ErrAbortHandler)
+				}
+				return backing.Status().Update(ctx, obj, opts...)
+			},
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				// Stale informer cache always returns old rv=10.
+				if mab, ok := obj.(*v1.MiddlewareActionBaseline); ok {
+					live.DeepCopyInto(mab)
+					return nil
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+
+	desired := live.DeepCopy()
+	desired.Status.State = v1.StateAvailable
+	if err := UpdateMiddlewareActionBaselineStatus(t.Context(), staleCli, desired); err != nil {
+		t.Fatalf("UpdateMiddlewareActionBaselineStatus() error = %v", err)
+	}
+
+	var stored v1.MiddlewareActionBaseline
+	if err := backing.Get(t.Context(), client.ObjectKey{Name: "mab-retry"}, &stored); err != nil {
+		t.Fatalf("get updated MiddlewareActionBaseline: %v", err)
+	}
+	if stored.Status.State != v1.StateAvailable || stored.Status.ObservedGeneration != 2 {
+		t.Fatalf("unexpected persisted status after retry: %#v", stored.Status)
+	}
+}
+
+func TestGetMiddlewareFresh_PrefersStatusAPIReader(t *testing.T) {
+	origReader := getStatusAPIReader()
+	t.Cleanup(func() {
+		SetStatusAPIReader(origReader)
+	})
+
+	scheme := runtime.NewScheme()
+	if err := v1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	freshObj := &v1.Middleware{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "fresh-mid",
+			Namespace:       "ns",
+			ResourceVersion: "20",
+			Annotations:     map[string]string{v1.AnnotationOppositeClusterId: "fresh-cluster"},
+		},
+	}
+	staleObj := &v1.Middleware{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "fresh-mid",
+			Namespace:       "ns",
+			ResourceVersion: "10",
+		},
+	}
+
+	backing := fake.NewClientBuilder().WithScheme(scheme).WithObjects(freshObj).Build()
+	staleCli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(staleObj).Build()
+	SetStatusAPIReader(backing)
+
+	got, err := GetMiddlewareFresh(t.Context(), staleCli, "fresh-mid", "ns")
+	if err != nil {
+		t.Fatalf("GetMiddlewareFresh() error = %v", err)
+	}
+	if got.ResourceVersion != "20" || got.Annotations[v1.AnnotationOppositeClusterId] != "fresh-cluster" {
+		t.Fatalf("GetMiddlewareFresh() read stale object: rv=%q annotations=%v", got.ResourceVersion, got.Annotations)
+	}
+}
+
+func TestPatchMiddlewareStatusFields_UsesStatusAPIReaderOnFirstAttempt(t *testing.T) {
+	origReader := getStatusAPIReader()
+	t.Cleanup(func() {
+		SetStatusAPIReader(origReader)
+	})
+
+	scheme := runtime.NewScheme()
+	if err := v1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	live := &v1.Middleware{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "patch-mid",
+			Namespace:       "ns",
+			ResourceVersion: "11",
+		},
+	}
+	backing := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1.Middleware{}).
+		WithObjects(live).
+		Build()
+	SetStatusAPIReader(backing)
+
+	staleCli := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1.Middleware{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				t.Fatalf("unexpected fallback read on stale client for %v", key)
+				return nil
+			},
+			SubResourceUpdate: func(ctx context.Context, _ client.Client, _ string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				return backing.Status().Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	if err := PatchMiddlewareStatusFields(t.Context(), staleCli, "patch-mid", "ns", func(status *v1.MiddlewareStatus) {
+		status.CustomResources.Phase = v1.PhaseRunning
+	}); err != nil {
+		t.Fatalf("PatchMiddlewareStatusFields() error = %v", err)
+	}
+
+	var stored v1.Middleware
+	if err := backing.Get(t.Context(), client.ObjectKey{Name: "patch-mid", Namespace: "ns"}, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.CustomResources.Phase != v1.PhaseRunning {
+		t.Fatalf("phase = %q, want %q", stored.Status.CustomResources.Phase, v1.PhaseRunning)
 	}
 }

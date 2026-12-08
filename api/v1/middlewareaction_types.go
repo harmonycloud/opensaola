@@ -24,10 +24,12 @@ import (
 // MiddlewareActionSpec defines the desired state of MiddlewareAction.
 type MiddlewareActionSpec struct {
 	// Baseline is the name of the MiddlewareActionBaseline that defines the steps for this action.
+	// +kubebuilder:validation:MinLength=1
 	Baseline string `json:"baseline"`
 	// Necessary holds required parameters passed to the action steps.
 	Necessary runtime.RawExtension `json:"necessary,omitempty"`
 	// MiddlewareName is the name of the Middleware instance this action targets.
+	// +kubebuilder:validation:MinLength=1
 	MiddlewareName string `json:"middlewareName"`
 }
 
@@ -35,6 +37,7 @@ type MiddlewareActionSpec struct {
 type MiddlewareActionStatus struct {
 	// The generation observed by the deployment controller.
 	// +optional
+	// +kubebuilder:validation:Minimum=0
 	ObservedGeneration int64 `json:"observedGeneration,omitempty" protobuf:"varint,1,opt,name=observedGeneration"`
 
 	// Conditions represent the latest available observations of the action's current state.

@@ -24,6 +24,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -36,11 +38,32 @@ import (
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
+
+var (
+	syncRetryBaseDelay   = 200 * time.Millisecond
+	syncRetryMaxDelay    = 5 * time.Second
+	syncMaxRetryAttempts = 5
+)
+
+func nextSyncRetryDelay(attempt int) time.Duration {
+	delay := syncRetryBaseDelay
+	for i := 1; i < attempt; i++ {
+		if delay >= syncRetryMaxDelay/2 {
+			return syncRetryMaxDelay
+		}
+		delay *= 2
+	}
+	if delay > syncRetryMaxDelay {
+		return syncRetryMaxDelay
+	}
+	return delay
+}
 
 func hasOwnerUID(ownerReferences []metav1.OwnerReference, ownerUID types.UID) bool {
 	if ownerUID == "" {
@@ -335,19 +358,19 @@ func applyLocalReadinessDiagnostic(
 // recomputeAndUpdateStatus reads the latest Middleware and CR state, rebuilds
 // the full include list from the local informer cache, and writes the result back
 // to Middleware.status if anything changed.
-func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstructured.Unstructured, mid *v1.Middleware, mgr *NsInformerManager, registrationKey string) {
+func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstructured.Unstructured, mid *v1.Middleware, mgr *NsInformerManager, registrationKey string) error {
 	var err error
 
 	readStarted := time.Now()
-	nowMid, err := k8s.GetMiddleware(ctx, cli, mid.Name, mid.Namespace)
+	nowMid, err := k8s.GetMiddlewareFresh(ctx, cli, mid.Name, mid.Namespace)
 	if err != nil {
 		// Middleware has been deleted; nothing to do.
 		if apiErrors.IsNotFound(err) {
 			log.FromContext(ctx).Info("recomputeAndUpdateStatus: middleware not found, skip", "namespace", mid.Namespace, "name", mid.Name)
-			return
+			return nil
 		}
 		log.FromContext(ctx).Error(err, "recomputeAndUpdateStatus: get middleware error")
-		return
+		return err
 	}
 	previousPhase := nowMid.Status.CustomResources.Phase
 	previousCustomResources := *nowMid.Status.CustomResources.DeepCopy()
@@ -358,10 +381,10 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 		if apiErrors.IsNotFound(err) {
 			log.FromContext(ctx).Info("recomputeAndUpdateStatus: cr not found, skip",
 				"gvk", cr.GroupVersionKind().String(), "namespace", cr.GetNamespace(), "name", cr.GetName())
-			return
+			return nil
 		}
 		log.FromContext(ctx).Error(err, "recomputeAndUpdateStatus: get custom resource error")
-		return
+		return err
 	}
 
 	sources := routeSources{
@@ -378,13 +401,13 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 	nowCrStatusBytes, err := json.Marshal(nowCr.Object["status"])
 	if err != nil {
 		log.FromContext(ctx).Error(err, "recomputeAndUpdateStatus: marshal cr status error")
-		return
+		return err
 	}
 
 	nowMid.Status.CustomResources, err = customResourcesFromStatus(nowCrStatusBytes)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "recomputeAndUpdateStatus: unmarshal cr status error")
-		return
+		return err
 	}
 
 	// Replicas extraction
@@ -420,6 +443,13 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 	// no-operator Middleware, whose primary resource has no external controller
 	// status to own the lifecycle.
 	operatorOwnsStatus := operatorOwnsCustomResourceStatus(nowMid)
+	if !operatorOwnsStatus {
+		if ref, hasOp, opErr := resolveOperatorBaselineRef(ctx, cli, nowMid); opErr != nil {
+			log.FromContext(ctx).Error(opErr, "recomputeAndUpdateStatus: resolve operator baseline", "middleware", nowMid.Name)
+		} else if hasOp && (strings.TrimSpace(ref.Name) != "" || strings.TrimSpace(ref.GvkName) != "") {
+			operatorOwnsStatus = true
+		}
+	}
 	rulesDeclared := false
 	if operatorOwnsStatus {
 		nowMid.Status.CustomResources.Phase = phaseFromGenericStatus(nowCrStatusBytes, previousPhase)
@@ -447,26 +477,26 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 	} else {
 		switch nowCr.GroupVersionKind() {
 		case appsv1.SchemeGroupVersion.WithKind("Deployment"):
-			dep, depErr := k8s.GetDeployment(ctx, cli, nowCr.GetName(), nowCr.GetNamespace())
-			if depErr != nil {
-				log.FromContext(ctx).Error(depErr, "recomputeAndUpdateStatus: get deployment error")
-				return
+			dep := new(appsv1.Deployment)
+			if convErr := runtime.DefaultUnstructuredConverter.FromUnstructured(nowCr.Object, dep); convErr != nil {
+				log.FromContext(ctx).Error(convErr, "recomputeAndUpdateStatus: decode deployment error")
+				return convErr
 			}
 			nowMid.Status.CustomResources.Phase = k8s.DeriveDeploymentPhase(dep, previousPhase)
 			deployments[dep.Name] = *dep
 		case appsv1.SchemeGroupVersion.WithKind("StatefulSet"):
-			sts, stsErr := k8s.GetStatefulSet(ctx, cli, nowCr.GetName(), nowCr.GetNamespace())
-			if stsErr != nil {
-				log.FromContext(ctx).Error(stsErr, "recomputeAndUpdateStatus: get statefulset error")
-				return
+			sts := new(appsv1.StatefulSet)
+			if convErr := runtime.DefaultUnstructuredConverter.FromUnstructured(nowCr.Object, sts); convErr != nil {
+				log.FromContext(ctx).Error(convErr, "recomputeAndUpdateStatus: decode statefulset error")
+				return convErr
 			}
 			nowMid.Status.CustomResources.Phase = k8s.DeriveStatefulSetPhase(sts, previousPhase)
 			statefulsets[sts.Name] = *sts
 		case appsv1.SchemeGroupVersion.WithKind("DaemonSet"):
-			ds, dsErr := k8s.GetDaemonSet(ctx, cli, nowCr.GetName(), nowCr.GetNamespace())
-			if dsErr != nil {
-				log.FromContext(ctx).Error(dsErr, "recomputeAndUpdateStatus: get daemonset error")
-				return
+			ds := new(appsv1.DaemonSet)
+			if convErr := runtime.DefaultUnstructuredConverter.FromUnstructured(nowCr.Object, ds); convErr != nil {
+				log.FromContext(ctx).Error(convErr, "recomputeAndUpdateStatus: decode daemonset error")
+				return convErr
 			}
 			nowMid.Status.CustomResources.Phase = k8s.DeriveDaemonSetPhase(ds, previousPhase)
 			nowMid.Status.CustomResources.Replicas = int(ds.Status.DesiredNumberScheduled)
@@ -481,12 +511,12 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 	// leader handover.
 	if mgr == nil {
 		log.FromContext(ctx).Info("recomputeAndUpdateStatus: informer manager unavailable, skip", "warning", true, "namespace", nowMid.Namespace)
-		return
+		return nil
 	}
 	cache := mgr.GetCache(nowMid.Namespace)
 	if cache == nil {
 		log.FromContext(ctx).Info("recomputeAndUpdateStatus: cache not ready, skip", "warning", true, "namespace", nowMid.Namespace)
-		return
+		return nil
 	}
 
 	// StatefulSets — list from local cache, filter by ownerRef or label.
@@ -691,7 +721,9 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 			Name: key,
 		})
 	}
-	applyLocalReadinessDiagnostic(nowMid, nowCr, pods, pvcs)
+	if !operatorOwnsStatus {
+		applyLocalReadinessDiagnostic(nowMid, nowCr, pods, pvcs)
+	}
 
 	// Disaster sync — unchanged from V1, still reads from API server via k8s helpers.
 	nowMid.Status.CustomResources.Disaster = new(v1.Disaster)
@@ -709,13 +741,13 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 			})
 			if dsErr != nil && !apiErrors.IsNotFound(dsErr) {
 				log.FromContext(ctx).Error(dsErr, "recomputeAndUpdateStatus: get disaster syncer error")
-				return
+				return dsErr
 			}
 			if disasterSyncer != nil {
 				disasterSyncerBytes, marshalErr := json.Marshal(disasterSyncer)
 				if marshalErr != nil {
 					log.FromContext(ctx).Error(marshalErr, "recomputeAndUpdateStatus: marshal disaster syncer error")
-					return
+					return marshalErr
 				}
 				nowMid.Status.CustomResources.Disaster.Gossip = new(v1.Gossip)
 				if gjson.GetBytes(disasterSyncerBytes, "spec.config.advertiseAddr").Exists() {
@@ -757,13 +789,13 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 				})
 				if dtErr != nil && !apiErrors.IsNotFound(dtErr) {
 					log.FromContext(ctx).Error(dtErr, "recomputeAndUpdateStatus: get data syncer error")
-					return
+					return dtErr
 				}
 				if dataSyncer != nil {
 					dataSyncerBytes, marshalErr := json.Marshal(dataSyncer)
 					if marshalErr != nil {
 						log.FromContext(ctx).Error(marshalErr, "recomputeAndUpdateStatus: marshal data syncer error")
-						return
+						return marshalErr
 					}
 					nowMid.Status.CustomResources.Disaster.Data = new(v1.Data)
 					var AddressKeys = []string{"spec.config.target.address", "spec.helmvalues.config.target.address"}
@@ -856,7 +888,7 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 
 	// Skip update if status is unchanged.
 	if equality.Semantic.DeepEqual(previousCustomResources, nowMid.Status.CustomResources) {
-		return
+		return nil
 	}
 
 	// Only patch customResources field, not full status replacement.
@@ -866,8 +898,14 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 	if updateErr := k8s.PatchMiddlewareStatusFields(ctx, cli, nowMid.Name, nowMid.Namespace, func(s *v1.MiddlewareStatus) {
 		s.CustomResources = computedCR
 	}); updateErr != nil {
+		if apiErrors.IsNotFound(updateErr) {
+			log.FromContext(ctx).Info("recomputeAndUpdateStatus: middleware not found on status update, skip", "namespace", nowMid.Namespace, "name", nowMid.Name)
+			return nil
+		}
 		log.FromContext(ctx).Error(updateErr, "recomputeAndUpdateStatus: update middleware status error")
+		return updateErr
 	}
+	return nil
 }
 
 // initialReadinessRecheckDeadline resolves the deadline from a fresh primary
@@ -929,16 +967,19 @@ func SyncCustomResourceV2(ctx context.Context, cli client.Client, cr *unstructur
 	if cr == nil {
 		return fmt.Errorf("cr is nil")
 	}
+	if mid == nil {
+		return fmt.Errorf("mid is nil")
+	}
 
 	ns := mid.Namespace
-	midKey := fmt.Sprintf("%s/%s", ns, mid.Name)
-	key := fmt.Sprintf(SyncCustomResourceStopChanMapKey, cr.GroupVersionKind().String(), cr.GetNamespace(), cr.GetName())
-	session, owner, err := acquireSyncCustomResourceSession(ctx, key)
+	midKey := SyncCustomResourceSessionKey(ns, mid.Name)
+	key := midKey
+	session, owner, err := acquireSyncCustomResourceSession(ctx, key, cr.GroupVersionKind(), cr.GetName())
 	if err != nil {
 		return err
 	}
 	if !owner {
-		log.FromContext(ctx).Info("SyncCustomResourceV2 already running", "key", key)
+		log.FromContext(ctx).Info("SyncCustomResourceV2 already running", "key", key, "gvk", cr.GroupVersionKind().String(), "cr", cr.GetName())
 		return nil
 	}
 	defer session.release(key)
@@ -961,6 +1002,28 @@ func SyncCustomResourceV2(ctx context.Context, cli client.Client, cr *unstructur
 	defer mgr.Unregister(ns, registrationKey)
 
 	// 3. Register the debouncer for this Middleware.
+	var (
+		debouncerPtr atomic.Pointer[Debouncer]
+		retryMu      sync.Mutex
+		retryTimer   *time.Timer
+		retryCount   int
+		retryGen     uint64
+		retryFired   bool
+		retryStopped bool
+	)
+	stopRetry := func() {
+		retryMu.Lock()
+		retryStopped = true
+		retryFired = false
+		retryGen++
+		if retryTimer != nil {
+			retryTimer.Stop()
+			retryTimer = nil
+		}
+		retryMu.Unlock()
+	}
+	defer stopRetry()
+
 	triggerFn := func() {
 		select {
 		case <-session.ctx.Done():
@@ -969,11 +1032,68 @@ func SyncCustomResourceV2(ctx context.Context, cli client.Client, cr *unstructur
 			return
 		default:
 		}
-		recomputeAndUpdateStatus(session.ctx, cli, cr, mid, mgr, registrationKey)
+		retryMu.Lock()
+		if retryTimer != nil {
+			retryTimer.Stop()
+			retryTimer = nil
+		}
+		if !retryFired {
+			retryCount = 0
+		}
+		retryFired = false
+		retryGen++
+		myGen := retryGen
+		retryMu.Unlock()
+
+		if recomputeErr := recomputeAndUpdateStatus(session.ctx, cli, cr, mid, mgr, registrationKey); recomputeErr != nil {
+			retryMu.Lock()
+			defer retryMu.Unlock()
+			if retryStopped || session.ctx.Err() != nil {
+				return
+			}
+			select {
+			case <-session.stopCh:
+				return
+			default:
+			}
+			if retryGen != myGen || retryCount >= syncMaxRetryAttempts {
+				return
+			}
+			retryCount++
+			delay := nextSyncRetryDelay(retryCount)
+			retryTimer = time.AfterFunc(delay, func() {
+				retryMu.Lock()
+				active := !retryStopped && retryGen == myGen && session.ctx.Err() == nil
+				if active {
+					retryFired = true
+				}
+				retryMu.Unlock()
+				if !active {
+					return
+				}
+				select {
+				case <-session.stopCh:
+					return
+				default:
+				}
+				if d := debouncerPtr.Load(); d != nil {
+					d.TriggerNow()
+				} else {
+					NotifyMiddleware(ns, mid.Name)
+				}
+			})
+			return
+		}
+
+		retryMu.Lock()
+		retryCount = 0
+		retryFired = false
+		retryMu.Unlock()
 	}
 	var debouncer *Debouncer
 	if !session.registerIfActive(func() {
 		debouncer = RegisterDebouncer(ns, mid.Name, triggerFn)
+		debouncerPtr.Store(debouncer)
 	}) {
 		return nil
 	}

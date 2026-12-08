@@ -57,10 +57,6 @@ func (t *LeaderBackgroundTasks) NeedLeaderElection() bool {
 func (t *LeaderBackgroundTasks) Start(ctx context.Context) error {
 	l := log.FromContext(ctx).WithName("leaderBackgroundTasks")
 
-	// Leader may switch/re-enter; ensure global state is clean to prevent stale stopChan/Map from blocking watcher/sync startup or leaking goroutines.
-	watcher.StopAllCRWatchers()
-	synchronizer.StopAllSyncCustomResources()
-
 	// Start the namespace-scoped informer manager used by SyncCustomResourceV2.
 	var nsInformerManager *synchronizer.NsInformerManager
 	if t.cfg != nil {

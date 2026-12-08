@@ -22,11 +22,40 @@ import (
 	"strings"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/service/middlewarebaseline"
+	"github.com/harmonycloud/opensaola/internal/service/middlewareoperatorbaseline"
 	"github.com/harmonycloud/opensaola/internal/service/statusrule"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+func resolveOperatorBaselineRef(ctx context.Context, cli client.Client, mid *v1.Middleware) (v1.OperatorBaseline, bool, error) {
+	if mid == nil {
+		return v1.OperatorBaseline{}, false, nil
+	}
+	ref := v1.OperatorBaseline{
+		Name:    strings.TrimSpace(mid.Spec.OperatorBaseline.Name),
+		GvkName: strings.TrimSpace(mid.Spec.OperatorBaseline.GvkName),
+	}
+	if ref.Name == "" || ref.GvkName == "" {
+		if baselineName := strings.TrimSpace(mid.Spec.Baseline); baselineName != "" {
+			mb, err := middlewarebaseline.Get(ctx, cli, baselineName, strings.TrimSpace(mid.GetLabels()[v1.LabelPackageName]))
+			if err != nil {
+				return v1.OperatorBaseline{}, false, fmt.Errorf("get middleware baseline %q: %w", baselineName, err)
+			}
+			if ref.Name == "" {
+				ref.Name = strings.TrimSpace(mb.Spec.OperatorBaseline.Name)
+			}
+			if ref.GvkName == "" {
+				ref.GvkName = strings.TrimSpace(mb.Spec.OperatorBaseline.GvkName)
+			}
+		}
+	}
+	if ref.Name == "" || ref.GvkName == "" {
+		return ref, false, nil
+	}
+	return ref, true, nil
+}
 
 // applyDeclaredStatusRules overlays the generic status projection with the
 // first matching CEL rule declared on the active operator baseline GVK. Its
@@ -63,18 +92,17 @@ func statusRulesForCustomResource(
 	if mid == nil || cr == nil {
 		return nil, false, nil
 	}
-	operatorBaselineName := strings.TrimSpace(mid.Spec.OperatorBaseline.Name)
-	gvkName := strings.TrimSpace(mid.Spec.OperatorBaseline.GvkName)
-	if operatorBaselineName == "" || gvkName == "" {
-		return nil, false, nil
+	ref, ok, err := resolveOperatorBaselineRef(ctx, cli, mid)
+	if err != nil || !ok {
+		return nil, false, err
 	}
 
-	operatorBaseline, err := k8s.GetMiddlewareOperatorBaseline(ctx, cli, operatorBaselineName)
+	operatorBaseline, err := middlewareoperatorbaseline.Get(ctx, cli, ref.Name, strings.TrimSpace(mid.GetLabels()[v1.LabelPackageName]))
 	if err != nil {
-		return nil, false, fmt.Errorf("get operator baseline %q: %w", operatorBaselineName, err)
+		return nil, false, fmt.Errorf("get operator baseline %q: %w", ref.Name, err)
 	}
 	for _, declaredGVK := range operatorBaseline.Spec.GVKs {
-		if declaredGVK.Name != gvkName {
+		if declaredGVK.Name != ref.GvkName {
 			continue
 		}
 		if len(declaredGVK.StatusRules) == 0 {
@@ -87,8 +115,8 @@ func statusRulesForCustomResource(
 			declaredGVK.Kind != actualGVK.Kind {
 			return nil, true, fmt.Errorf(
 				"operator baseline %q gvk %q is %s/%s, Kind=%s but primary resource is %s",
-				operatorBaselineName,
-				gvkName,
+				ref.Name,
+				ref.GvkName,
 				declaredGVK.Group,
 				declaredGVK.Version,
 				declaredGVK.Kind,
@@ -98,5 +126,5 @@ func statusRulesForCustomResource(
 		return declaredGVK.StatusRules, true, nil
 	}
 
-	return nil, false, fmt.Errorf("operator baseline %q does not define gvk %q", operatorBaselineName, gvkName)
+	return nil, false, fmt.Errorf("operator baseline %q does not define gvk %q", ref.Name, ref.GvkName)
 }

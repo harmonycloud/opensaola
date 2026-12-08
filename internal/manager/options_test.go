@@ -130,8 +130,14 @@ func TestBuildRESTConfigs(t *testing.T) {
 	if biz.QPS != 100 || biz.Burst != 200 || biz.Timeout != 20*time.Second {
 		t.Fatalf("unexpected business config: qps=%v burst=%d timeout=%s", biz.QPS, biz.Burst, biz.Timeout)
 	}
-	if leader.QPS != 5 || leader.Burst != 10 || leader.Timeout != 45*time.Second {
+	if leader.QPS != 5 || leader.Burst != 10 || leader.Timeout != 10*time.Second {
 		t.Fatalf("unexpected leader config: qps=%v burst=%d timeout=%s", leader.QPS, leader.Burst, leader.Timeout)
+	}
+
+	cfg.LeaderElectionRetryPeriod = 3 * time.Second
+	_, shortLeader := BuildRESTConfigs(base, cfg)
+	if shortLeader.Timeout != 3*time.Second {
+		t.Fatalf("leader.Timeout = %s, want capped at RetryPeriod 3s", shortLeader.Timeout)
 	}
 }
 

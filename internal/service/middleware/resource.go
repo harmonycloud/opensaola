@@ -411,9 +411,8 @@ func buildCustomResource(ctx context.Context, cli client.Client, action consts.H
 		// Stop watching/syncing: after middleware deletion, CR delete events may not be received (or may be filtered by label).
 		// This is a fallback to close the in-process watcher & sync goroutines.
 		// Note: this is in-process state (Map + chan); each operator replica must execute this independently.
-		watcher.ReleaseCRWatcher(ctx, cr)
-		stopKey := fmt.Sprintf(synchronizer.SyncCustomResourceStopChanMapKey, cr.GroupVersionKind().String(), cr.GetNamespace(), cr.GetName())
-		synchronizer.StopSyncCustomResource(stopKey)
+		watcher.ReleaseCRWatcherForMiddleware(ctx, m.Namespace, m.Name, cr)
+		synchronizer.StopSyncCustomResource(synchronizer.SyncCustomResourceSessionKey(m.Namespace, m.Name))
 
 		// Delete CR
 		err = k8s.DeleteCustomResource(ctx, cli, cr)

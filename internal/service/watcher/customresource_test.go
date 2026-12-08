@@ -465,3 +465,52 @@ func testCustomResource(namespace, name, resourceVersion string, withPackageLabe
 	}
 	return cr
 }
+
+func TestEnsureCRWatcherForMiddleware_ReleasesSupersededGVK(t *testing.T) {
+	StopAllCRWatchers()
+	t.Cleanup(StopAllCRWatchers)
+
+	runner := func(ctx context.Context, _ client.Client, stopCh <-chan struct{}, _ schema.GroupVersionKind, _ string, _ cache.ResourceEventHandlerFuncs) error {
+		select {
+		case <-ctx.Done():
+		case <-stopCh:
+		}
+		return nil
+	}
+	backoff := func(int) time.Duration { return time.Millisecond }
+
+	oldCR := testCustomResource("ns1", "demo-cr", "1", true, nil, "mid-a")
+	oldCR.SetGroupVersionKind(schema.GroupVersionKind{Group: "example.io", Version: "v1alpha1", Kind: "Demo"})
+	newCR := testCustomResource("ns1", "demo-cr", "2", true, nil, "mid-a")
+	newCR.SetGroupVersionKind(schema.GroupVersionKind{Group: "example.io", Version: "v1", Kind: "Demo"})
+
+	oldWatcher, created, err := ensureCRWatcherForMiddleware(context.Background(), nil, oldCR, "mid-a", "ns1", cache.ResourceEventHandlerFuncs{}, runner, backoff)
+	if err != nil || !created {
+		t.Fatalf("ensure old watcher = created:%v err:%v, want created", created, err)
+	}
+	newWatcher, created, err := ensureCRWatcherForMiddleware(context.Background(), nil, newCR, "mid-a", "ns1", cache.ResourceEventHandlerFuncs{}, runner, backoff)
+	if err != nil || !created {
+		t.Fatalf("ensure new watcher = created:%v err:%v, want created", created, err)
+	}
+
+	select {
+	case <-oldWatcher.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("superseded GVK watcher did not stop after Middleware GVK handover")
+	}
+	if _, loaded := CustomResourceWatcherMap.Load(oldWatcher.GetKey()); loaded {
+		t.Fatalf("old watcher %s remained in map after handover", oldWatcher.GetKey())
+	}
+	select {
+	case <-newWatcher.StopChan:
+		t.Fatal("new watcher stopped unexpectedly during handover")
+	default:
+	}
+
+	ReleaseCRWatcherForMiddleware(context.Background(), "ns1", "mid-a", newCR)
+	select {
+	case <-newWatcher.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("new watcher did not stop on ReleaseCRWatcherForMiddleware")
+	}
+}

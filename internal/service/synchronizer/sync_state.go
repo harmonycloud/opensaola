@@ -21,14 +21,19 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 // syncCustomResourceSession is the ownership record for one running SyncV2
 // instance. Keeping the session identity in the map lets an old goroutine clean
-// up only its own state after a leader handover or explicit restart.
+// up only its own state after a leader handover, GVK change, or explicit restart.
 type syncCustomResourceSession struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	gvk    schema.GroupVersionKind
+	crName string
 
 	stopCh chan struct{}
 	done   chan struct{}
@@ -41,15 +46,24 @@ type syncCustomResourceSession struct {
 
 var nextSyncCustomResourceLease atomic.Uint64
 
-func newSyncCustomResourceSession(parent context.Context) *syncCustomResourceSession {
+func newSyncCustomResourceSession(parent context.Context, gvk schema.GroupVersionKind, crName string) *syncCustomResourceSession {
 	ctx, cancel := context.WithCancel(parent)
 	return &syncCustomResourceSession{
 		ctx:    ctx,
 		cancel: cancel,
+		gvk:    gvk,
+		crName: crName,
 		stopCh: make(chan struct{}),
 		done:   make(chan struct{}),
 		lease:  nextSyncCustomResourceLease.Add(1),
 	}
+}
+
+func (s *syncCustomResourceSession) matches(gvk schema.GroupVersionKind, crName string) bool {
+	if s == nil {
+		return false
+	}
+	return s.gvk == gvk && s.crName == crName
 }
 
 func (s *syncCustomResourceSession) stop() {
@@ -106,11 +120,16 @@ func (s *syncCustomResourceSession) release(key string) {
 }
 
 var SyncCustomResourceStopChanMap sync.Map
-var SyncCustomResourceStopChanMapKey = "%s/%s/%s" // gvk/ns/name
 
-func acquireSyncCustomResourceSession(ctx context.Context, key string) (*syncCustomResourceSession, bool, error) {
+// SyncCustomResourceSessionKey returns the Middleware-scoped registry key used
+// by SyncCustomResourceV2 so primary CR GVK or name changes replace the prior session.
+func SyncCustomResourceSessionKey(namespace, name string) string {
+	return fmt.Sprintf("%s/%s", namespace, name)
+}
+
+func acquireSyncCustomResourceSession(ctx context.Context, key string, gvk schema.GroupVersionKind, crName string) (*syncCustomResourceSession, bool, error) {
 	for {
-		candidate := newSyncCustomResourceSession(ctx)
+		candidate := newSyncCustomResourceSession(ctx, gvk, crName)
 		actual, loaded := SyncCustomResourceStopChanMap.LoadOrStore(key, candidate)
 		if !loaded {
 			return candidate, true, nil
@@ -121,14 +140,23 @@ func acquireSyncCustomResourceSession(ctx context.Context, key string) (*syncCus
 			candidate.cancel()
 			return nil, false, fmt.Errorf("sync custom resource session %s has unexpected type %T", key, actual)
 		}
-		candidate.cancel()
-		if !existing.isStopped() {
+		if existing.isStopped() {
+			candidate.cancel()
+			// StopSyncCustomResource removes the current session after signaling it.
+			// A concurrent SyncV2 must not treat that stopped entry as a live duplicate;
+			// delete only this identity and retry to install a replacement.
+			SyncCustomResourceStopChanMap.CompareAndDelete(key, existing)
+			continue
+		}
+		if existing.matches(gvk, crName) {
+			candidate.cancel()
 			return existing, false, nil
 		}
 
-		// StopSyncCustomResource removes the current session after signaling it.
-		// A concurrent SyncV2 must not treat that stopped entry as a live duplicate;
-		// delete only this identity and retry to install a replacement.
+		// Primary CR GVK or name changed for the same Middleware: stop and replace
+		// the superseded session while keeping the new candidate alive.
+		candidate.cancel()
+		existing.stop()
 		SyncCustomResourceStopChanMap.CompareAndDelete(key, existing)
 	}
 }
@@ -146,6 +174,20 @@ func StopSyncCustomResource(key string) {
 	}
 	session.stop()
 	SyncCustomResourceStopChanMap.CompareAndDelete(key, session)
+}
+
+// IsSyncCustomResourceActive reports whether a non-stopped SyncV2 session is
+// currently registered for the Middleware and target custom resource.
+func IsSyncCustomResourceActive(namespace, middlewareName string, gvk schema.GroupVersionKind, crName string) bool {
+	value, ok := SyncCustomResourceStopChanMap.Load(SyncCustomResourceSessionKey(namespace, middlewareName))
+	if !ok {
+		return false
+	}
+	session, ok := value.(*syncCustomResourceSession)
+	if !ok {
+		return false
+	}
+	return !session.isStopped() && session.matches(gvk, crName)
 }
 
 func StopAllSyncCustomResources() {

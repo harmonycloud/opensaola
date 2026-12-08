@@ -59,6 +59,21 @@ func MiddlewareReconcileEvents() <-chan event.GenericEvent { return middlewareRe
 
 var CustomResourceWatcherMap sync.Map
 
+type activeWatcherTarget struct {
+	namespace string
+	gvk       schema.GroupVersionKind
+	crName    string
+}
+
+var (
+	middlewareActiveGVKMu sync.Mutex
+	middlewareActiveGVK   = make(map[string]activeWatcherTarget)
+)
+
+func middlewareWatcherKey(namespace, middlewareName string) string {
+	return fmt.Sprintf("%s/%s", namespace, middlewareName)
+}
+
 func StopAllCRWatchers() {
 	CustomResourceWatcherMap.Range(func(key, value any) bool {
 		if cw, ok := value.(*CustomResourceWatcher); ok {
@@ -67,6 +82,9 @@ func StopAllCRWatchers() {
 		}
 		return true
 	})
+	middlewareActiveGVKMu.Lock()
+	clear(middlewareActiveGVK)
+	middlewareActiveGVKMu.Unlock()
 }
 
 func (w *CustomResourceWatcher) GetKey() string {
@@ -145,14 +163,54 @@ type informerRunner func(context.Context, client.Client, <-chan struct{}, schema
 // self-healing informer supervisor when needed. Membership is keyed by CR name,
 // so releasing one Middleware cannot stop another CR sharing the watcher.
 func EnsureCRWatcher(ctx context.Context, cli client.Client, cr *unstructured.Unstructured, middlewareName, middlewareNamespace string) (*CustomResourceWatcher, bool, error) {
-	return ensureCRWatcher(
+	return ensureCRWatcherForMiddleware(
 		ctx,
 		cli,
 		cr,
+		middlewareName,
+		middlewareNamespace,
 		NewResourceEventHandlerFuncs(ctx, cli, middlewareName, middlewareNamespace),
 		k8s.NewInformerOptUnit,
 		k8s.CalcPanicBackoff,
 	)
+}
+
+func ensureCRWatcherForMiddleware(ctx context.Context, cli client.Client, cr *unstructured.Unstructured, middlewareName, middlewareNamespace string, handler cache.ResourceEventHandlerFuncs, runInformer informerRunner, retryBackoff func(int) time.Duration) (*CustomResourceWatcher, bool, error) {
+	cw, created, err := ensureCRWatcher(ctx, cli, cr, handler, runInformer, retryBackoff)
+	if err != nil {
+		return nil, false, err
+	}
+
+	if middlewareName != "" {
+		ns := middlewareNamespace
+		if ns == "" {
+			ns = cr.GetNamespace()
+		}
+		midKey := middlewareWatcherKey(ns, middlewareName)
+		nextTarget := activeWatcherTarget{
+			namespace: cr.GetNamespace(),
+			gvk:       cr.GroupVersionKind(),
+			crName:    cr.GetName(),
+		}
+
+		middlewareActiveGVKMu.Lock()
+		prevTarget, hadPrev := middlewareActiveGVK[midKey]
+		middlewareActiveGVK[midKey] = nextTarget
+		middlewareActiveGVKMu.Unlock()
+
+		if hadPrev && prevTarget != nextTarget {
+			log.FromContext(ctx).Info("releasing superseded CR watcher member",
+				"middleware", midKey,
+				"oldGVK", prevTarget.gvk.String(),
+				"oldCR", prevTarget.crName,
+				"newGVK", nextTarget.gvk.String(),
+				"newCR", nextTarget.crName,
+			)
+			releaseWatcherTarget(ctx, prevTarget.namespace, prevTarget.gvk, prevTarget.crName)
+		}
+	}
+
+	return cw, created, nil
 }
 
 func ensureCRWatcher(ctx context.Context, cli client.Client, cr *unstructured.Unstructured, handler cache.ResourceEventHandlerFuncs, runInformer informerRunner, retryBackoff func(int) time.Duration) (*CustomResourceWatcher, bool, error) {
@@ -250,7 +308,15 @@ func (w *CustomResourceWatcher) run(ctx context.Context, cli client.Client, hand
 var (
 	ensureCRWatcherFunc    = EnsureCRWatcher
 	syncCustomResourceFunc = synchronizer.SyncCustomResourceV2
+
+	startCRWatcherRetryDelay = 2 * time.Second
+	startCRWatcherMaxRetries = 3
 )
+
+type pendingCRWatcher struct {
+	cr  *unstructured.Unstructured
+	mid *v1.Middleware
+}
 
 func StartCRWatcher(ctx context.Context, cli client.Client) error {
 	return startCRWatcherImpl(ctx, cli, 0)
@@ -324,6 +390,7 @@ func runStartCRWatcherAttempt(ctx context.Context, cli client.Client) (recovered
 
 	// Start watching
 	log.FromContext(ctx).V(1).Info("watcher get middlewares", "count", len(middlewares), "middlewares", middlewareLogRefs(middlewares))
+	var pendingWatchers []pendingCRWatcher
 	for i := range middlewares {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -360,8 +427,44 @@ func runStartCRWatcherAttempt(ctx context.Context, cli client.Client) (recovered
 		}()
 		if _, _, watcherErr := ensureCRWatcherFunc(ctx, cli, cr, mid.Name, mid.Namespace); watcherErr != nil {
 			log.FromContext(ctx).Error(watcherErr, "ensure CR watcher error", "namespace", namespace, "name", name, "gvk", gvk)
+			pendingWatchers = append(pendingWatchers, pendingCRWatcher{
+				cr:  cr.DeepCopy(),
+				mid: midCopy,
+			})
 			continue
 		}
+	}
+
+	for retryAttempt := 1; retryAttempt <= startCRWatcherMaxRetries && len(pendingWatchers) > 0; retryAttempt++ {
+		timer := time.NewTimer(startCRWatcherRetryDelay)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+
+		remaining := pendingWatchers[:0]
+		for _, item := range pendingWatchers {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if _, _, watcherErr := ensureCRWatcherFunc(ctx, cli, item.cr, item.mid.Name, item.mid.Namespace); watcherErr != nil {
+				log.FromContext(ctx).Error(watcherErr, "retry ensure CR watcher error",
+					"attempt", retryAttempt,
+					"namespace", item.mid.Namespace,
+					"name", item.mid.Name,
+					"gvk", item.cr.GroupVersionKind(),
+				)
+				remaining = append(remaining, item)
+			}
+		}
+		pendingWatchers = remaining
 	}
 	return nil, nil
 }
@@ -372,7 +475,44 @@ func ReleaseCRWatcher(ctx context.Context, obj *unstructured.Unstructured) {
 	if obj == nil {
 		return
 	}
-	key := fmt.Sprintf("%s/%s", obj.GetNamespace(), obj.GroupVersionKind().String())
+	releaseWatcherTarget(ctx, obj.GetNamespace(), obj.GroupVersionKind(), obj.GetName())
+	clearMiddlewareActiveTarget(activeWatcherTarget{
+		namespace: obj.GetNamespace(),
+		gvk:       obj.GroupVersionKind(),
+		crName:    obj.GetName(),
+	})
+}
+
+// ReleaseCRWatcherForMiddleware releases obj and any active watcher membership
+// recorded for the owning Middleware (including a prior GVK if mid-upgrade).
+func ReleaseCRWatcherForMiddleware(ctx context.Context, namespace, middlewareName string, obj *unstructured.Unstructured) {
+	if obj != nil {
+		ReleaseCRWatcher(ctx, obj)
+	}
+	if middlewareName == "" {
+		return
+	}
+	if namespace == "" && obj != nil {
+		namespace = obj.GetNamespace()
+	}
+	midKey := middlewareWatcherKey(namespace, middlewareName)
+	middlewareActiveGVKMu.Lock()
+	prevTarget, hadPrev := middlewareActiveGVK[midKey]
+	if hadPrev {
+		delete(middlewareActiveGVK, midKey)
+	}
+	middlewareActiveGVKMu.Unlock()
+
+	if hadPrev && (obj == nil || prevTarget.namespace != obj.GetNamespace() || prevTarget.gvk != obj.GroupVersionKind() || prevTarget.crName != obj.GetName()) {
+		releaseWatcherTarget(ctx, prevTarget.namespace, prevTarget.gvk, prevTarget.crName)
+	}
+}
+
+func releaseWatcherTarget(ctx context.Context, namespace string, gvk schema.GroupVersionKind, crName string) {
+	if crName == "" {
+		return
+	}
+	key := fmt.Sprintf("%s/%s", namespace, gvk.String())
 	value, ok := CustomResourceWatcherMap.Load(key)
 	if !ok {
 		return
@@ -381,12 +521,22 @@ func ReleaseCRWatcher(ctx context.Context, obj *unstructured.Unstructured) {
 	if !ok {
 		return
 	}
-	removed, empty := cw.removeMember(obj.GetName())
+	removed, empty := cw.removeMember(crName)
 	if !removed || !empty {
 		return
 	}
 	log.FromContext(ctx).Info("close cr watcher", "key", cw.GetKey())
 	CustomResourceWatcherMap.CompareAndDelete(cw.GetKey(), cw)
+}
+
+func clearMiddlewareActiveTarget(target activeWatcherTarget) {
+	middlewareActiveGVKMu.Lock()
+	defer middlewareActiveGVKMu.Unlock()
+	for key, active := range middlewareActiveGVK {
+		if active == target {
+			delete(middlewareActiveGVK, key)
+		}
+	}
 }
 
 // CloseCRWatcher is retained for callers that use the older name.
@@ -466,8 +616,8 @@ func newResourceEventHandlerFuncs(ctx context.Context, cli client.Client, notify
 			mid := &v1.Middleware{}
 			err = apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Namespace: cr.GetNamespace(), Name: ref.Name}, mid)
 			if apiErrors.IsNotFound(err) {
-				ReleaseCRWatcher(ctx, cr)
-				synchronizer.StopSyncCustomResource(fmt.Sprintf(synchronizer.SyncCustomResourceStopChanMapKey, cr.GroupVersionKind().String(), cr.GetNamespace(), cr.GetName()))
+				ReleaseCRWatcherForMiddleware(ctx, cr.GetNamespace(), ref.Name, cr)
+				synchronizer.StopSyncCustomResource(synchronizer.SyncCustomResourceSessionKey(cr.GetNamespace(), ref.Name))
 				return
 			}
 			if err != nil {

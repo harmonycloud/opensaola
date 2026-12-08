@@ -18,11 +18,13 @@ package synchronizer
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -30,7 +32,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestStopAllSyncCustomResourcesAndInformerManagerIdempotent(t *testing.T) {
@@ -110,7 +114,9 @@ func TestRecomputeAndUpdateStatus_DisasterAnnotationsCharacterization(t *testing
 			},
 		}
 		cli := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(mid, dep).WithStatusSubresource(mid).Build()
-		recomputeAndUpdateStatus(context.Background(), cli, cr, mid, mgr, "ns/mid#1")
+		if err := recomputeAndUpdateStatus(context.Background(), cli, cr, mid, mgr, "ns/mid#1"); err != nil {
+			t.Fatal(err)
+		}
 
 		var got v1.Middleware
 		if err := cli.Get(t.Context(), clientKey("ns", "mid"), &got); err != nil {
@@ -138,7 +144,9 @@ func TestRecomputeAndUpdateStatus_DisasterAnnotationsCharacterization(t *testing
 			},
 		}
 		cli := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(mid, dep, gossipSyncer).WithStatusSubresource(mid).Build()
-		recomputeAndUpdateStatus(context.Background(), cli, cr, mid, mgr, "ns/mid#3")
+		if err := recomputeAndUpdateStatus(context.Background(), cli, cr, mid, mgr, "ns/mid#3"); err != nil {
+			t.Fatal(err)
+		}
 
 		var got v1.Middleware
 		if err := cli.Get(t.Context(), clientKey("ns", "mid"), &got); err != nil {
@@ -166,7 +174,9 @@ func TestRecomputeAndUpdateStatus_DisasterAnnotationsCharacterization(t *testing
 			},
 		}
 		cli := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(mid, dep, gossipSyncer).WithStatusSubresource(mid).Build()
-		recomputeAndUpdateStatus(context.Background(), cli, cr, mid, mgr, "ns/mid#4")
+		if err := recomputeAndUpdateStatus(context.Background(), cli, cr, mid, mgr, "ns/mid#4"); err != nil {
+			t.Fatal(err)
+		}
 
 		var got v1.Middleware
 		if err := cli.Get(t.Context(), clientKey("ns", "mid"), &got); err != nil {
@@ -230,7 +240,9 @@ func TestRecomputeAndUpdateStatus_DisasterAnnotationsCharacterization(t *testing
 			},
 		}
 		cli := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(mid, dep, gossipSyncer, dataSyncer).WithStatusSubresource(mid).Build()
-		recomputeAndUpdateStatus(context.Background(), cli, cr, mid, mgr, "ns/mid#2")
+		if err := recomputeAndUpdateStatus(context.Background(), cli, cr, mid, mgr, "ns/mid#2"); err != nil {
+			t.Fatal(err)
+		}
 
 		var got v1.Middleware
 		if err := cli.Get(t.Context(), clientKey("ns", "mid"), &got); err != nil {
@@ -281,4 +293,191 @@ func setupDisasterTestFixtures(t *testing.T, ns, midKey string) (*NsInformerMana
 
 func clientKey(ns, name string) (key struct{ Namespace, Name string }) {
 	return struct{ Namespace, Name string }{Namespace: ns, Name: name}
+}
+
+func TestRecomputeAndUpdateStatus_UsesFreshMiddlewareReaderAndNoExtraWorkloadGet(t *testing.T) {
+	k8s.SetStatusAPIReader(nil)
+	t.Cleanup(func() { k8s.SetStatusAPIReader(nil) })
+
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	mgr, cr, dep, gossipSyncer := setupDisasterTestFixtures(t, "ns", "ns/mid#fresh")
+	dep.Spec.Replicas = new(int32(1))
+	dep.Status.Replicas = 1
+	dep.Status.UpdatedReplicas = 1
+	dep.Status.ReadyReplicas = 1
+	dep.Status.AvailableReplicas = 1
+
+	staleMid := &v1.Middleware{
+		ObjectMeta: metav1.ObjectMeta{Name: "mid", Namespace: "ns"},
+	}
+	freshMid := staleMid.DeepCopy()
+	freshMid.Annotations = map[string]string{
+		v1.AnnotationDisasterSyncer:    "disaster.cn/v1alpha1/GossipSyncer/gossip-obj",
+		v1.AnnotationOppositeClusterId: "cluster-fresh",
+	}
+
+	backing := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(freshMid, dep, gossipSyncer).WithStatusSubresource(freshMid).Build()
+	k8s.SetStatusAPIReader(backing)
+
+	var typedDepGets atomic.Int32
+	cli := ctrlfake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(staleMid, dep, gossipSyncer).
+		WithStatusSubresource(staleMid).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*appsv1.Deployment); ok {
+					typedDepGets.Add(1)
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+			SubResourceUpdate: func(ctx context.Context, _ client.Client, _ string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				return backing.Status().Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	if err := recomputeAndUpdateStatus(t.Context(), cli, cr, staleMid, mgr, "ns/mid#fresh"); err != nil {
+		t.Fatalf("recomputeAndUpdateStatus() error = %v", err)
+	}
+	if typedDepGets.Load() != 0 {
+		t.Fatalf("expected 0 extra typed Deployment Get calls, got %d", typedDepGets.Load())
+	}
+
+	var stored v1.Middleware
+	if err := backing.Get(t.Context(), clientKey("ns", "mid"), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.CustomResources.Disaster == nil || stored.Status.CustomResources.Disaster.Gossip == nil {
+		t.Fatalf("expected Disaster.Gossip populated via fresh reader, got %#v", stored.Status.CustomResources.Disaster)
+	}
+	if stored.Status.CustomResources.Disaster.Data == nil || stored.Status.CustomResources.Disaster.Data.OppositeClusterId != "cluster-fresh" {
+		t.Fatalf("expected fresh OppositeClusterId=cluster-fresh, got %#v", stored.Status.CustomResources.Disaster)
+	}
+}
+
+func TestSyncCustomResourceV2_RetriesTransientErrorWithBoundedBackoff(t *testing.T) {
+	origBase := syncRetryBaseDelay
+	origMax := syncRetryMaxDelay
+	origAttempts := syncMaxRetryAttempts
+	syncRetryBaseDelay = 5 * time.Millisecond
+	syncRetryMaxDelay = 10 * time.Millisecond
+	syncMaxRetryAttempts = 3
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	cs := k8sfake.NewSimpleClientset()
+	mgr := &NsInformerManager{clientset: cs, rootCtx: t.Context()}
+	mgr.UseStatusDebouncers()
+	globalManagerMu.Lock()
+	prevMgr := globalManager
+	globalManager = mgr
+	globalManagerMu.Unlock()
+	t.Cleanup(func() {
+		syncRetryBaseDelay = origBase
+		syncRetryMaxDelay = origMax
+		syncMaxRetryAttempts = origAttempts
+		StopAllSyncCustomResources()
+		StopNsInformerManagerIfCurrent(mgr)
+		globalManagerMu.Lock()
+		globalManager = prevMgr
+		globalManagerMu.Unlock()
+	})
+
+	cr := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "app-dep", "namespace": "ns"},
+	}}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "app-dep", Namespace: "ns"},
+		Spec:       appsv1.DeploymentSpec{Replicas: new(int32(1))},
+		Status:     appsv1.DeploymentStatus{Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+	}
+	mid := &v1.Middleware{ObjectMeta: metav1.ObjectMeta{Name: "retry-mid", Namespace: "ns"}}
+
+	t.Run("transient failure recovers automatically", func(t *testing.T) {
+		var attempts atomic.Int32
+		cli := ctrlfake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(mid.DeepCopy(), dep.DeepCopy()).
+			WithStatusSubresource(&v1.Middleware{}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if attempts.Add(1) <= 2 {
+						return errors.New("transient status write error")
+					}
+					return c.Status().Update(ctx, obj, opts...)
+				},
+			}).
+			Build()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- SyncCustomResourceV2(ctx, cli, cr, mid)
+		}()
+		t.Cleanup(cancel)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			var got v1.Middleware
+			if err := cli.Get(t.Context(), clientKey("ns", "retry-mid"), &got); err == nil && got.Status.CustomResources.Phase == v1.PhaseRunning {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		var got v1.Middleware
+		if err := cli.Get(t.Context(), clientKey("ns", "retry-mid"), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.CustomResources.Phase != v1.PhaseRunning {
+			t.Fatalf("expected recovery to Running, got %q after %d attempts", got.Status.CustomResources.Phase, attempts.Load())
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("SyncCustomResourceV2 exit error = %v", err)
+		}
+	})
+
+	t.Run("persistent failure stops at bounded attempt count", func(t *testing.T) {
+		var attempts atomic.Int32
+		cli := ctrlfake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(mid.DeepCopy(), dep.DeepCopy()).
+			WithStatusSubresource(&v1.Middleware{}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					attempts.Add(1)
+					return errors.New("persistent status write error")
+				},
+			}).
+			Build()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- SyncCustomResourceV2(ctx, cli, cr, mid)
+		}()
+		t.Cleanup(cancel)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for attempts.Load() < int32(1+syncMaxRetryAttempts) && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(40 * time.Millisecond)
+		if got := attempts.Load(); got != int32(1+syncMaxRetryAttempts) {
+			t.Fatalf("attempts = %d, want %d (1 initial + %d retries)", got, 1+syncMaxRetryAttempts, syncMaxRetryAttempts)
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("SyncCustomResourceV2 exit error = %v", err)
+		}
+	})
 }

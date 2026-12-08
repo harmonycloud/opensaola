@@ -90,6 +90,26 @@ func GetMiddleware(ctx context.Context, cli client.Client, name, namespace strin
 	return m, nil
 }
 
+// GetMiddlewareFresh bypasses the informer cache when an API reader is configured
+// so status synchronization always observes the latest Middleware state and annotations.
+func GetMiddlewareFresh(ctx context.Context, cli client.Client, name, namespace string) (*v1.Middleware, error) {
+	reader := client.Reader(cli)
+	if apiReader := getStatusAPIReader(); apiReader != nil {
+		reader = apiReader
+	}
+	if reader == nil {
+		return nil, fmt.Errorf("middleware reader is nil")
+	}
+	m := new(v1.Middleware)
+	if err := reader.Get(ctx, client.ObjectKey{
+		Name:      name,
+		Namespace: namespace,
+	}, m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 func ListMiddlewares(ctx context.Context, cli client.Client, namespace string, labelsSelector client.MatchingLabels) ([]v1.Middleware, error) {
 	list := new(v1.MiddlewareList)
 	err := cli.List(ctx, list, client.InNamespace(namespace), labelsSelector)
@@ -182,19 +202,15 @@ func UpdateMiddlewareStatus(ctx context.Context, cli client.Client, m *v1.Middle
 // controller-owned state/conditions.
 // (see English comment above)
 func PatchMiddlewareStatusFields(ctx context.Context, cli client.Client, name, namespace string, mutate func(*v1.MiddlewareStatus)) error {
-	attempt := 0
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		now := new(v1.Middleware)
-		var err error
-		if reader := getStatusAPIReader(); attempt > 0 && reader != nil {
-			err = reader.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, now)
-		} else {
-			err = cli.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, now)
+		reader := client.Reader(cli)
+		if apiReader := getStatusAPIReader(); apiReader != nil {
+			reader = apiReader
 		}
-		if err != nil {
+		if err := reader.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, now); err != nil {
 			return err
 		}
-		attempt++
 
 		before := now.Status.DeepCopy()
 		mutate(&now.Status)

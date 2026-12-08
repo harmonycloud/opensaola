@@ -32,6 +32,7 @@ import (
 	"github.com/google/cel-go/common/types/traits"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	kjson "sigs.k8s.io/json"
 )
 
 const (
@@ -208,7 +209,7 @@ func asMap(value interface{}) (map[string]interface{}, error) {
 		return nil, err
 	}
 	result := make(map[string]interface{})
-	if err := json.Unmarshal(encoded, &result); err != nil {
+	if err := kjson.UnmarshalCaseSensitivePreserveInts(encoded, &result); err != nil {
 		return nil, err
 	}
 	return result, nil

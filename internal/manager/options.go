@@ -116,9 +116,15 @@ func BuildRESTConfigs(base *rest.Config, cfg Config) (businessCfg, leaderCfg *re
 	leaderCfg = rest.CopyConfig(businessCfg)
 	leaderCfg.QPS = 5
 	leaderCfg.Burst = 10
+	// Keep leader-election requests short-lived so a hung API TCP connection
+	// cannot stall lease renewal past LeaderElectionRenewDeadline.
+	maxLeaderTimeout := 10 * time.Second
+	if cfg.LeaderElectionRetryPeriod > 0 && cfg.LeaderElectionRetryPeriod < maxLeaderTimeout {
+		maxLeaderTimeout = cfg.LeaderElectionRetryPeriod
+	}
 	leaderCfg.Timeout = cfg.KubeTimeout
-	if cfg.EnableLeaderElection && leaderCfg.Timeout < cfg.LeaderElectionRenewDeadline {
-		leaderCfg.Timeout = cfg.LeaderElectionRenewDeadline
+	if leaderCfg.Timeout <= 0 || leaderCfg.Timeout > maxLeaderTimeout {
+		leaderCfg.Timeout = maxLeaderTimeout
 	}
 	return businessCfg, leaderCfg
 }

@@ -320,3 +320,97 @@ func TestUpdateMiddlewareActionBaselineStatus_UsesStatusAPIReaderOnConflictRetry
 		t.Fatalf("unexpected persisted status after retry: %#v", stored.Status)
 	}
 }
+
+func TestGetMiddlewareFresh_PrefersStatusAPIReader(t *testing.T) {
+	origReader := getStatusAPIReader()
+	t.Cleanup(func() {
+		SetStatusAPIReader(origReader)
+	})
+
+	scheme := runtime.NewScheme()
+	if err := v1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	freshObj := &v1.Middleware{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "fresh-mid",
+			Namespace:       "ns",
+			ResourceVersion: "20",
+			Annotations:     map[string]string{v1.AnnotationOppositeClusterId: "fresh-cluster"},
+		},
+	}
+	staleObj := &v1.Middleware{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "fresh-mid",
+			Namespace:       "ns",
+			ResourceVersion: "10",
+		},
+	}
+
+	backing := fake.NewClientBuilder().WithScheme(scheme).WithObjects(freshObj).Build()
+	staleCli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(staleObj).Build()
+	SetStatusAPIReader(backing)
+
+	got, err := GetMiddlewareFresh(t.Context(), staleCli, "fresh-mid", "ns")
+	if err != nil {
+		t.Fatalf("GetMiddlewareFresh() error = %v", err)
+	}
+	if got.ResourceVersion != "20" || got.Annotations[v1.AnnotationOppositeClusterId] != "fresh-cluster" {
+		t.Fatalf("GetMiddlewareFresh() read stale object: rv=%q annotations=%v", got.ResourceVersion, got.Annotations)
+	}
+}
+
+func TestPatchMiddlewareStatusFields_UsesStatusAPIReaderOnFirstAttempt(t *testing.T) {
+	origReader := getStatusAPIReader()
+	t.Cleanup(func() {
+		SetStatusAPIReader(origReader)
+	})
+
+	scheme := runtime.NewScheme()
+	if err := v1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	live := &v1.Middleware{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "patch-mid",
+			Namespace:       "ns",
+			ResourceVersion: "11",
+		},
+	}
+	backing := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1.Middleware{}).
+		WithObjects(live).
+		Build()
+	SetStatusAPIReader(backing)
+
+	staleCli := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1.Middleware{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				t.Fatalf("unexpected fallback read on stale client for %v", key)
+				return nil
+			},
+			SubResourceUpdate: func(ctx context.Context, _ client.Client, _ string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				return backing.Status().Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	if err := PatchMiddlewareStatusFields(t.Context(), staleCli, "patch-mid", "ns", func(status *v1.MiddlewareStatus) {
+		status.CustomResources.Phase = v1.PhaseRunning
+	}); err != nil {
+		t.Fatalf("PatchMiddlewareStatusFields() error = %v", err)
+	}
+
+	var stored v1.Middleware
+	if err := backing.Get(t.Context(), client.ObjectKey{Name: "patch-mid", Namespace: "ns"}, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.CustomResources.Phase != v1.PhaseRunning {
+		t.Fatalf("phase = %q, want %q", stored.Status.CustomResources.Phase, v1.PhaseRunning)
+	}
+}

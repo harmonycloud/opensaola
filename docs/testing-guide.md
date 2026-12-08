@@ -23,7 +23,7 @@ Performance inputs are `PERF_BASE_REF`, `PERF_PAIRS` and `KUBEBUILDER_ASSETS`. T
 
 `make test-envtest` also requires PASS events for named historical behavior checks, including both accepted API defaults on a 5Gi claim and rejected rewrites to 1Gi. Update the [behavior mapping](../hack/check-regression-events.py) alongside intentional changes to those tests.
 
-For topology-specific checks (MinIO node loss and dual storage classes, ZooKeeper election and restart, and Kafka ACLs), use the [periodic runtime checklist](periodic-runtime-checks_zh.md) when those dependencies change and record their outcomes separately.
+For topology-specific checks (in-flight `pending-upgrade` interruption & restart recovery, MinIO node loss and dual storage classes, ZooKeeper election and restart, and Kafka strict ZK ACLs + post-rollout exporter metrics), run `make test-periodic-runtime` (`hack/test-periodic-runtime.sh --case pending-upgrade|zookeeper|minio|kafka|all`) alongside the [periodic runtime checklist](periodic-runtime-checks_zh.md) and record their outcomes separately. Official Redis Sentinel / PostgreSQL / MySQL runs under `make test-middleware-lifecycle` require private Harbor images and report `BLOCKED` (exit `77`) when unavailable locally.
 
 ## Test Tiers Overview
 
@@ -34,6 +34,7 @@ For topology-specific checks (MinIO node loss and dual storage classes, ZooKeepe
 | L2 Envtest | `make test-envtest` | API server integration tests (supports `ENVTEST_FLAGS="-race"`, real Manager wiring & historical behavior receipts) | envtest binaries |
 | L3 Local Kind Core | `make test-kind-core` | Single Kind cluster running production Helm Chart (2-replica HA Lease failover, 10s unready polling diagnostic, sidecar/selector drift preservation, Configuration prune & `orphan`, `MiddlewareAction` CMD/HTTP, Phase 3C CRD admission, Redis + pause/resume; supports `KIND_NODE_IMAGE`) | Kind + Docker + Helm |
 | L3 Upgrade Migration | `make test-helm-upgrade-migration` | Cross-version upgrade migration rehearsal (default `HELM_PREVIOUS_VERSION=1.4.0` to working tree) covering guards, state migrations, and PVC preservation | Kind + Docker + Helm + CLI + packages |
+| L3/L4 Periodic Runtime | `make test-periodic-runtime` | Sequential multi-node/fault-injection checks: `pending-upgrade` interruption & restart recovery, ZooKeeper 3-worker leader failover + `restart` Action, MinIO 4-member degraded R/W + dual-AZ/dual-SC, Kafka strict ZK SASL/digest ACL + post-rollout exporter metrics | Kind + Docker + Helm + CLI + packages/images |
 | L3 E2E Smoke | `make test-e2e-smoke` | Basic manager deployment on Kind | Kind cluster + Docker |
 | L4 Full Packages | `make test-middleware-lifecycle` / `make test-release` | Five real middleware package lifecycles (plus optional `--case qdrant` Direct-StatefulSet mode) and full release gates | Kind + package fixtures |
 | Bench | `make bench` | Performance benchmarks | None |

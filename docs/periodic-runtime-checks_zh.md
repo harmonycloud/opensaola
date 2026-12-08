@@ -9,7 +9,19 @@
 ```bash
 # 多节点专项使用独占的本机临时集群。FIXTURE_RUNNER 是本地包含下列步骤的脚本。
 KIND_TEST_CONFIG="$MULTINODE_CONFIG" bash hack/with-test-kind.sh bash "$FIXTURE_RUNNER"
+
+# 也可直接运行仓库内置的自动化专项入口（按 case 顺序在独立 Kind 集群中执行；缺少本地私有镜像/包时自动退出 77 标记 BLOCKED）：
+make test-periodic-runtime PERIODIC_ARGS="--case all"
+# 或按需单跑某一项：pending-upgrade | zookeeper | minio | kafka
+bash hack/test-periodic-runtime.sh --case pending-upgrade
+bash hack/test-periodic-runtime.sh --case zookeeper
+bash hack/test-periodic-runtime.sh --case minio
+bash hack/test-periodic-runtime.sh --case kafka
 ```
+
+多节点专项的 Kind 拓扑配置已收拢在 `hack/fixtures/periodic/kind-3workers.yaml`（1 control-plane + 3 worker，分别标记 `zone-a/zone-b/zone-c`）和 `hack/fixtures/periodic/kind-4workers-2zones.yaml`（1 control-plane + 4 worker，2 个可用区各 2 节点）。
+
+注意：标准五包全生命周期矩阵（`make test-middleware-lifecycle`，其中包含官方 Redis Sentinel / PostgreSQL / MySQL 及其私有 Harbor Operator/实例镜像）仍依赖对应私有 Harbor 镜像拉取或离线导入；当本地镜像缓存缺失时，脚本与专项门禁均会明确报 `BLOCKED`（退出码 `77`），不伪造通过。
 
 在脚本内通过 `kubectl config current-context` 核对本轮集群。在业务开始前记录 MID、主 CR、Pod、PVC 的名称和 UID；记录采样开始、截止时间、端点、响应及摘要。环境缺少镜像、相应版本的原包、凭据或合法存储类，记作阻塞。针对实际投产的包和拓扑填入 `NS`、`MID`、`STS`、`POD` 等变量。原包输入结构和基础发布路径见[原包回归矩阵](middleware-matrix.md)。
 

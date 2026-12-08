@@ -21,7 +21,7 @@ Helm 升级默认读取本地最新正式版标签，在独立集群用正式 Ch
 
 `make test-envtest` 核对历史行为的实际 PASS 回执。例如 StatefulSet 同时验证“5Gi 遇到默认字段能发布”和“改成 1Gi 被拒绝”。用例更名时同步维护[行为与断言的对应关系](../hack/check-regression-events.py)；缺失或跳过的必测回执会导致失败。
 
-MinIO 降员与双存储类、ZooKeeper 选主和重启 Action、Kafka 严格 ACL 需要特定拓扑和权限。按[中间件专项复测](periodic-runtime-checks_zh.md)在相关改动时执行，单列现场结论。
+升级中断恢复（`pending-upgrade`）、MinIO 降员与双存储类、ZooKeeper 选主和重启 Action、Kafka 严格 ZooKeeper ACL 与滚动后 exporter 监控需要特定拓扑和权限。可直接运行 `make test-periodic-runtime`（`hack/test-periodic-runtime.sh --case pending-upgrade|zookeeper|minio|kafka|all`），并按[中间件专项复测](periodic-runtime-checks_zh.md)在相关改动时执行，单列现场结论；官方 Redis Sentinel / PostgreSQL / MySQL 五包回归依赖私有 Harbor 镜像，本地缺少时报告 `BLOCKED`（退出码 `77`）。
 
 ## 测试层级概览
 
@@ -34,6 +34,7 @@ MinIO 降员与双存储类、ZooKeeper 选主和重启 Action、Kafka 严格 AC
 | L2 Envtest 集成 | `make test-envtest` | API Server 集成测试（支持 `ENVTEST_FLAGS="-race"` 与真实 Manager 装配验证 + 历史行为回执校验） | envtest 二进制文件 |
 | L3 本地 Kind 核心闭环 | `make test-kind-core` | 单 Kind 集群以生产 Helm Chart 部署 HA Manager（2 副本 Lease 切主、10s 未就绪轮询诊断、sidecar/selector 漂移保留、Configuration 裁剪与 `orphan`、`MiddlewareAction` CMD/HTTP、Phase 3C CRD 准入拦截、Redis + 暂停恢复；支持 `KIND_NODE_IMAGE` 指定 K8s 版本） | Kind + Docker + Helm |
 | L3 跨版本升级迁移 | `make test-helm-upgrade-migration` | 从旧正式版（默认 `HELM_PREVIOUS_VERSION=1.4.0`）到工作树的完整状态迁移、Helm 守卫与两步切换验证 | Kind + Docker + Helm + CLI + 包 |
+| L3/L4 专项深度复测 | `make test-periodic-runtime` | 依次在独立 Kind 集群验证：`pending-upgrade` 中断与重启恢复、ZooKeeper 三节点选主故障转移 + `restart` Action、MinIO 四节点降员读写 + 双 AZ/双存储类、Kafka 严格 ZK SASL/digest ACL + 滚动后 exporter 指标 | Kind + Docker + Helm + CLI + 包与镜像 |
 | L3 控制器冒烟 E2E | `make test-e2e-smoke` | Kind 上基础部署测试 | Kind + Docker |
 | L4 完整包回归与发布 | `make test-middleware-lifecycle` / `make test-release` | 真实五种中间件包全生命周期（另可选 `--case qdrant`）及发布门禁（含原包矩阵、Helm 升级与 fuzz） | Kind + 包产物与镜像 |
 | 基准测试 | `make bench` | 性能基准测试 | 无 |

@@ -206,6 +206,7 @@ test-makefile: ## Test Makefile targets that must not require the Go toolchain.
 	bash hack/with-test-kind_test.sh
 	bash hack/test-kind-core_test.sh
 	bash hack/test-helm-upgrade-migration_test.sh
+	bash hack/test-periodic-runtime_test.sh
 	bash hack/make-helm-deploy_test.sh
 
 .PHONY: test-full test-release test-performance
@@ -412,6 +413,10 @@ test-helm-data-namespace: ## Test Helm data namespace retention on a disposable 
 .PHONY: test-helm-upgrade-migration
 test-helm-upgrade-migration: ## Test cross-version Helm upgrade migrations (default v1.4.0 -> HEAD) on a disposable Kind cluster.
 	bash hack/test-helm-upgrade-migration.sh
+
+.PHONY: test-periodic-runtime
+test-periodic-runtime: ## Run deep/periodic Kind runtime checks (pending-upgrade, zookeeper, minio, kafka; PERIODIC_ARGS selects subset).
+	bash hack/test-periodic-runtime.sh $(PERIODIC_ARGS)
 
 .PHONY: helm-check
 helm-check: helm-lint helm-template helm-package verify-chart-crds test-helm-images test-helm-metrics ## Run all Helm chart checks.

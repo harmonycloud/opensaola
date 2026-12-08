@@ -68,7 +68,11 @@ make test-e2e         # same suite with CertManager installation
 
 ## Project Architecture
 
-OpenSaola is a Kubernetes operator that manages middleware lifecycle. It follows a three-layer architecture.
+OpenSaola is a Kubernetes operator that manages middleware lifecycle. It follows a layered architecture.
+
+### Manager Setup (`internal/manager/`)
+
+Controller-runtime manager initialization, client/cache options, leader election configuration, and background lifecycle wiring.
 
 ### Controller Layer (`internal/controller/`)
 
@@ -116,6 +120,10 @@ Business logic for each CRD type, organized by subdirectory:
 ### K8s Client Layer (`internal/k8s/`)
 
 Kubernetes API wrappers for all resource types. This layer provides typed accessors with caching for Deployments, StatefulSets, DaemonSets, Secrets, Services, PVCs, Pods, RBAC resources, and all OpenSaola custom resources.
+
+### Field-Intent & Resource Engine (`internal/apply/`)
+
+Schema-aware three-way field-intent merge, managed-resource writer, configuration lifecycle adoption and garbage collection, OpenAPI schema caching, and durable reconcile pause snapshots.
 
 ### CRD Types (`api/v1/`)
 

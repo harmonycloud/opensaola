@@ -845,6 +845,7 @@ Condition initialization: Status=Unknown, Reason=Initing, Message="initializing"
 |-----|---------|----------|---------------|
 | `middleware.cn/update` | Upgrade target version | Set when user triggers an upgrade | `2.0.0` |
 | `middleware.cn/baseline` | Upgrade target baseline name | Set when user triggers an upgrade | `redis-baseline-v2` |
+| `middleware.cn/pending-upgrade` | Durable upgrade publication progress and receipt for MID/MO | Set by the controller on package switch and cleared after convergence | JSON payload |
 | `middleware.cn/install` | Install marker | Set when user triggers installation | Presence triggers installation |
 | `middleware.cn/uninstall` | Compatible soft-uninstall marker | Set by older clients when triggering uninstallation | Presence triggers soft uninstall |
 | `middleware.cn/uninstallError` | Uninstall failure reason | Set by the operator when uninstall is blocked by in-use resources | Error message |

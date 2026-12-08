@@ -34,7 +34,7 @@ kubectl get mp -o yaml > middlewarepackage-backup.yaml
 kubectl get mcf -o yaml > middlewareconfiguration-backup.yaml
 ```
 
-Back up the active `status.reconcilePause.snapshotSecret` reference and its Secret in the MID namespace. Releases v1.4.0 through v1.5.2 keep lasting adoptions in `spec.reconcileOverrides` on the MID. A target controller with adoption-record migration needs its matching CRD and stores the lasting record in a separate Secret named by `status.reconcileOverridesSecret`. Include that reference and Secret in subsequent backups. An active pause from v1.4.0 can continue from its valid observed-spec snapshot. Finish older pauses that contain only `desiredSpec` with their original controller. [Pause and recovery runbook](reconcile-suspension.md)
+Back up the active `status.reconcilePause.snapshotSecret` reference and its Secret in the MID namespace. Releases v1.4.0 through v1.5.2 keep lasting adoptions in `spec.reconcileOverrides` on the MID. OpenSaola v1.6.0 and later need their matching CRD and store the lasting record in a separate Secret named by `status.reconcileOverridesSecret`. Include that reference and Secret in subsequent backups. An active pause from v1.4.0 can continue from its valid observed-spec snapshot. Finish older pauses that contain only `desiredSpec` with their original controller. [Pause and recovery runbook](reconcile-suspension.md)
 
 ### 2. Check the current version
 
@@ -116,7 +116,7 @@ helm upgrade opensaola oci://ghcr.io/harmonycloud/charts/opensaola \
 
 ### Step 4: Verify CRD updates
 
-With default CRD management, a pre-upgrade Helm Job applies CRDs before the controller rollout. Compare the served schema with the target release, for example `pendingConfigurationWrite` on v1.5.2 or `reconcileOverridesSecret` on a build with persistent adoption records.
+With default CRD management, a pre-upgrade Helm Job applies CRDs before the controller rollout. Compare the served schema with the target release, for example `pendingConfigurationWrite` on v1.5.2 or `reconcileOverridesSecret` on v1.6.0.
 
 ```bash
 kubectl wait --for=condition=Established crd/middlewares.middleware.cn crd/middlewareoperators.middleware.cn --timeout=60s
@@ -178,7 +178,7 @@ For a direct-GVK instance, start the instance upgrade at this MID step. Verify t
 
 A failed target installation can leave the old MID Available. In that case saola-cli v1.1.0 can report a successful `--wait`. Check the installation error on the target Secret, the MID's selected version and the running workload to determine the outcome.
 
-On v1.5.2 a same-baseline upgrade can stop retrying a failed primary-resource write after the temporary fault clears. The December 2026 development implementation (`0729252`) records the selected package, baseline and publication progress in `middleware.cn/pending-upgrade`. A transient write failure leaves the MID `Unavailable` with its progress intact. The controller resumes at the same generation and clears the record after confirming publication.
+On v1.5.2 a same-baseline upgrade can stop retrying a failed primary-resource write after the temporary fault clears. OpenSaola v1.6.0 and later persist the selected package, baseline, and publication progress for both MID and MO upgrades in `middleware.cn/pending-upgrade`. A transient write failure preserves the receipt until the fault clears, resuming at the same generation and clearing the annotation once publication is confirmed.
 
 On versions with this progress record, the controller saves command results and CUE output in a Secret in the MID namespace. Each MID keeps the most recent upgrade with recorded PreActions. If the controller stops between executing a command and recording its result, the MID reports an `unconfirmed` outcome. Check the command’s effect on the external system before requesting another upgrade.
 

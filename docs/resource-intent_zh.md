@@ -137,4 +137,4 @@ OpenSaola v1.5.2 按整个数组比较暂停恢复时采纳的变更。MID 或�
 
 回退控制器不能恢复已经删除的字段，也不能通过直接回放整份 Secret 中的模板覆盖现场。需要恢复具体业务字段时，重新在 MID/包声明中配置它们并验证结果。v1.4.0 无法读取本次生成的 v2 普通记录，会拒绝相应更新；不能将直接回退二进制视为无影响操作。旧控制器不能处理新的可变历史 Secret。回退应先按实例备份和验证兼容性，保留同一时间只有一个活动版本的控制器。
 
-本机测试见 `internal/k8s/intent_local_test.go`（integration tag，限定专用 loopback kind context）；纯算法、schema/存储安全和真实 controller 流程分别有单元及 envtest 覆盖。测试结果与已知保留项必须分开报告。
+本机测试见 `internal/apply/intent_local_test.go`（integration tag，限定专用 loopback kind context）；纯算法、schema/存储安全和真实 controller 流程分别有单元及 envtest 覆盖。测试结果与已知保留项必须分开报告。

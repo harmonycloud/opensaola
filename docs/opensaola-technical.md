@@ -846,6 +846,7 @@ Condition 初始化时：Status=Unknown, Reason=Initing, Message="初始化中"
 |-----|------|----------|--------|
 | `middleware.cn/update` | 升级目标版本 | 用户触发升级时设置 | `2.0.0` |
 | `middleware.cn/baseline` | 升级目标基线名称 | 用户触发升级时设置 | `redis-baseline-v2` |
+| `middleware.cn/pending-upgrade` | MID/MO 升级发布进度与确认回执 | 控制器在切包时写入并在发布收敛后自动清除 | JSON 负载 |
 | `middleware.cn/install` | 安装标记 | 用户触发安装时设置 | 存在即触发 |
 | `middleware.cn/uninstall` | 兼容软卸载标记 | 旧客户端触发卸载时设置 | 存在即触发软卸载 |
 | `middleware.cn/uninstallError` | 卸载失败原因 | 卸载被占用资源阻断时由 Operator 设置 | 错误信息 |

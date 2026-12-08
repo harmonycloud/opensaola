@@ -68,7 +68,11 @@ make test-e2e         # 同一套件，并安装 CertManager
 
 ## 项目架构
 
-OpenSaola 是一个 Kubernetes Operator，用于管理中间件生命周期。采用三层架构设计。
+OpenSaola 是一个 Kubernetes Operator，用于管理中间件生命周期。采用分层架构设计。
+
+### 管理器装配层（`internal/manager/`）
+
+负责 controller-runtime Manager 初始化、客户端/缓存选项配置、Leader 选举配置及后台生命周期装配。
 
 ### Controller 层（`internal/controller/`）
 
@@ -116,6 +120,10 @@ OpenSaola 是一个 Kubernetes Operator，用于管理中间件生命周期。�
 ### K8s 客户端层（`internal/k8s/`）
 
 所有资源类型的 Kubernetes API 封装。提供带缓存的类型化访问器，覆盖 Deployment、StatefulSet、DaemonSet、Secret、Service、PVC、Pod、RBAC 资源以及所有 OpenSaola 自定义资源。
+
+### 字段意图与受管资源引擎（`internal/apply/`）
+
+提供基于 Schema 的三方字段意图合并、受管资源共享写入、Configuration 生命周期接管与垃圾回收、OpenAPI Schema 缓存以及持久化暂停恢复快照。
 
 ### CRD 类型（`api/v1/`）
 

@@ -46,7 +46,7 @@
 | 暂停后调整或撤销原生容器 | 按暂停前后实际状态决定采纳，并识别 Kubernetes 真实添加的容器默认值 |
 | Action 只改一个字段 | 增量请求带 UID/RV，保留其他字段的归属；同时禁止通过 Action 编辑私有历史 Secret |
 
-[计划及边界回归](../internal/k8s/intent_declared_regression_test.go) · [真实 API 故障注入](../internal/k8s/resource_intent_policy_envtest_test.go) · [Configuration 接管与原生挂载](../internal/service/middlewareconfiguration/adoption_envtest_test.go) · [Action 字段归属](../internal/service/middlewareaction/action_edit_envtest_test.go)
+[计划及边界回归](../internal/apply/intent_declared_regression_test.go) · [真实 API 故障注入](../internal/apply/resource_intent_policy_envtest_test.go) · [Configuration 接管与原生挂载](../internal/service/middlewareconfiguration/adoption_envtest_test.go) · [Action 字段归属](../internal/service/middlewareaction/action_edit_envtest_test.go)
 
 ### 上一轮统一写入实现的自动化结果
 
@@ -123,7 +123,7 @@ make test-makefile test-release-automation
 go build -o /tmp/opensaola-manager-check ./cmd
 ```
 
-测试入口：[合并算法](../internal/k8s/intent_declared_merge_test.go)、[原生字段](../internal/k8s/intent_declared_native_test.go)、[写入与故障恢复](../internal/k8s/resource_intent_policy_envtest_test.go)、[删除事件重建](../internal/controller/middleware_rebuild_envtest_test.go)。envtest 在任何测试开始前设置独立 kubeconfig；普通 Controller 单测也隔离默认集群连接。
+测试入口：[合并算法](../internal/apply/intent_declared_merge_test.go)、[原生字段](../internal/apply/intent_declared_native_test.go)、[写入与故障恢复](../internal/apply/resource_intent_policy_envtest_test.go)、[删除事件重建](../internal/controller/middleware_rebuild_envtest_test.go)。envtest 在任何测试开始前设置独立 kubeconfig；普通 Controller 单测也隔离默认集群连接。
 
 ## 第一轮本机 Kafka 的实际对比
 
@@ -170,7 +170,7 @@ NodePort 请求从 Broker Pod 发往 Kind 节点 IP，验证节点端口协议�
 - Kafka Baseline 中 `metadata:` 是显式 null，覆盖该节点内的额外 annotation 符合声明规则；独立字段保护不是无条件保护任何层级的字段。
 - v1 首次迁移不追删旧 atomic 内部无法确认归属的字段；opaque 互斥字段仍依赖准确 schema 或业务验证。
 - 本次没有实现现存主 CR 的持续字段漂移修复；普通更新、初次发布和恢复时落实声明。5 分钟检查仅补缺失主资源。
-- 2026-11-18 的回归确认了当时暂停 override 的数组行为。声明改变同一数组会停用该数组的旧 override，声明还原后，保留的 override 可以重新生效。v1.5.2 仍有这一行为。2026-12-03 验证的 `dev` 已按 API schema 处理列表，见[暂停恢复示例](reconcile-suspension_zh.md#5-验证恢复完成)。
+- 2026-11-18 的回归确认了当时暂停 override 的数组行为。声明改变同一数组会停用该数组的旧 override，声明还原后，保留的 override 可以重新生效。v1.5.2 仍有这一行为。自 v1.6.0 起已按 API schema 处理列表，见[暂停恢复示例](reconcile-suspension_zh.md#5-验证恢复完成)。
 - 多资源写入没有跨对象事务。API 字段写入成功不等于中间件已经完成滚动或业务已就绪。
 - Job 等一次性不可变资源不自动重建，含非 CUE PreAction 的缺失主 CR 也不会通过执行外部副作用来恢复。
 - v1.4.0 不能读取 v2 普通历史记录，直接回退二进制不是透明操作。
@@ -189,7 +189,7 @@ NodePort 请求从 Broker Pod 发往 Kind 节点 IP，验证节点端口协议�
 
 完整集成测试曾发现测试配置单例提前绑定默认集群，已将隔离移至 TestMain，并增加实际动态客户端读取本次 namespace UID 的断言；原失败随机种子和最终全组均通过。没有靠延长超时跳过该问题。
 
-性能基准位于 [intent_declared_merge_benchmark_test.go](../internal/k8s/intent_declared_merge_benchmark_test.go)。Apple M4 / darwin arm64，500ms × 3 的单次纯合并结果：100 个成员约 1.5–1.7ms、1.97MB 分配；1000 个成员约 13.8–17.3ms、20.60MB 分配。仅该输入形状接近线性增长，未包含多轮投影校验、API 和记录编解码；临时分配仍可后续优化，不能把该数值当作完整更新耗时。
+性能基准位于 [intent_declared_merge_benchmark_test.go](../internal/apply/intent_declared_merge_benchmark_test.go)。Apple M4 / darwin arm64，500ms × 3 的单次纯合并结果：100 个成员约 1.5–1.7ms、1.97MB 分配；1000 个成员约 13.8–17.3ms、20.60MB 分配。仅该输入形状接近线性增长，未包含多轮投影校验、API 和记录编解码；临时分配仍可后续优化，不能把该数值当作完整更新耗时。
 
 第一轮二进制 SHA256：`200591c73b92375039033a5cb391bab82b1f1426978c90ab8a69bc48079ca0d5`。切换同一实例再次验证新增 /root/logs、保留容器 name 删除挂载子字段及卷，真实 Pod mountinfo/路径/Ready 检查均通过，外部环境变量和根 annotation 保留。
 
@@ -215,7 +215,7 @@ Kafka 功能验收构建 SHA256：`2004d8fe12821df448915df5e6794eb60b87189ab16de
 
 同名成员再次出现的判定也有 8 个真实 API 场景：typed/opaque × dry-run/commit × 只含新外部字段/夹带旧挂载。只补 `resources: {}` 可保留，不能被纳入新原始声明；重新夹带旧挂载则失败，故障解除后原声明可重试。API 故障由真实客户端包装注入，不等同于部署生产 webhook。
 
-测试入口：[删除计划](../internal/k8s/intent_deletion_plan_test.go)、[持久确认](../internal/k8s/resource_intent_confirmation_test.go)、[真实 API 删除矩阵](../internal/k8s/resource_intent_deletion_envtest_test.go)、[Controller 失败与同代际恢复](../internal/controller/middleware_deletion_envtest_test.go)。旧 opt-in 本地 integration 用例的预期已同步为整资源拒绝；本轮仅编译并确认未提供专用 kubeconfig 时会跳过，实际行为由上述 envtest 和独立 Kafka 验收覆盖，没有冒充执行整套旧 Redis integration。
+测试入口：[删除计划](../internal/apply/intent_deletion_plan_test.go)、[持久确认](../internal/apply/resource_intent_confirmation_test.go)、[真实 API 删除矩阵](../internal/apply/resource_intent_deletion_envtest_test.go)、[Controller 失败与同代际恢复](../internal/controller/middleware_deletion_envtest_test.go)。旧 opt-in 本地 integration 用例的预期已同步为整资源拒绝；本轮仅编译并确认未提供专用 kubeconfig 时会跳过，实际行为由上述 envtest 和独立 Kafka 验收覆盖，没有冒充执行整套旧 Redis integration。
 
 最终基准（Apple M4 arm64，500ms × 3）如下。数据形状为每成员包含 image、历史 env 和外部子字段，批量省略原成员；转换器与 fixture 构造在计时外。
 

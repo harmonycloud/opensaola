@@ -34,7 +34,7 @@ kubectl get mp -o yaml > middlewarepackage-backup.yaml
 kubectl get mcf -o yaml > middlewareconfiguration-backup.yaml
 ```
 
-备份有效的 `status.reconcilePause.snapshotSecret` 引用及其同命名空间 Secret。v1.4.0 至 v1.5.2 的长期采纳值在 MID 的 `spec.reconcileOverrides`；含采纳记录迁移功能的目标控制器还需要对应 CRD，并用 `status.reconcileOverridesSecret` 引用独立的长期 Secret。升级后备份该引用和记录。v1.4.0 已开始的有效实际快照可继续恢复。更早、仅含 `desiredSpec` 的旧暂停应在原控制器结束。[暂停与恢复手册](reconcile-suspension_zh.md)
+备份有效的 `status.reconcilePause.snapshotSecret` 引用及其同命名空间 Secret。v1.4.0 至 v1.5.2 的长期采纳值在 MID 的 `spec.reconcileOverrides`；自 v1.6.0 起的目标控制器还需要对应 CRD，并用 `status.reconcileOverridesSecret` 引用独立的长期 Secret。升级后备份该引用和记录。v1.4.0 已开始的有效实际快照可继续恢复。更早、仅含 `desiredSpec` 的旧暂停应在原控制器结束。[暂停与恢复手册](reconcile-suspension_zh.md)
 
 ### 2. 检查当前版本
 
@@ -116,7 +116,7 @@ helm upgrade opensaola oci://ghcr.io/harmonycloud/charts/opensaola \
 
 ### 步骤 4：验证 CRD 更新
 
-使用默认 CRD 管理方式时，Helm 先通过 `kubectl apply` Job 更新 CRD，再升级控制器。对照选定版本的 CRD 检查实际 schema，例如 v1.5.2 的 `pendingConfigurationWrite` 或带长期采纳功能版本的 `reconcileOverridesSecret`。
+使用默认 CRD 管理方式时，Helm 先通过 `kubectl apply` Job 更新 CRD，再升级控制器。对照选定版本的 CRD 检查实际 schema，例如 v1.5.2 的 `pendingConfigurationWrite` 或 v1.6.0 的 `reconcileOverridesSecret`。
 
 ```bash
 kubectl wait --for=condition=Established crd/middlewares.middleware.cn crd/middlewareoperators.middleware.cn --timeout=60s
@@ -178,7 +178,7 @@ kubectl get mid "$mid" -n "$ns" -o json | jq '{
 
 切包前，目标包安装失败可能使旧 MID 回到 Available；正式 saola-cli v1.1.0 的 `--wait` 可能报成功。核对目标包 Secret 的安装错误、原 MID 的版本和实际工作负载后再判定本次升级。
 
-切包后，v1.5.2 同名基线的主资源写入失败可能在故障解除后仍未继续。2026 年 12 月的 dev 实现（`0729252`）增加了 `middleware.cn/pending-upgrade`，记录目标包、基线和发布进度。临时错误时 MID 显示 `Unavailable`，故障解除后在同一 generation 接续，确认主资源写入后清除记录。
+切包后，v1.5.2 同名基线的主资源写入失败可能在故障解除后仍未继续。自 v1.6.0 起新增 `middleware.cn/pending-upgrade` 注解，记录 MID 与 MO 切包后的目标包、基线和发布进度。临时错误时对象保持未收敛状态，故障解除后在同一 generation 接续，确认发布完成后自动清除记录。
 
 在带上述进度记录的版本，前置命令的执行结果和 CUE 输出保存在 MID 所在命名空间的专用 Secret 中。每个 MID 只保留最近一次有前置动作的升级记录。若控制器在命令执行与保存结果之间中断，MID 的原因会显示 `unconfirmed`。此时应先核对命令对外部系统的实际影响，再决定是否重新发起升级。
 

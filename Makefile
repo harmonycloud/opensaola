@@ -205,6 +205,7 @@ test-makefile: ## Test Makefile targets that must not require the Go toolchain.
 	python3 hack/matrix_registry_test.py
 	bash hack/with-test-kind_test.sh
 	bash hack/test-kind-core_test.sh
+	bash hack/test-helm-upgrade-migration_test.sh
 	bash hack/make-helm-deploy_test.sh
 
 .PHONY: test-full test-release test-performance
@@ -407,6 +408,10 @@ test-helm-metrics: ## Test Helm metrics and ServiceMonitor configuration.
 .PHONY: test-helm-data-namespace
 test-helm-data-namespace: ## Test Helm data namespace retention on a disposable Kind cluster.
 	bash hack/helm-data-namespace_test.sh
+
+.PHONY: test-helm-upgrade-migration
+test-helm-upgrade-migration: ## Test cross-version Helm upgrade migrations (default v1.4.0 -> HEAD) on a disposable Kind cluster.
+	bash hack/test-helm-upgrade-migration.sh
 
 .PHONY: helm-check
 helm-check: helm-lint helm-template helm-package verify-chart-crds test-helm-images test-helm-metrics ## Run all Helm chart checks.

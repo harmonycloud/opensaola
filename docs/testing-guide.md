@@ -1,6 +1,6 @@
 # OpenSaola Testing Guide
 
-Use `make test-middleware-lifecycle` for Redis, PostgreSQL, MySQL, Kafka and Nacos. The [package-by-workflow matrix](middleware-lifecycle_zh.md) lists the package revisions, prerequisites, protocol checks, supported recovery and cleanup assertions.
+Use `make test-middleware-lifecycle` for Redis, PostgreSQL, MySQL, Kafka and Nacos (and optionally `python3 scripts/test-middleware-lifecycle.py --case qdrant` for a Direct-StatefulSet package without an Operator). The [package-by-workflow matrix](middleware-lifecycle_zh.md) lists the package revisions, prerequisites, protocol checks, supported recovery and cleanup assertions.
 
 > Chinese version: [testing-guide_zh.md](testing-guide_zh.md)
 
@@ -10,14 +10,14 @@ This guide covers how to run every level of tests in the OpenSaola project, from
 
 | Profile | Command | Coverage |
 |---|---|---|
-| PR | `bash scripts/test_all_gates.sh pr` | Units, race, lint, envtest, build, Helm, controller smoke, Redis fields and catalog retention |
+| PR | `bash scripts/test_all_gates.sh pr` | Units, race, lint, envtest, build, Helm, core Kind loop (`test-kind-core`), controller smoke, Redis fields and catalog retention |
 | Release | `make test-release` | PR checks with race-enabled envtest, an in-place Helm upgrade, six original-package cases and active fuzzing |
 | Performance | `make test-performance` | Go benchmarks and alternating baseline/candidate field writes against fresh API servers |
 | Full | `make test-full` | Release, five-package lifecycles and performance, sequentially |
 
 Run from the repository root with Go, Python 3, Docker, Kind, kubectl and Helm. Point `MIDDLEWARE_FIXTURES` to the [original-package fixtures](middleware-matrix.md) for release runs. Every attempt writes a fresh directory under `TEST_REPORT_DIR` (default: system temp) containing a per-gate log and `summary.tsv`. Direct script exit codes are 0 for all passed, 1 if any gate failed and 77 if blocked with no other failures. Make reports its own nonzero exit code; consult the summary for individual results.
 
-Helm upgrades use the latest stable local tag and the default CRD hook. Set `HELM_PREVIOUS_VERSION=1.5.1` to cross the Configuration checkpoint schema change, `HELM_PREVIOUS_CHART` for an offline chart and `HELM_CANDIDATE_IMAGE` for a manager built from working-tree changes. The test checks the data, PVC, CRDs, controller restart and cleanup of a partially published Configuration batch.
+Helm upgrades use the latest stable local tag and the default CRD hook. Set `HELM_PREVIOUS_VERSION=1.5.1` to cross the Configuration checkpoint schema change, or run `make test-helm-upgrade-migration` (default `HELM_PREVIOUS_VERSION=1.4.0`) to exercise data-namespace keep-policy guards, `reconcileOverridesSecret` / active-pause migrations, v1→v2 intent ledgers, Operator updates, and Phase 3C CRD validations. Use `HELM_PREVIOUS_CHART` for an offline chart and `HELM_CANDIDATE_IMAGE` for a manager built from working-tree changes. To verify `kubeVersion >= 1.21` compatibility against an older Kubernetes API server, run `KIND_NODE_IMAGE=kindest/node:v1.24.17 make test-kind-core`.
 
 Performance inputs are `PERF_BASE_REF`, `PERF_PAIRS` and `KUBEBUILDER_ASSETS`. The same probe runs on both revisions, alternating order. Compare throughput and P95 for 1 KiB at 8 workers and 64 KiB at 32 workers on an idle host. Incorrect data, failed withdrawal and any write on unchanged input fail the test.
 
@@ -32,9 +32,10 @@ For topology-specific checks (MinIO node loss and dual storage classes, ZooKeepe
 | L1 Unit | `make test` | Default tests (with kubeconfig isolation, predicates, synctest virtual clock) and coverage floor check | None |
 | L1 Race | `make test-race` | Same as unit, with `-race` detector | None |
 | L2 Envtest | `make test-envtest` | API server integration tests (supports `ENVTEST_FLAGS="-race"`, real Manager wiring & historical behavior receipts) | envtest binaries |
-| L3 Local Kind Core | `make test-kind-core` | Single Kind cluster running production Helm Chart (CRD hook, LeaderElection, dataNamespace, Redis + Configuration pause/adopt) | Kind + Docker + Helm |
+| L3 Local Kind Core | `make test-kind-core` | Single Kind cluster running production Helm Chart (2-replica HA Lease failover, 10s unready polling diagnostic, sidecar/selector drift preservation, Configuration prune & `orphan`, `MiddlewareAction` CMD/HTTP, Phase 3C CRD admission, Redis + pause/resume; supports `KIND_NODE_IMAGE`) | Kind + Docker + Helm |
+| L3 Upgrade Migration | `make test-helm-upgrade-migration` | Cross-version upgrade migration rehearsal (default `HELM_PREVIOUS_VERSION=1.4.0` to working tree) covering guards, state migrations, and PVC preservation | Kind + Docker + Helm + CLI + packages |
 | L3 E2E Smoke | `make test-e2e-smoke` | Basic manager deployment on Kind | Kind cluster + Docker |
-| L4 Full Packages | `make test-middleware-lifecycle` / `make test-release` | Five real middleware package lifecycles and full release gates | Kind + package fixtures |
+| L4 Full Packages | `make test-middleware-lifecycle` / `make test-release` | Five real middleware package lifecycles (plus optional `--case qdrant` Direct-StatefulSet mode) and full release gates | Kind + package fixtures |
 | Bench | `make bench` | Performance benchmarks | None |
 
 ## Running Unit Tests

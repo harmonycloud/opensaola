@@ -8,14 +8,14 @@
 
 | 场景 | 命令 | 实际执行 |
 |---|---|---|
-| 日常开发 | `bash scripts/test_all_gates.sh pr` | 默认 Go 测试与竞态、lint、envtest、构建、Helm、本地 Kind 控制器冒烟、Redis 字段与数据、目录命名空间保留 |
+| 日常开发 | `bash scripts/test_all_gates.sh pr` | 默认 Go 测试与竞态、lint、envtest、构建、Helm、核心 Kind 闭环（HA/诊断/sidecar/Configuration/Action/CRD 校验）、控制器冒烟、Redis 字段与数据、目录命名空间保留 |
 | 候选封板 | `make test-release` | 上述检查，envtest 同时开启竞态，再执行真实 Helm 存量升级、六组原包样例和两个主动 fuzz 目标 |
 | 性能对照 | `make test-performance` | Go 基准及上一正式版与当前工作树在本机交替执行的 API 写入对照 |
 | 全量 | `make test-full` | 依次执行封板检查、五种中间件生命周期和性能对照 |
 
 从仓库根目录执行。准备 Go、Python 3、Docker、Kind、kubectl 与 Helm。发布前设置 `MIDDLEWARE_FIXTURES` 为[原包样例目录](middleware-matrix.md)，并准备各包的镜像、依赖和 CLI。每轮都会在 `TEST_REPORT_DIR`（默认系统临时目录）下新建报告目录，每项保留日志和 `summary.tsv` 记录。直接运行脚本时，退出码 0 表示全部通过，1 表示有失败，77 表示存在阻塞且其余项目通过。使用 make 时，查看原始阶段退出码请读汇总表。重跑会生成另一份报告。
 
-Helm 升级默认读取本地最新正式版标签，在独立集群用正式 Chart 创建 Redis 和 PVC，通过默认 hook 升级到候选 Chart。用 `HELM_PREVIOUS_VERSION=1.5.1` 可重测引入 Configuration 写入进度字段的升级。离线包使用 `HELM_PREVIOUS_CHART`，工作树中的控制器变更需提供已构建的 `HELM_CANDIDATE_IMAGE`。
+Helm 升级默认读取本地最新正式版标签，在独立集群用正式 Chart 创建 Redis 和 PVC，通过默认 hook 升级到候选 Chart。用 `HELM_PREVIOUS_VERSION=1.5.1` 可重测引入 Configuration 写入进度字段的升级，用 `make test-helm-upgrade-migration`（默认 `HELM_PREVIOUS_VERSION=1.4.0`）可验证 `dataNamespace` 守卫、`reconcileOverridesSecret` 与活跃暂停迁移、v1→v2 intent 转换、Operator 更新及 Phase 3C CRD 校验；`HELM_PREVIOUS_CHART` 用于离线 Chart，`HELM_CANDIDATE_IMAGE` 用于本地工作树构建的控制器镜像。校验最低版本 K8s（`>= 1.21`）兼容性时，可指定旧节点镜像执行 `KIND_NODE_IMAGE=kindest/node:v1.24.17 make test-kind-core`。
 
 性能比较可设 `PERF_BASE_REF`、`PERF_PAIRS`、`KUBEBUILDER_ASSETS`。每组在独立 envtest 中运行相同探针，交替新旧顺序，记录 1 KiB、8 并发及 64 KiB、32 并发的吞吐和 P95。数据错误、撤回未生效、幂等重放产生写入均失败。对比时间指标时保留原始窗口并避开其他高负载任务。
 
@@ -25,16 +25,17 @@ MinIO 降员与双存储类、ZooKeeper 选主和重启 Action、Kafka 严格 AC
 
 ## 测试层级概览
 
-用 `make test-middleware-lifecycle` 单独验证 Redis、PG、MySQL、Kafka 和 Nacos 的完整用户流程。版本、前置条件、退出码和阶段断言见[五种中间件的生命周期回归](middleware-lifecycle_zh.md)。
+用 `make test-middleware-lifecycle` 单独验证 Redis、PG、MySQL、Kafka 和 Nacos 的完整用户流程（另可选 `--case qdrant` 单独验证无 Operator 的 Direct-StatefulSet 生命周期）。版本、前置条件、退出码和阶段断言见[五种中间件的生命周期回归](middleware-lifecycle_zh.md)。
 
 | 层级 | 命令 | 范围 | 依赖 |
 |------|------|------|------|
 | L1 单元测试 | `make test` | 默认标签单测（含 `internal/testutil` 隔离、controller predicate、synctest 虚拟时钟），自动检查覆盖率底线 | 无 |
 | L1 竞态检测 | `make test-race` | 同单元测试，启用 `-race` 竞态检测 | 无 |
 | L2 Envtest 集成 | `make test-envtest` | API Server 集成测试（支持 `ENVTEST_FLAGS="-race"` 与真实 Manager 装配验证 + 历史行为回执校验） | envtest 二进制文件 |
-| L3 本地 Kind 核心闭环 | `make test-kind-core` | 单 Kind 集群以生产 Helm Chart 部署 Manager 并验证 CRD hook、LeaderElection、dataNamespace、Redis + Configuration 暂停恢复 | Kind + Docker + Helm |
+| L3 本地 Kind 核心闭环 | `make test-kind-core` | 单 Kind 集群以生产 Helm Chart 部署 HA Manager（2 副本 Lease 切主、10s 未就绪轮询诊断、sidecar/selector 漂移保留、Configuration 裁剪与 `orphan`、`MiddlewareAction` CMD/HTTP、Phase 3C CRD 准入拦截、Redis + 暂停恢复；支持 `KIND_NODE_IMAGE` 指定 K8s 版本） | Kind + Docker + Helm |
+| L3 跨版本升级迁移 | `make test-helm-upgrade-migration` | 从旧正式版（默认 `HELM_PREVIOUS_VERSION=1.4.0`）到工作树的完整状态迁移、Helm 守卫与两步切换验证 | Kind + Docker + Helm + CLI + 包 |
 | L3 控制器冒烟 E2E | `make test-e2e-smoke` | Kind 上基础部署测试 | Kind + Docker |
-| L4 完整包回归与发布 | `make test-middleware-lifecycle` / `make test-release` | 真实五种中间件包全生命周期及发布门禁（含原包矩阵、Helm 升级与 fuzz） | Kind + 包产物与镜像 |
+| L4 完整包回归与发布 | `make test-middleware-lifecycle` / `make test-release` | 真实五种中间件包全生命周期（另可选 `--case qdrant`）及发布门禁（含原包矩阵、Helm 升级与 fuzz） | Kind + 包产物与镜像 |
 | 基准测试 | `make bench` | 性能基准测试 | 无 |
 
 ## 运行单元测试

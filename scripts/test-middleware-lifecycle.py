@@ -19,6 +19,10 @@ PACKAGES = {
     "kafka": ("1.16.2-1.0.1", "1.17.0-1.0.0"),
     "nacos": ("1.6.1-1.0.0", "1.6.1-1.1.0"),
 }
+DIRECT_PACKAGES = {
+    "qdrant": ("1.20.0-1.0.0",),
+}
+ALL_PACKAGES = {**PACKAGES, **DIRECT_PACKAGES}
 
 
 def run_case(case, revisions, source, report, images, tools, work):
@@ -49,7 +53,7 @@ def run_case(case, revisions, source, report, images, tools, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=PACKAGES, action="append", dest="cases")
+    parser.add_argument("--case", choices=ALL_PACKAGES, action="append", dest="cases")
     parser.add_argument("--catalog-only", action="store_true",
                         help="independently verify install, activation and uninstall in an empty package catalog")
     parser.add_argument("--packages", type=Path, default=ROOT.parent / "dataservice-baseline",
@@ -80,7 +84,7 @@ def main():
             case_report = report / (case + ".json")
             try:
                 images = args.images.resolve() if args.images and not args.catalog_only else None
-                rc = run_case(case, args.revisions or PACKAGES[case], args.packages.resolve(), case_report,
+                rc = run_case(case, args.revisions or ALL_PACKAGES[case], args.packages.resolve(), case_report,
                               images, tools, work)
             except (OSError, ValueError, subprocess.SubprocessError) as err:
                 print(err, file=sys.stderr)

@@ -28,7 +28,8 @@ check() {
   test -s "$summary"
 }
 check 0 pr
-awk -F '\t' 'NR>1 && $2 != "PASS" {exit 1} END {if(NR != 10) exit 1}' "$summary"
+awk -F '\t' 'NR>1 && $2 != "PASS" {exit 1} END {if(NR != 11) exit 1}' "$summary"
+grep -q $'^kind-core\tPASS\t0\t' "$summary"
 check 77 release
 grep -q $'^original-packages\tBLOCKED\t77\t' "$summary"
 LIFECYCLE_PACKAGE_ROOT="$tmp/missing-packages" check 77 full

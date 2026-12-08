@@ -711,6 +711,9 @@ def main():
     cluster = os.environ["KIND_CLUSTER"]
     check(cluster.startswith("opensaola-e2e-") and os.environ.get("KUBECONFIG")
           and run("kubectl", "config", "current-context") == "kind-" + cluster, "Expected isolated Kind cluster")
+    if case == "qdrant":
+        import middleware_direct_cases
+        return middleware_direct_cases.run_qdrant_lifecycle(stage, Path(report).resolve(), manager, images)
     suite = Lifecycle(case, stage, Path(report).resolve())
     with suite.step("environment") as entry:
         entry.update(controllerCommit=run("git", "rev-parse", "HEAD"), managerSHA256=hashlib.sha256(manager.read_bytes()).hexdigest(),

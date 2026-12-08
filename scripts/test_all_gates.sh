@@ -72,6 +72,7 @@ if [[ "$profile" != performance ]]; then
   run helm make helm-check
   run build make build
   run smoke make test-e2e-smoke
+  run kind-core make test-kind-core
   run redis make test-fields-redis
   run catalog-retention make test-helm-data-namespace
 fi

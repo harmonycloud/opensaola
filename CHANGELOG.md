@@ -7,12 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-09
+
+### Added
+- Add Kubernetes 1.21-compatible OpenAPI v3 schema validations across all 7 OpenSaola CRDs.
+- Add durable upgrade publication receipts (`middleware.cn/pending-upgrade`) for `MiddlewareOperator` package switches, ensuring status stays `Updating` until resource convergence completes.
+- Add consolidated core Kind, cross-version Helm upgrade migration, real-package lifecycle, and periodic runtime verification suites.
+
 ### Changed
-- Keep adopted MID overrides in an owned Secret referenced by `status.reconcileOverridesSecret`. Existing v1.4.0 records migrate on reconcile. The controller maintains the compatibility field and repairs it after a MID spec replacement.
+- Store adopted `Middleware` pause overrides in an owned Secret referenced by `status.reconcileOverridesSecret`. Existing v1.4.0 records migrate on reconcile while the compatibility field is maintained and repaired after a spec replacement.
+- Remove cluster-wide runtime workload watches and route Pod, Deployment, and ReplicaSet status events directly to affected `Middleware` sessions using tri-state ownership matching.
+- Use `DeletePropagationBackground` when deleting rendered Configuration resources and primary custom resources to avoid foreground-deletion stalls.
+- Reduce apiserver read amplification via ETag (`If-None-Match`) OpenAPI schema caching, `PartialObjectMetadata` package cache prechecks, scaled-to-zero fast paths, and selector-scoped operator diagnostics.
+- Extract the field-intent and managed-resource engine into `internal/apply` and manager setup into `internal/manager`.
 
 ### Fixed
-- Remove a withdrawn native container as a unit when only Kubernetes defaults extend its recorded declaration, including the first write after a v1 history upgrade. Protect externally configured containers.
-- Restore a missing MiddlewareOperator Deployment when its namespace-scoped Role and RoleBinding already match the declared permissions.
+- Clear `rest.Config.Timeout` on long-lived Kubernetes watches and serialize status synchronization with single-flight debouncing, direct-read status patching, bounded transient retries, and leader self-healing primary CR observation.
+- Fix primary custom resource GVK/watcher handover during `Middleware` upgrades and support `MiddlewareOperatorBaseline`-inherited CEL `statusRules` with int64 preservation.
+- Prevent panics in `PreActions` when `MiddlewareOperator` or paused/rebuilt `Middleware` objects lack explicit GVK metadata, and surface errors for unsupported PreAction kinds.
+- Preserve existing `ServiceAccount` annotations, tokens, and pull secrets on update; propagate `MiddlewareOperator` RBAC deletion errors; avoid mutating caller `MiddlewareOperator` specs during deployment drift reconciliation.
+- Remove a withdrawn native container as a unit when only Kubernetes defaults extend its recorded declaration, including the first write after a v1 history upgrade, while protecting externally configured containers.
+- Restore a missing `MiddlewareOperator` Deployment when its namespace-scoped Role and RoleBinding already match the declared permissions.
+- Classify transient Kubernetes API/network errors separately from deterministic pause/snapshot errors during `suspend-reconcile`, recording `Unavailable` and retrying only transient failures.
+- Harden `toCue` string escaping and deterministic map key ordering, and clear `middleware.cn/baseline` alongside `middleware.cn/update` on upgrade completion.
+
+### Upgrade notes
+- Upgrade the bundled 7 CRDs together with the controller (the default Helm CRD hook applies the updated OpenAPI v3 schemas and `status.reconcileOverridesSecret` field). Ensure any existing non-compliant custom resources are corrected before upgrading.
+- Paused `Middleware` instances with adopted overrides automatically migrate their overrides to an owned Secret on reconcile.
+- Official images continue to embed Saola CLI `v1.1.0` pinned via `build/saola-cli-stable.lock`, and Kubernetes `>= 1.21` compatibility is preserved.
 
 ## [1.5.2] - 2026-11-20
 

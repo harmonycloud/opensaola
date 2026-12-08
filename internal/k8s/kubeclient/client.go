@@ -59,12 +59,13 @@ const (
 )
 
 var (
-	cfgMu        sync.RWMutex
-	cfg          *rest.Config
-	dynClient    *dynamic.DynamicClient
-	apiextClient *apiextclientset.Clientset
-	cs           *kubernetes.Clientset
-	dc           *discovery.DiscoveryClient
+	cfgMu          sync.RWMutex
+	cfg            *rest.Config
+	dynClient      *dynamic.DynamicClient
+	watchDynClient *dynamic.DynamicClient
+	apiextClient   *apiextclientset.Clientset
+	cs             *kubernetes.Clientset
+	dc             *discovery.DiscoveryClient
 
 	loadDefaultRestConfig = ctrl.GetConfig
 )
@@ -93,6 +94,7 @@ func SetRestConfig(c *rest.Config) {
 	defer cfgMu.Unlock()
 	cfg = applyConfigDefaults(c)
 	dynClient = nil
+	watchDynClient = nil
 	apiextClient = nil
 	cs = nil
 	dc = nil
@@ -159,6 +161,17 @@ func getOrInitClient[T any](slot **T, ctor func(*rest.Config) (*T, error)) (*T, 
 // GetDynClient returns the cached dynamic client, creating it on demand.
 func GetDynClient() (*dynamic.DynamicClient, error) {
 	return getOrInitClient(&dynClient, dynamic.NewForConfig)
+}
+
+func newWatchDynClient(c *rest.Config) (*dynamic.DynamicClient, error) {
+	watchCfg := rest.CopyConfig(c)
+	watchCfg.Timeout = 0
+	return dynamic.NewForConfig(watchCfg)
+}
+
+// GetWatchDynClient returns a dynamic client with Timeout cleared for long-lived watch streams.
+func GetWatchDynClient() (*dynamic.DynamicClient, error) {
+	return getOrInitClient(&watchDynClient, newWatchDynClient)
 }
 
 // GetRuntimeClient returns a new controller-runtime client.

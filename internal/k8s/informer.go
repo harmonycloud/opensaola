@@ -50,7 +50,7 @@ func NewInformerOptUnit(ctx context.Context, cli client.Client, stopCh <-chan st
 		}
 	}()
 
-	dynClient, err := kubeclient.GetDynClient()
+	dynClient, err := kubeclient.GetWatchDynClient()
 	if err != nil {
 		logger.Error(err, "Error building dynamic clientset")
 		return err

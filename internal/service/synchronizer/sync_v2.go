@@ -979,13 +979,14 @@ func SyncCustomResourceV2(ctx context.Context, cli client.Client, cr *unstructur
 	}
 	defer UnregisterDebouncerIfCurrent(ns, mid.Name, debouncer)
 
-	// 4. Fire once immediately so status is current before the first event arrives.
-	go triggerFn()
+	// 4. Fire once immediately through the single-flight debouncer so initial
+	// status computation never overlaps with subsequent events.
+	debouncer.TriggerNow()
 
 	// 5. Schedule any initial readiness recheck against this session's stop
 	// channel so a replacement cannot inherit an old timer.
-	if deadline, hasDeadline := initialReadinessRecheckDeadline(ctx, cli, cr); hasDeadline {
-		scheduleInitialReadinessRecheck(session.ctx, session.stopCh, deadline, triggerFn)
+	if deadline, hasDeadline := initialReadinessRecheckDeadline(session.ctx, cli, cr); hasDeadline {
+		scheduleInitialReadinessRecheck(session.ctx, session.stopCh, deadline, debouncer.TriggerNow)
 	}
 
 	// 6. Block until context is canceled or stop is signaled externally.

@@ -18,9 +18,13 @@ package kubeclient
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
 )
 
@@ -169,6 +173,104 @@ func TestSetAndGetRestConfig_DefaultsCopyAndInvalidation(t *testing.T) {
 	ae2, err := GetApiextensionsv1Client()
 	if err != nil || ae2 == nil || ae2 == ae1 {
 		t.Fatalf("expected new apiextensions client after SetRestConfig")
+	}
+}
+
+func TestGetWatchDynClient_ClearsTimeoutAndPreservesUnaryTimeout(t *testing.T) {
+	t.Cleanup(func() {
+		SetRestConfig(nil)
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("watch") == "true" {
+			time.Sleep(120 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte(`{"type":"BOOKMARK","object":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"resourceVersion":"1"}}}` + "\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		}
+		if r.URL.Path == "/slow-unary" {
+			time.Sleep(120 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
+	}))
+	defer srv.Close()
+
+	SetRestConfig(&rest.Config{Host: srv.URL, Timeout: 50 * time.Millisecond})
+
+	gotCfg, err := GetRestConfig()
+	if err != nil {
+		t.Fatalf("GetRestConfig() error = %v", err)
+	}
+	if gotCfg.Timeout != 50*time.Millisecond {
+		t.Fatalf("GetRestConfig().Timeout = %s, want 50ms", gotCfg.Timeout)
+	}
+
+	watchDyn, err := GetWatchDynClient()
+	if err != nil || watchDyn == nil {
+		t.Fatalf("GetWatchDynClient() error = %v, client = %v", err, watchDyn)
+	}
+	watchDynAgain, err := GetWatchDynClient()
+	if err != nil || watchDynAgain != watchDyn {
+		t.Fatalf("expected cached watch dynamic client reuse, got %p vs %p (err=%v)", watchDynAgain, watchDyn, err)
+	}
+
+	gvr := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
+	watcher, err := watchDyn.Resource(gvr).Namespace("default").Watch(t.Context(), metav1.ListOptions{Watch: true})
+	if err != nil {
+		t.Fatalf("Watch with watchDyn failed after timeout window: %v", err)
+	}
+	defer watcher.Stop()
+
+	select {
+	case ev, ok := <-watcher.ResultChan():
+		if !ok || ev.Type != "BOOKMARK" {
+			t.Fatalf("unexpected watch event: ok=%v type=%v", ok, ev.Type)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watch event")
+	}
+
+	// Unary dynamic client keeps the configured 50ms timeout (verify a single unary List exceeding 50ms fails immediately, without Watch retries).
+	unaryCfg, err := GetRestConfig()
+	if err != nil {
+		t.Fatalf("GetRestConfig() error = %v", err)
+	}
+	unaryHTTP, err := rest.HTTPClientFor(unaryCfg)
+	if err != nil {
+		t.Fatalf("rest.HTTPClientFor(unaryCfg) error = %v", err)
+	}
+	if unaryHTTP.Timeout != 50*time.Millisecond {
+		t.Fatalf("unaryHTTP.Timeout = %s, want 50ms", unaryHTTP.Timeout)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/slow-unary", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := unaryHTTP.Do(req)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("expected unary HTTP client with 50ms timeout to fail slow request")
+	}
+
+	// Verify GetDynClient() itself still succeeds (built cleanly alongside GetWatchDynClient).
+	if unaryDyn, err := GetDynClient(); err != nil || unaryDyn == nil {
+		t.Fatalf("GetDynClient() error = %v, client = %v", err, unaryDyn)
+	}
+
+	// SetRestConfig invalidates watchDynClient too.
+	SetRestConfig(&rest.Config{Host: srv.URL, Timeout: 50 * time.Millisecond})
+	watchDyn2, err := GetWatchDynClient()
+	if err != nil || watchDyn2 == nil || watchDyn2 == watchDyn {
+		t.Fatalf("expected new watch dynamic client after SetRestConfig, got %p vs %p (err=%v)", watchDyn2, watchDyn, err)
 	}
 }
 

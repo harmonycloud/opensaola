@@ -103,9 +103,9 @@ func UpdateMiddlewareConfigurationStatus(ctx context.Context, cli client.Client,
 			now *v1.MiddlewareConfiguration
 			err error
 		)
-		if attempt > 0 && statusAPIReader != nil {
+		if reader := getStatusAPIReader(); attempt > 0 && reader != nil {
 			now = new(v1.MiddlewareConfiguration)
-			if err = statusAPIReader.Get(ctx, client.ObjectKey{Name: m.Name}, now); err != nil {
+			if err = reader.Get(ctx, client.ObjectKey{Name: m.Name}, now); err != nil {
 				return fmt.Errorf("get middleware configuration error: %w", err)
 			}
 		} else {

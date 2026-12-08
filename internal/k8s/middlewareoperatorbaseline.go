@@ -102,9 +102,9 @@ func UpdateMiddlewareOperatorBaselineStatus(ctx context.Context, cli client.Clie
 			now *v1.MiddlewareOperatorBaseline
 			err error
 		)
-		if attempt > 0 && statusAPIReader != nil {
+		if reader := getStatusAPIReader(); attempt > 0 && reader != nil {
 			now = new(v1.MiddlewareOperatorBaseline)
-			if err = statusAPIReader.Get(ctx, client.ObjectKey{Name: m.Name}, now); err != nil {
+			if err = reader.Get(ctx, client.ObjectKey{Name: m.Name}, now); err != nil {
 				return fmt.Errorf("get middleware operator baseline error: %w", err)
 			}
 		} else {

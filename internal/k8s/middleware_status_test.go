@@ -18,13 +18,17 @@ package k8s
 
 import (
 	"context"
+	"net/http"
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestUpdateMiddlewareStatusPreservesCustomResources(t *testing.T) {
@@ -243,5 +247,76 @@ func TestControllerStatusCannotMarkReplacementProcessed(t *testing.T) {
 	}
 	if mid.Status.ObservedGeneration != 0 || mo.Status.ObservedGeneration != 0 {
 		t.Fatal("replacement was marked processed")
+	}
+}
+
+func TestUpdateMiddlewareActionBaselineStatus_UsesStatusAPIReaderOnConflictRetry(t *testing.T) {
+	origReader := getStatusAPIReader()
+	t.Cleanup(func() {
+		SetStatusAPIReader(origReader)
+	})
+
+	scheme := runtime.NewScheme()
+	if err := v1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	live := &v1.MiddlewareActionBaseline{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "mab-retry",
+			Generation:      2,
+			ResourceVersion: "10",
+		},
+	}
+
+	// Simulate fresh APIReader reading from the real server store while staleCli's
+	// local cache returns rv=10 on Get.
+	backing := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1.MiddlewareActionBaseline{}).
+		WithObjects(live).
+		Build()
+	SetStatusAPIReader(backing)
+
+	staleCli := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1.MiddlewareActionBaseline{}).
+		WithObjects(live).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, _ client.Client, _ string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if obj.GetResourceVersion() == "10" {
+					// Simulate another writer advancing rv to 11 on the real server while staleCli's cache stays at rv=10.
+					var bump v1.MiddlewareActionBaseline
+					if err := backing.Get(ctx, client.ObjectKey{Name: obj.GetName()}, &bump); err == nil {
+						bump.Status.State = v1.StateUpdating
+						_ = backing.Status().Update(ctx, &bump)
+					}
+					return apierrors.NewConflict(schema.GroupResource{Group: "middleware.cn", Resource: "middlewareactionbaselines"}, obj.GetName(), http.ErrAbortHandler)
+				}
+				return backing.Status().Update(ctx, obj, opts...)
+			},
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				// Stale informer cache always returns old rv=10.
+				if mab, ok := obj.(*v1.MiddlewareActionBaseline); ok {
+					live.DeepCopyInto(mab)
+					return nil
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+
+	desired := live.DeepCopy()
+	desired.Status.State = v1.StateAvailable
+	if err := UpdateMiddlewareActionBaselineStatus(t.Context(), staleCli, desired); err != nil {
+		t.Fatalf("UpdateMiddlewareActionBaselineStatus() error = %v", err)
+	}
+
+	var stored v1.MiddlewareActionBaseline
+	if err := backing.Get(t.Context(), client.ObjectKey{Name: "mab-retry"}, &stored); err != nil {
+		t.Fatalf("get updated MiddlewareActionBaseline: %v", err)
+	}
+	if stored.Status.State != v1.StateAvailable || stored.Status.ObservedGeneration != 2 {
+		t.Fatalf("unexpected persisted status after retry: %#v", stored.Status)
 	}
 }

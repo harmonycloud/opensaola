@@ -243,9 +243,12 @@ type capabilitiesSnapshot struct {
 }
 
 var (
-	capabilitiesMu     sync.Mutex
-	cachedCapabilities *capabilitiesSnapshot
-	getDiscoveryClient = func() (discovery.DiscoveryInterface, error) {
+	capabilitiesMu         sync.Mutex
+	cachedCapabilities     *capabilitiesSnapshot
+	capabilitiesRefreshing bool
+	capabilitiesRefreshCh  chan struct{}
+	capabilitiesEpoch      uint64
+	getDiscoveryClient     = func() (discovery.DiscoveryInterface, error) {
 		return kubeclient.GetDiscoveryClient()
 	}
 	capabilitiesNow = time.Now
@@ -255,22 +258,19 @@ var (
 func ResetCapabilitiesCache() {
 	capabilitiesMu.Lock()
 	cachedCapabilities = nil
+	capabilitiesEpoch++
 	capabilitiesMu.Unlock()
 }
 
-func getCachedCapabilities(ctx context.Context) (KubeVersion, *APIVersions) {
-	capabilitiesMu.Lock()
-	defer capabilitiesMu.Unlock()
-
-	now := capabilitiesNow()
-	if cachedCapabilities != nil && now.Before(cachedCapabilities.expiresAt) {
-		return cachedCapabilities.kubeVersion, cachedCapabilities.apiVersions
-	}
-
-	empty := &APIVersions{
+func emptyAPIVersions() *APIVersions {
+	return &APIVersions{
 		versions:  make(map[string]bool),
 		resources: make(map[string]bool),
 	}
+}
+
+func fetchCapabilitiesSnapshot(ctx context.Context, now time.Time) *capabilitiesSnapshot {
+	empty := emptyAPIVersions()
 
 	// Discovery is best-effort: environments without a kubeconfig (unit tests,
 	// CI) must still render templates. Mirror the tolerant behavior used for
@@ -278,11 +278,10 @@ func getCachedCapabilities(ctx context.Context) (KubeVersion, *APIVersions) {
 	disCli, err := getDiscoveryClient()
 	if err != nil {
 		log.FromContext(ctx).Info("Failed to get discovery client, rendering with empty capabilities", "error", err)
-		cachedCapabilities = &capabilitiesSnapshot{
+		return &capabilitiesSnapshot{
 			apiVersions: empty,
 			expiresAt:   now.Add(capabilitiesErrorTTL),
 		}
-		return KubeVersion{}, empty
 	}
 
 	var kv KubeVersion
@@ -308,12 +307,59 @@ func getCachedCapabilities(ctx context.Context) (KubeVersion, *APIVersions) {
 	if !healthy {
 		ttl = capabilitiesErrorTTL
 	}
-	cachedCapabilities = &capabilitiesSnapshot{
+	return &capabilitiesSnapshot{
 		kubeVersion: kv,
 		apiVersions: apiVersions,
 		expiresAt:   now.Add(ttl),
 	}
-	return kv, apiVersions
+}
+
+func getCachedCapabilities(ctx context.Context) (KubeVersion, *APIVersions) {
+	for {
+		capabilitiesMu.Lock()
+		now := capabilitiesNow()
+		if cachedCapabilities != nil && now.Before(cachedCapabilities.expiresAt) {
+			kv, av := cachedCapabilities.kubeVersion, cachedCapabilities.apiVersions
+			capabilitiesMu.Unlock()
+			return kv, av
+		}
+		if capabilitiesRefreshing {
+			waitCh := capabilitiesRefreshCh
+			stale := cachedCapabilities
+			capabilitiesMu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				if stale != nil {
+					return stale.kubeVersion, stale.apiVersions
+				}
+				return KubeVersion{}, emptyAPIVersions()
+			}
+		}
+
+		capabilitiesRefreshing = true
+		refreshCh := make(chan struct{})
+		capabilitiesRefreshCh = refreshCh
+		epoch := capabilitiesEpoch
+		capabilitiesMu.Unlock()
+
+		var snap *capabilitiesSnapshot
+		func() {
+			defer func() {
+				capabilitiesMu.Lock()
+				if snap != nil && capabilitiesEpoch == epoch {
+					cachedCapabilities = snap
+				}
+				capabilitiesRefreshing = false
+				capabilitiesRefreshCh = nil
+				close(refreshCh)
+				capabilitiesMu.Unlock()
+			}()
+			snap = fetchCapabilitiesSnapshot(ctx, now)
+		}()
+		return snap.kubeVersion, snap.apiVersions
+	}
 }
 
 // buildAPIVersions retrieves all API versions and resources from the Discovery Client.

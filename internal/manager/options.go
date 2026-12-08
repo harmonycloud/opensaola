@@ -19,6 +19,7 @@ package manager
 
 import (
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
@@ -56,6 +57,7 @@ type Config struct {
 	KubeQPS                       float64
 	KubeBurst                     int
 	KubeTimeout                   time.Duration
+	WatchHTTPClient               *http.Client
 }
 
 // NewScheme constructs the runtime Scheme required by the OpenSaola manager
@@ -121,8 +123,25 @@ func BuildRESTConfigs(base *rest.Config, cfg Config) (businessCfg, leaderCfg *re
 	return businessCfg, leaderCfg
 }
 
+// BuildWatchHTTPClient returns an HTTP client derived from base with Timeout
+// cleared so long-lived Kubernetes watch streams are not aborted by unary client timeouts.
+func BuildWatchHTTPClient(base *rest.Config) (*http.Client, error) {
+	if base == nil {
+		return nil, nil
+	}
+	watchCfg := rest.CopyConfig(base)
+	watchCfg.Timeout = 0
+	return rest.HTTPClientFor(watchCfg)
+}
+
 // BuildManagerOptions builds controller-runtime Manager options matching OpenSaola defaults.
 func BuildManagerOptions(scheme *runtime.Scheme, leaderCfg *rest.Config, cfg Config) ctrl.Options {
+	cacheOpts := cache.Options{
+		ByObject: map[client.Object]cache.ByObject{&corev1.Secret{}: SecretCacheOptions()},
+	}
+	if cfg.WatchHTTPClient != nil {
+		cacheOpts.HTTPClient = cfg.WatchHTTPClient
+	}
 	opts := ctrl.Options{
 		Scheme:                        scheme,
 		MapperProvider:                kubeclient.NewManagerRESTMapper,
@@ -131,7 +150,7 @@ func BuildManagerOptions(scheme *runtime.Scheme, leaderCfg *rest.Config, cfg Con
 		HealthProbeBindAddress:        cfg.ProbeAddr,
 		LeaderElection:                cfg.EnableLeaderElection,
 		LeaderElectionID:              leaderElectionID,
-		Cache:                         cache.Options{ByObject: map[client.Object]cache.ByObject{&corev1.Secret{}: SecretCacheOptions()}},
+		Cache:                         cacheOpts,
 		LeaderElectionConfig:          leaderCfg,
 		LeaderElectionReleaseOnCancel: cfg.LeaderElectionReleaseOnCancel,
 	}

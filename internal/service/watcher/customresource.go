@@ -256,37 +256,52 @@ func StartCRWatcher(ctx context.Context, cli client.Client) error {
 	return startCRWatcherImpl(ctx, cli, 0)
 }
 
-func startCRWatcherImpl(ctx context.Context, cli client.Client, attempt int) (err error) {
-	defer func() {
-		r := recover()
+func startCRWatcherImpl(ctx context.Context, cli client.Client, attempt int) error {
+	for currentAttempt := attempt; ; currentAttempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		recovered, err := runStartCRWatcherAttempt(ctx, cli)
 		// Leader loss cancels this worker normally. It must not run global cleanup
 		// after a replacement leader has started its own watcher sessions.
 		if ctx.Err() != nil {
-			return
+			return err
 		}
-		if err != nil || r != nil {
-			log.FromContext(ctx).Error(fmt.Errorf("panic: %v error: %v", r, err), "StartCRWatcher panic")
+		if err == nil && recovered == nil {
+			return nil
+		}
 
+		log.FromContext(ctx).Error(fmt.Errorf("panic: %v error: %v", recovered, err), "StartCRWatcher panic")
+		nextAttempt := currentAttempt + 1
+		delay := k8s.CalcPanicBackoff(nextAttempt)
+		log.FromContext(ctx).Info("StartCRWatcher panic backoff restart", "attempt", nextAttempt, "delay", delay)
+
+		// Prevent informer/sync goroutine accumulation and stale global Map entries after panic restart.
+		StopAllCRWatchers()
+		synchronizer.StopAllSyncCustomResources()
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func runStartCRWatcherAttempt(ctx context.Context, cli client.Client) (recovered any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			recovered = r
 			buf := make([]byte, 1024)
 			n := runtime.Stack(buf, false)
 			fmt.Printf("Stack trace:\n%s\n", string(buf[:n]))
-
-			nextAttempt := attempt + 1
-			delay := k8s.CalcPanicBackoff(nextAttempt)
-			log.FromContext(ctx).Info("StartCRWatcher panic backoff restart", "attempt", nextAttempt, "delay", delay)
-
-			// Prevent informer/sync goroutine accumulation and stale global Map entries after panic restart.
-			StopAllCRWatchers()
-			synchronizer.StopAllSyncCustomResources()
-
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(delay):
-			}
-			go func() {
-				_ = startCRWatcherImpl(ctx, cli, nextAttempt)
-			}()
 		}
 	}()
 
@@ -301,7 +316,7 @@ func startCRWatcherImpl(ctx context.Context, cli client.Client, attempt int) (er
 		log.FromContext(ctx).Error(err, "get middlewares error")
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		case <-time.After(2 * time.Second):
 		}
 	}
@@ -310,6 +325,9 @@ func startCRWatcherImpl(ctx context.Context, cli client.Client, attempt int) (er
 	// Start watching
 	log.FromContext(ctx).V(1).Info("watcher get middlewares", "count", len(middlewares), "middlewares", middlewareLogRefs(middlewares))
 	for i := range middlewares {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		mid := middlewares[i]
 		gvkPtr, gvkErr := customresource.HandleGvk(ctx, cli, &mid)
 		if gvkErr != nil {
@@ -345,7 +363,7 @@ func startCRWatcherImpl(ctx context.Context, cli client.Client, attempt int) (er
 			continue
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // ReleaseCRWatcher removes obj from its shared namespace/GVK watcher. A watcher

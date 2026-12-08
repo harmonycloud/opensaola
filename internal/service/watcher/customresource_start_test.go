@@ -142,3 +142,20 @@ func TestStartCRWatcherImpl_UsesHandleGvkAndIsolatesErrors(t *testing.T) {
 	default:
 	}
 }
+
+func TestStartCRWatcherImpl_CanceledContextExitsImmediately(t *testing.T) {
+	t.Parallel()
+	scheme := runtime.NewScheme()
+	if err := v1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	cli := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	err := startCRWatcherImpl(ctx, cli, 0)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("startCRWatcherImpl() err = %v, want context.Canceled", err)
+	}
+}

@@ -17,6 +17,8 @@ limitations under the License.
 package synchronizer
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -228,4 +230,93 @@ func TestNsDebounceRegistry_UnregisterIfCurrentPreservesReplacement(t *testing.T
 	if r.NotifyMiddleware("ns1", "mid-a") {
 		t.Fatal("removed Debouncer remained registered")
 	}
+}
+
+func TestDebouncer_SingleFlightNoOverlap(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var inFlight atomic.Int32
+		var maxConcurrent atomic.Int32
+		var totalCalls atomic.Int32
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var enterOnce sync.Once
+
+		d := &Debouncer{
+			window:   20 * time.Millisecond,
+			maxDelay: 50 * time.Millisecond,
+			triggerFn: func() {
+				cur := inFlight.Add(1)
+				for {
+					prev := maxConcurrent.Load()
+					if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				totalCalls.Add(1)
+				enterOnce.Do(func() {
+					close(entered)
+					<-release
+				})
+				inFlight.Add(-1)
+			},
+		}
+		defer d.Stop()
+
+		d.TriggerNow()
+		<-entered
+
+		// Burst Notify calls across maxDelay while triggerFn is blocked.
+		for range 5 {
+			d.Notify()
+			time.Sleep(30 * time.Millisecond)
+		}
+		d.TriggerNow()
+
+		close(release)
+		synctest.Wait()
+
+		if got := maxConcurrent.Load(); got != 1 {
+			t.Fatalf("maxConcurrent = %d, want 1", got)
+		}
+		if got := totalCalls.Load(); got != 2 {
+			t.Fatalf("totalCalls = %d, want 2 (initial + single trailing rerun)", got)
+		}
+	})
+}
+
+func TestDebouncer_StopPreventsTrailingRerun(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var totalCalls atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var enterOnce sync.Once
+
+		d := &Debouncer{
+			window:   20 * time.Millisecond,
+			maxDelay: 50 * time.Millisecond,
+			triggerFn: func() {
+				totalCalls.Add(1)
+				enterOnce.Do(func() {
+					close(entered)
+					<-release
+				})
+			},
+		}
+
+		d.TriggerNow()
+		<-entered
+
+		d.Notify()
+		d.Stop()
+		close(release)
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+
+		if got := totalCalls.Load(); got != 1 {
+			t.Fatalf("totalCalls = %d, want 1 (Stop must prevent trailing rerun)", got)
+		}
+	})
 }

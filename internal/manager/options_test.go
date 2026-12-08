@@ -210,3 +210,31 @@ func TestBuildManagerOptions(t *testing.T) {
 		t.Fatal("expected Secret ByObject cache config")
 	}
 }
+
+func TestBuildWatchHTTPClientAndManagerForwarding(t *testing.T) {
+	t.Parallel()
+	base := &rest.Config{
+		Host:    "https://example.invalid:6443",
+		Timeout: 30 * time.Second,
+	}
+	watchClient, err := BuildWatchHTTPClient(base)
+	if err != nil {
+		t.Fatalf("BuildWatchHTTPClient() error = %v", err)
+	}
+	if watchClient == nil {
+		t.Fatal("expected non-nil watch HTTP client")
+	}
+	if base.Timeout != 30*time.Second {
+		t.Fatalf("BuildWatchHTTPClient mutated base.Timeout = %s, want 30s", base.Timeout)
+	}
+	if watchClient.Timeout != 0 {
+		t.Fatalf("watchClient.Timeout = %s, want 0", watchClient.Timeout)
+	}
+
+	opts := BuildManagerOptions(NewScheme(), &rest.Config{Host: "https://example.invalid"}, Config{
+		WatchHTTPClient: watchClient,
+	})
+	if opts.Cache.HTTPClient != watchClient {
+		t.Fatalf("opts.Cache.HTTPClient = %p, want %p", opts.Cache.HTTPClient, watchClient)
+	}
+}

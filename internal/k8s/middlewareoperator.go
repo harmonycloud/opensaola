@@ -125,8 +125,8 @@ func UpdateMiddlewareOperatorRuntimeStatus(
 	}
 
 	reader := client.Reader(cli)
-	if statusAPIReader != nil {
-		reader = statusAPIReader
+	if r := getStatusAPIReader(); r != nil {
+		reader = r
 	}
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var now v1.MiddlewareOperator
@@ -171,9 +171,9 @@ func UpdateMiddlewareOperatorStatus(ctx context.Context, cli client.Client, m *v
 			now *v1.MiddlewareOperator
 			err error
 		)
-		if attempt > 0 && statusAPIReader != nil {
+		if reader := getStatusAPIReader(); attempt > 0 && reader != nil {
 			now = new(v1.MiddlewareOperator)
-			if err = statusAPIReader.Get(ctx, client.ObjectKey{Name: m.Name, Namespace: m.Namespace}, now); err != nil {
+			if err = reader.Get(ctx, client.ObjectKey{Name: m.Name, Namespace: m.Namespace}, now); err != nil {
 				return fmt.Errorf("get MiddlewareOperator error: %w", err)
 			}
 		} else {

@@ -213,3 +213,33 @@ func TestRangeEarlyStop(t *testing.T) {
 		t.Errorf("expected Range to stop after 1 item, visited %d", count)
 	}
 }
+
+func TestGetExpiredDoesNotEvictConcurrentReplacement(t *testing.T) {
+	t.Parallel()
+	s := New[string, string](time.Hour)
+	expiredEntry := &entry[string]{
+		value:     "stale",
+		expiresAt: time.Now().Add(-time.Second),
+	}
+	freshEntry := &entry[string]{
+		value:     "fresh",
+		expiresAt: time.Now().Add(time.Hour),
+	}
+
+	// Simulate an expired entry present during Load, replaced by fresh Set before eviction.
+	s.data.Store("k", expiredEntry)
+	s.data.Store("k", freshEntry)
+	s.data.CompareAndDelete("k", expiredEntry)
+	if v, ok := s.Get("k"); !ok || v != "fresh" {
+		t.Fatalf("CompareAndDelete unexpectedly removed replacement: got (%q, %v)", v, ok)
+	}
+
+	// Now verify Get evicts expired entry when not replaced, and leaves replacement intact.
+	s.data.Store("expired-only", expiredEntry)
+	if _, ok := s.Get("expired-only"); ok {
+		t.Fatal("expected expired entry to miss on Get")
+	}
+	if _, rawLoaded := s.data.Load("expired-only"); rawLoaded {
+		t.Fatal("expected expired entry to be evicted from underlying map")
+	}
+}

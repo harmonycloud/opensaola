@@ -170,6 +170,12 @@ func main() {
 	}
 
 	cfg, leaderCfg := manager.BuildRESTConfigs(ctrl.GetConfigOrDie(), mgrCfg)
+	watchHTTPClient, err := manager.BuildWatchHTTPClient(cfg)
+	if err != nil {
+		setupLog.Error(err, "unable to build watch HTTP client")
+		os.Exit(1)
+	}
+	mgrCfg.WatchHTTPClient = watchHTTPClient
 
 	setupLog.Info("kube client config",
 		"qps", cfg.QPS, "burst", cfg.Burst, "timeout", cfg.Timeout,

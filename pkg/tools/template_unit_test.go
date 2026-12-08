@@ -21,6 +21,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -226,10 +227,19 @@ type fakeCapabilitiesDiscovery struct {
 	versionCalls atomic.Int32
 	groupCalls   atomic.Int32
 	failNext     atomic.Bool
+	entered      chan struct{}
+	enterOnce    sync.Once
+	release      chan struct{}
 }
 
 func (f *fakeCapabilitiesDiscovery) ServerVersion() (*version.Info, error) {
 	f.versionCalls.Add(1)
+	if f.entered != nil {
+		f.enterOnce.Do(func() { close(f.entered) })
+	}
+	if f.release != nil {
+		<-f.release
+	}
 	if f.failNext.Load() {
 		return nil, errors.New("discovery version unavailable")
 	}
@@ -324,5 +334,84 @@ func TestGetTemplateValues_CapabilitiesCacheTTL(t *testing.T) {
 	if fakeDC.versionCalls.Load() != 4 || !tvRecovered.Capabilities.APIVersions.Has("apps/v1/Deployment") {
 		t.Fatalf("expected recovery after 30s error TTL, calls=%d, hasDeployment=%t",
 			fakeDC.versionCalls.Load(), tvRecovered.Capabilities.APIVersions.Has("apps/v1/Deployment"))
+	}
+}
+
+func TestGetTemplateValues_CapabilitiesSingleFlightAndContextCancel(t *testing.T) {
+	origGetDC := getDiscoveryClient
+	origNow := capabilitiesNow
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	capabilitiesNow = func() time.Time { return now }
+	ResetCapabilitiesCache()
+	t.Cleanup(func() {
+		getDiscoveryClient = origGetDC
+		capabilitiesNow = origNow
+		ResetCapabilitiesCache()
+	})
+
+	fakeDC := &fakeCapabilitiesDiscovery{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	getDiscoveryClient = func() (discovery.DiscoveryInterface, error) {
+		return fakeDC, nil
+	}
+
+	q := &stubQuoter{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "ns"}}
+
+	const waiters = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, waiters)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := GetTemplateValues(t.Context(), q)
+		errs <- err
+	}()
+
+	<-fakeDC.entered
+
+	// A caller with a canceled context exits immediately without blocking on the in-flight refresh.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	startCancel := time.Now()
+	tvCanceled, err := GetTemplateValues(canceledCtx, q)
+	if err != nil || tvCanceled.Capabilities.APIVersions == nil {
+		t.Fatalf("canceled GetTemplateValues() err=%v, tv=%#v", err, tvCanceled)
+	}
+	if time.Since(startCancel) > time.Second {
+		t.Fatalf("canceled GetTemplateValues() blocked too long: %s", time.Since(startCancel))
+	}
+
+	for range waiters - 1 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tv, err := GetTemplateValues(t.Context(), q)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !tv.Capabilities.APIVersions.Has("apps/v1/Deployment") {
+				errs <- errors.New("missing cached Deployment capability")
+				return
+			}
+			errs <- nil
+		}()
+	}
+
+	// Yield briefly so concurrent waiters enter the wait path, then release the single flight.
+	time.Sleep(30 * time.Millisecond)
+	close(fakeDC.release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent GetTemplateValues() failed: %v", err)
+		}
+	}
+	if fakeDC.versionCalls.Load() != 1 || fakeDC.groupCalls.Load() != 1 {
+		t.Fatalf("expected 1 coalesced discovery fetch, got version=%d groups=%d",
+			fakeDC.versionCalls.Load(), fakeDC.groupCalls.Load())
 	}
 }

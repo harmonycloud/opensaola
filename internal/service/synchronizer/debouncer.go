@@ -76,6 +76,10 @@ type Debouncer struct {
 	window    time.Duration
 	maxDelay  time.Duration
 	pending   bool
+	running   bool
+	dirty     bool
+	stopped   bool
+	gen       uint64
 	lastFire  time.Time
 	triggerFn func()
 }
@@ -91,21 +95,29 @@ func NewDebouncer(triggerFn func()) *Debouncer {
 }
 
 // Notify signals that a relevant informer event has occurred.
-// It either arms a new timer or, if the max delay ceiling is breached, fires immediately.
+// It coalesces bursts via window/maxDelay while ensuring at most one triggerFn
+// execution runs at a time per Middleware.
 func (d *Debouncer) Notify() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	if d.stopped {
+		return
+	}
+	if d.running {
+		d.dirty = true
+		return
+	}
+
 	// If the last fire was too long ago (or never), fire immediately to avoid stale status.
 	if !d.lastFire.IsZero() && time.Since(d.lastFire) >= d.maxDelay {
-		// Cancel any pending timer before firing inline.
 		if d.timer != nil {
 			d.timer.Stop()
 			d.timer = nil
 		}
 		d.pending = false
-		d.lastFire = time.Now()
-		go d.triggerFn()
+		d.gen++
+		d.startRunLocked()
 		return
 	}
 
@@ -116,15 +128,76 @@ func (d *Debouncer) Notify() {
 
 	// Arm a new timer for the debounce window.
 	d.pending = true
+	gen := d.gen
 	d.timer = time.AfterFunc(d.window, func() {
 		d.mu.Lock()
+		if d.stopped || d.gen != gen {
+			d.mu.Unlock()
+			return
+		}
 		d.pending = false
 		d.timer = nil
+		if d.running {
+			d.dirty = true
+			d.mu.Unlock()
+			return
+		}
+		d.startRunLocked()
+		d.mu.Unlock()
+	})
+}
+
+// TriggerNow cancels any pending debounce timer and runs triggerFn immediately,
+// or marks dirty so the in-flight execution performs one trailing re-run.
+func (d *Debouncer) TriggerNow() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.stopped {
+		return
+	}
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
+	}
+	d.pending = false
+	d.gen++
+	if d.running {
+		d.dirty = true
+		return
+	}
+	d.startRunLocked()
+}
+
+func (d *Debouncer) startRunLocked() {
+	d.running = true
+	d.dirty = false
+	d.lastFire = time.Now()
+	go d.runLoop()
+}
+
+func (d *Debouncer) runLoop() {
+	if d.triggerFn == nil {
+		d.mu.Lock()
+		d.running = false
+		d.dirty = false
+		d.mu.Unlock()
+		return
+	}
+	for {
+		d.triggerFn()
+
+		d.mu.Lock()
+		if !d.dirty || d.stopped {
+			d.running = false
+			d.dirty = false
+			d.mu.Unlock()
+			return
+		}
+		d.dirty = false
 		d.lastFire = time.Now()
 		d.mu.Unlock()
-
-		d.triggerFn()
-	})
+	}
 }
 
 // Stop cancels any pending timer and clears the debouncer state.
@@ -133,11 +206,14 @@ func (d *Debouncer) Stop() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	d.stopped = true
+	d.gen++
 	if d.timer != nil {
 		d.timer.Stop()
 		d.timer = nil
 	}
 	d.pending = false
+	d.dirty = false
 }
 
 // ---------------------------------------------------------------------------

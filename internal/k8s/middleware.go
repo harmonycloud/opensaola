@@ -121,7 +121,7 @@ func UpdateMiddlewareStatus(ctx context.Context, cli client.Client, m *v1.Middle
 		if apply.IsMiddlewareUpgradeContext(ctx) {
 			reader = apply.ManagedResourceReader(cli)
 		} else if attempt > 0 {
-			reader = statusAPIReader
+			reader = getStatusAPIReader()
 		}
 		if reader == nil {
 			now, err = GetMiddleware(ctx, cli, m.Name, m.Namespace)
@@ -186,8 +186,8 @@ func PatchMiddlewareStatusFields(ctx context.Context, cli client.Client, name, n
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		now := new(v1.Middleware)
 		var err error
-		if attempt > 0 && statusAPIReader != nil {
-			err = statusAPIReader.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, now)
+		if reader := getStatusAPIReader(); attempt > 0 && reader != nil {
+			err = reader.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, now)
 		} else {
 			err = cli.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, now)
 		}

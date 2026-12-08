@@ -82,7 +82,7 @@ func StartNsInformerManager(ctx context.Context, cfg *rest.Config) (*NsInformerM
 		}
 	}
 
-	cs, err := kubernetes.NewForConfig(cfg)
+	cs, err := kubernetes.NewForConfig(watchRestConfig(cfg))
 	if err != nil {
 		return nil, fmt.Errorf("NsInformerManager: build clientset: %w", err)
 	}
@@ -91,11 +91,21 @@ func StartNsInformerManager(ctx context.Context, cfg *rest.Config) (*NsInformerM
 		clientset: cs,
 		entries:   sync.Map{},
 	}
+	m.UseStatusDebouncers()
 	m.rootCtx, m.rootCancel = context.WithCancel(ctx)
 	globalManager = m
 
 	log.FromContext(ctx).Info("NsInformerManager started")
 	return m, nil
+}
+
+func watchRestConfig(cfg *rest.Config) *rest.Config {
+	if cfg == nil {
+		return nil
+	}
+	cp := rest.CopyConfig(cfg)
+	cp.Timeout = 0
+	return cp
 }
 
 // StopNsInformerManager shuts down the global NsInformerManager and all its
@@ -272,6 +282,9 @@ func (m *NsInformerManager) notifyNamespace(ns string) {
 // for midKey. If this is the first registration for ns, it starts 7 typed informers
 // and notifies the namespace once their shared cache is ready.
 func (m *NsInformerManager) Register(ctx context.Context, ns, midKey string) error {
+	if m.rootCtx != nil && m.rootCtx.Err() != nil {
+		return m.rootCtx.Err()
+	}
 	for {
 		// Fast path: join a live entry. addRegistration and final teardown share
 		// nsEntry.mu, so a caller never attaches to an entry being canceled.
@@ -394,6 +407,9 @@ func (m *NsInformerManager) GetCache(ns string) NsResourceCache {
 
 // stopAll cancels all namespace contexts and clears the entries map.
 func (m *NsInformerManager) stopAll() {
+	if m.rootCancel != nil {
+		m.rootCancel()
+	}
 	m.entries.Range(func(key, value any) bool {
 		if e, ok := value.(*nsEntry); ok {
 			e.stop()
@@ -401,9 +417,6 @@ func (m *NsInformerManager) stopAll() {
 		}
 		return true
 	})
-	if m.rootCancel != nil {
-		m.rootCancel()
-	}
 }
 
 // ────────────────────────────────────────────────────────────────────────────

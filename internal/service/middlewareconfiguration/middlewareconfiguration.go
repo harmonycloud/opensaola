@@ -88,7 +88,11 @@ func GetTemplateParsedMiddlewareConfigurations(ctx context.Context, cli client.C
 			return nil, fmt.Errorf("get configuration %s error: %w", cfg.Name, err)
 		}
 
-		template, err := renderConfiguration(ctx, cfg, *baseValues, &mc)
+		values, err := copyConfigurationRenderInputs(baseValues)
+		if err != nil {
+			return nil, fmt.Errorf("copy template values for configuration %s: %w", cfg.Name, err)
+		}
+		template, err := renderConfiguration(ctx, cfg, *values, &mc)
 		if err != nil {
 			return nil, fmt.Errorf("failed to handle template: %s %w", cfg.Name, err)
 		}

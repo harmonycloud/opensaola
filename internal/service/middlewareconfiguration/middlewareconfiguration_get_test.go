@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/service/consts"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -72,5 +73,60 @@ func TestMiddlewareConfigurationGetAndCacheIsolation(t *testing.T) {
 	// Missing cluster, cache, and package returns a package lookup error.
 	if _, err := Get(t.Context(), emptyCli, "missing-cfg", "missing-pkg"); err == nil || !strings.Contains(err.Error(), "get secret failed") {
 		t.Fatalf("expected missing package error, got %v", err)
+	}
+}
+
+func TestGetTemplateParsedMiddlewareConfigurations_IsolatesTemplateValuesAcrossConfigs(t *testing.T) {
+	ConfigCache.Clear()
+	t.Cleanup(ConfigCache.Clear)
+
+	scheme := runtime.NewScheme()
+	if err := v1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add scheme: %v", err)
+	}
+
+	mcFirst := &v1.MiddlewareConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "cfg-mutator",
+			Labels: map[string]string{v1.LabelPackageName: "pkg-redis-1"},
+		},
+		Spec: v1.MiddlewareConfigurationSpec{
+			// Sprig `set` mutates .Globe in place during rendering.
+			Template: `{{- $_ := set .Globe "Namespace" "poisoned-ns" -}}name: {{ .Globe.Namespace }}`,
+		},
+	}
+	mcSecond := &v1.MiddlewareConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "cfg-reader",
+			Labels: map[string]string{v1.LabelPackageName: "pkg-redis-1"},
+		},
+		Spec: v1.MiddlewareConfigurationSpec{
+			Template: `namespace: {{ .Globe.Namespace }}`,
+		},
+	}
+	mid := &v1.Middleware{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "demo",
+			Namespace: "original-ns",
+			Labels:    map[string]string{v1.LabelPackageName: "pkg-redis-1"},
+		},
+		Spec: v1.MiddlewareSpec{
+			Configurations: []v1.Configuration{
+				{Name: "cfg-mutator"},
+				{Name: "cfg-reader"},
+			},
+		},
+	}
+
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mcFirst, mcSecond).Build()
+	rendered, err := GetTemplateParsedMiddlewareConfigurations(t.Context(), cli, consts.HandleActionPublish, mid)
+	if err != nil {
+		t.Fatalf("GetTemplateParsedMiddlewareConfigurations() error = %v", err)
+	}
+	if len(rendered) != 2 {
+		t.Fatalf("rendered count = %d, want 2", len(rendered))
+	}
+	if strings.TrimSpace(rendered[1].Spec.Template) != "namespace: original-ns" {
+		t.Fatalf("second configuration observed mutated Globe.Namespace: %q", rendered[1].Spec.Template)
 	}
 }

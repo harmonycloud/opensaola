@@ -16,11 +16,8 @@ limitations under the License.
 
 package tools
 
+import "slices"
+
 func IsExistInStringSlice(slice []string, target string) bool {
-	for _, s := range slice {
-		if s == target {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(slice, target)
 }

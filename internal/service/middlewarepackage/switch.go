@@ -17,6 +17,7 @@ limitations under the License.
 package middlewarepackage
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -50,11 +51,9 @@ func lockPackageComponent(component string) func() {
 }
 
 func packageComponent(s *corev1.Secret) string {
-	if component := s.Labels[v1.LabelComponent]; component != "" {
-		return component
-	}
-	return s.Name
+	return cmp.Or(s.Labels[v1.LabelComponent], s.Name)
 }
+
 func hasPackageRequest(s *corev1.Secret) bool {
 	_, install := s.Annotations[v1.LabelInstall]
 	_, uninstall := s.Annotations[v1.LabelUnInstall]
@@ -65,19 +64,15 @@ func hasPackageRequest(s *corev1.Secret) bool {
 // for both ends of the switch so a replaced archive cannot be enabled/retired.
 func patchSwitchSecret(ctx context.Context, cli client.Client, name string, uid types.UID, mutate func(*corev1.Secret)) error {
 	s := new(corev1.Secret)
-	if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Namespace: packages.DataNamespace, Name: name}, s); err != nil {
+	if err := apply.ManagedResourceReader(cli).Get(ctx, client.ObjectKey{Namespace: packages.DataNamespace, Name: name}, s); err != nil {
 		return err
 	}
 	if s.UID != uid {
 		return fmt.Errorf("package Secret %s was replaced during activation", name)
 	}
 	before := s.DeepCopy()
-	if s.Labels == nil {
-		s.Labels = map[string]string{}
-	}
-	if s.Annotations == nil {
-		s.Annotations = map[string]string{}
-	}
+	s.Labels = writableMetadata(s.Labels)
+	s.Annotations = writableMetadata(s.Annotations)
 	mutate(s)
 	if reflect.DeepEqual(before.Labels, s.Labels) && reflect.DeepEqual(before.Annotations, s.Annotations) && reflect.DeepEqual(before.Finalizers, s.Finalizers) {
 		return nil
@@ -86,7 +81,7 @@ func patchSwitchSecret(ctx context.Context, cli client.Client, name string, uid 
 }
 
 func activeSources(ctx context.Context, cli client.Client, target *corev1.Secret) ([]switchSource, error) {
-	reader := apply.NewManagedResourceWriter(cli).Reader
+	reader := apply.ManagedResourceReader(cli)
 	var enabled corev1.SecretList
 	err := reader.List(ctx, &enabled, client.InNamespace(packages.DataNamespace),
 		client.MatchingLabelsSelector{Selector: consts.OpenSaolaProjectSelector(v1.LabelProject)},
@@ -165,13 +160,13 @@ func advanceSwitch(ctx context.Context, cli client.Client, target, record *corev
 		if err := undoSwitch(ctx, cli, target, record, j); err != nil {
 			return err
 		}
-		if !j.Terminal {
-			if j.Failure != "" {
-				return errors.New(j.Failure)
-			}
-			return fmt.Errorf("interrupted package switch rolled back; retry activation of %s", target.Name)
+		if j.Terminal {
+			return nil
 		}
-		return nil
+		if j.Failure != "" {
+			return errors.New(j.Failure)
+		}
+		return fmt.Errorf("interrupted package switch rolled back; retry activation of %s", target.Name)
 	case "committed":
 		return finishSwitch(ctx, cli, target, record, j)
 	default:
@@ -181,26 +176,27 @@ func advanceSwitch(ctx context.Context, cli client.Client, target, record *corev
 
 func startSwitch(ctx context.Context, cli client.Client, target, record *corev1.Secret, j *switchJournal) error {
 	mp := new(v1.MiddlewarePackage)
-	if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Name: target.Name}, mp); err != nil {
+	if err := apply.ManagedResourceReader(cli).Get(ctx, client.ObjectKey{Name: target.Name}, mp); err != nil {
 		return err
 	}
+	fail := func(cause error) error { return failSwitch(ctx, cli, target, record, j, cause) }
 	if packageReleaseDigest(target) != j.Digest {
-		return failSwitch(ctx, cli, target, record, j, fmt.Errorf("package archive changed before activation"))
+		return fail(fmt.Errorf("package archive changed before activation"))
 	}
 	pkg, err := packages.Get(ctx, cli, target.Name)
 	if err != nil {
-		return failSwitch(ctx, cli, target, record, j, err)
+		return fail(err)
 	}
 	j.Sources, err = activeSources(ctx, cli, target)
 	if err != nil {
-		return failSwitch(ctx, cli, target, record, j, err)
+		return fail(err)
 	}
 	token := string(record.UID)
 	writes, err := prepareDefinitions(ctx, cli, mp, pkg, j, token)
 	if err != nil {
 		// No writes have happened; discard the partial preflight plan.
 		j.Changes = nil
-		return failSwitch(ctx, cli, target, record, j, err)
+		return fail(err)
 	}
 	// Older installed archives may predate the package finalizer. Pin them
 	// before handover so their owners cannot be garbage collected mid-switch.
@@ -208,7 +204,7 @@ func startSwitch(ctx context.Context, cli client.Client, target, record *corev1.
 		err := patchSwitchSecret(ctx, cli, src.Name, src.SecretUID, func(s *corev1.Secret) { controllerutil.AddFinalizer(s, v1.FinalizerPackageSecret) })
 		if err != nil {
 			j.Changes = nil
-			return failSwitch(ctx, cli, target, record, j, err)
+			return fail(err)
 		}
 	}
 	j.Phase = "prepared"
@@ -218,32 +214,32 @@ func startSwitch(ctx context.Context, cli client.Client, target, record *corev1.
 	for i, next := range writes {
 		step := j.Changes[i]
 		if err := writeDefinition(ctx, cli, next, step.Before == nil, false); err != nil {
-			return failSwitch(ctx, cli, target, record, j, fmt.Errorf("publish %s %s: %w", step.Key.Kind, step.Key.Name, err))
+			return fail(fmt.Errorf("publish %s %s: %w", step.Key.Kind, step.Key.Name, err))
 		}
 	}
 	for i, step := range j.Changes {
 		live, err := readDefinition(ctx, cli, step.Key)
 		if err != nil {
-			return failSwitch(ctx, cli, target, record, j, err)
+			return fail(err)
 		}
 		if live == nil {
-			return failSwitch(ctx, cli, target, record, j, fmt.Errorf("published %s %s is missing", step.Key.Kind, step.Key.Name))
+			return fail(fmt.Errorf("published %s %s is missing", step.Key.Kind, step.Key.Name))
 		}
 		hash, err := definitionHash(live)
 		if err != nil {
-			return failSwitch(ctx, cli, target, record, j, err)
+			return fail(err)
 		}
 		if live.GetUID() != writes[i].GetUID() || hash != step.Expected {
-			return failSwitch(ctx, cli, target, record, j, fmt.Errorf("package definition %s %s did not converge", step.Key.Kind, step.Key.Name))
+			return fail(fmt.Errorf("package definition %s %s did not converge", step.Key.Kind, step.Key.Name))
 		}
 	}
 	current := new(corev1.Secret)
-	if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKeyFromObject(target), current); err != nil {
-		return failSwitch(ctx, cli, target, record, j, err)
+	if err := apply.ManagedResourceReader(cli).Get(ctx, client.ObjectKeyFromObject(target), current); err != nil {
+		return fail(err)
 	}
 	_, requested := current.Annotations[v1.LabelInstall]
 	if current.UID != j.TargetUID || current.DeletionTimestamp != nil || !requested || packageReleaseDigest(current) != j.Digest {
-		return failSwitch(ctx, cli, target, record, j, fmt.Errorf("package activation request changed before commit"))
+		return fail(fmt.Errorf("package activation request changed before commit"))
 	}
 	j.Phase = "committed"
 	if err := saveSwitchJournal(ctx, cli, record, j); err != nil {
@@ -267,24 +263,26 @@ func failSwitch(ctx context.Context, cli client.Client, target, record *corev1.S
 	}
 	return nil
 }
+
 func undoSwitch(ctx context.Context, cli client.Client, target, record *corev1.Secret, j *switchJournal) error {
 	if err := rollbackDefinitions(ctx, cli, j, string(record.UID)); err != nil {
 		return err
 	}
 	if j.Terminal {
-		err := recordInstallError(ctx, cli, target, j.Digest, j.Failure)
-		if err != nil {
+		if err := recordInstallError(ctx, cli, target, j.Digest, j.Failure); err != nil {
 			return err
 		}
 	}
+	return completeSwitch(ctx, cli, target, record)
+}
+
+// Both a committed switch and an ordinary rollback clear the pending marker
+// only after journal deletion. Uninstall has its own finalization sequence.
+func completeSwitch(ctx context.Context, cli client.Client, target, record *corev1.Secret) error {
 	if err := deleteSwitchJournal(ctx, cli, record); err != nil {
 		return err
 	}
-	if err := clearPendingSwitch(ctx, cli, target); err != nil {
-		return err
-	}
-
-	return nil
+	return clearPendingSwitch(ctx, cli, target)
 }
 
 func finishSwitch(ctx context.Context, cli client.Client, target, record *corev1.Secret, j *switchJournal) error {
@@ -316,10 +314,7 @@ func finishSwitch(ctx context.Context, cli client.Client, target, record *corev1
 	if err != nil {
 		return err
 	}
-	if err := deleteSwitchJournal(ctx, cli, record); err != nil {
-		return err
-	}
-	return clearPendingSwitch(ctx, cli, target)
+	return completeSwitch(ctx, cli, target, record)
 }
 
 func settleBeforeUninstall(ctx context.Context, cli client.Client, target *corev1.Secret) error {

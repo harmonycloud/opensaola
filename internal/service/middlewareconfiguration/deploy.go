@@ -19,7 +19,9 @@ package middlewareconfiguration
 import (
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 
 	"k8s.io/apimachinery/pkg/types"
 
@@ -27,8 +29,6 @@ import (
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/client-go/util/retry"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
@@ -71,59 +71,42 @@ func handleRenderedConfiguration(ctx context.Context, cli client.Client, owner m
 		return nil, nil
 	}
 
-	var (
-		resourceIsNamespaced bool
-		resourceScopeKnown   bool
-	)
-	mapping, nsErr := cli.RESTMapper().RESTMapping(obj.GroupVersionKind().GroupKind(), obj.GroupVersionKind().Version)
+	gvk := obj.GroupVersionKind()
+	mapping, nsErr := cli.RESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version)
 	namespaced := nsErr == nil && mapping.Scope.Name() == meta.RESTScopeNameNamespace
 	if nsErr != nil {
-		if meta.IsNoMatchError(nsErr) || k8s.IsCRDNotInstalled(nsErr) {
-			log.FromContext(ctx).Info("CRD not installed in cluster, skipping namespace/owner-ref setup",
-				"kind", obj.GetKind(),
-				"apiVersion", obj.GetAPIVersion(),
-			)
-		} else {
+		if !configurationVersionUnavailable(nsErr) {
 			return nil, fmt.Errorf("failed to check if resource is namespaced: %w", nsErr)
 		}
-	} else {
-		resourceScopeKnown = true
-		resourceIsNamespaced = namespaced
-		if resourceIsNamespaced && obj.GetNamespace() == "" {
-			obj.SetNamespace(owner.GetNamespace())
-		}
+		log.FromContext(ctx).Info("CRD not installed in cluster, skipping namespace/owner-ref setup",
+			"kind", obj.GetKind(), "apiVersion", obj.GetAPIVersion())
+	} else if namespaced && obj.GetNamespace() == "" {
+		obj.SetNamespace(owner.GetNamespace())
 	}
 
-	tempLabels := make(map[string]string)
-	for k, v := range owner.GetLabels() {
-		tempLabels[k] = v
-	}
-	for k, v := range m.GetLabels() {
-		tempLabels[k] = v
-	}
-	for k, v := range obj.GetLabels() {
-		tempLabels[k] = v
-	}
-	tempLabels[v1.LabelApp] = owner.GetName()
-	obj.SetLabels(tempLabels)
+	labels := make(map[string]string)
+	maps.Copy(labels, owner.GetLabels())
+	maps.Copy(labels, m.GetLabels())
+	maps.Copy(labels, obj.GetLabels())
+	labels[v1.LabelApp] = owner.GetName()
+	obj.SetLabels(labels)
 
-	tempAnnotations := obj.GetAnnotations()
-	if tempAnnotations == nil {
-		tempAnnotations = make(map[string]string)
+	annotations := obj.GetAnnotations()
+	if annotations == nil {
+		annotations = make(map[string]string)
 	}
-	tempAnnotations[v1.LabelConfigurations] = m.Name
-	obj.SetAnnotations(tempAnnotations)
+	annotations[v1.LabelConfigurations] = m.Name
 
 	// Describe the intended lifecycle; the writer checks the exact live object
 	// before publishing it. A prior cleanup marker is not a prerequisite for
 	// adopting a proven legacy Configuration resource.
-	if resourceScopeKnown {
-		tempAnnotations[v1.AnnotationConfigurationOwnerUID] = string(owner.GetUID())
+	if nsErr == nil {
+		annotations[v1.AnnotationConfigurationOwnerUID] = string(owner.GetUID())
 		if m.GetUID() != "" {
-			tempAnnotations[v1.AnnotationConfigurationUID] = string(m.GetUID())
+			annotations[v1.AnnotationConfigurationUID] = string(m.GetUID())
 		}
-		obj.SetAnnotations(tempAnnotations)
 	}
+	obj.SetAnnotations(annotations)
 
 	switch act {
 	case consts.HandleActionPublish, consts.HandleActionUpdate:
@@ -131,7 +114,7 @@ func handleRenderedConfiguration(ctx context.Context, cli client.Client, owner m
 		if policyErr != nil {
 			return nil, policyErr
 		}
-		sameNamespace := resourceIsNamespaced && obj.GetNamespace() == owner.GetNamespace()
+		sameNamespace := namespaced && obj.GetNamespace() == owner.GetNamespace()
 		requireController := sameNamespace && configurationRequiresControllerReference(m, obj, disablePolicy)
 		if requireController {
 			if err := ctrl.SetControllerReference(owner, obj, cli.Scheme()); err != nil {
@@ -144,9 +127,9 @@ func handleRenderedConfiguration(ctx context.Context, cli client.Client, owner m
 
 		entry := v1.RenderedConfigurationResource{
 			ConfigurationName: m.Name, ConfigurationUID: m.GetUID(),
-			Group: obj.GroupVersionKind().Group, Version: obj.GroupVersionKind().Version, Kind: obj.GetKind(),
+			Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind,
 			Namespace: obj.GetNamespace(), Name: obj.GetName(), OwnerUID: owner.GetUID(),
-			Namespaced: resourceIsNamespaced, DisablePolicy: disablePolicy, ControllerReferenceRequired: &requireController,
+			Namespaced: namespaced, DisablePolicy: disablePolicy, ControllerReferenceRequired: &requireController,
 		}
 		writer := apply.NewManagedResourceWriter(cli)
 		if seen != nil {
@@ -163,9 +146,8 @@ func handleRenderedConfiguration(ctx context.Context, cli client.Client, owner m
 		}
 
 		checkpointed := seen != nil && *pendingConfigurationWrite(ownerObj) != nil
-		live := &unstructured.Unstructured{}
-		live.SetGroupVersionKind(obj.GroupVersionKind())
-		if err := writer.Reader.Get(ctx, client.ObjectKeyFromObject(obj), live); err != nil {
+		live, err := readConfigurationTarget(ctx, writer.Reader, client.ObjectKeyFromObject(obj), obj.GroupVersionKind())
+		if err != nil {
 			return nil, fmt.Errorf("get applied configuration resource: %w", err)
 		}
 		if writtenUID == "" || live.GetUID() != writtenUID {
@@ -173,24 +155,20 @@ func handleRenderedConfiguration(ctx context.Context, cli client.Client, owner m
 		}
 		// Cleanup authority is established only by the successfully published
 		// live identity, never by an adoption decision made before the write.
-		if !hasConfigurationLifecycleMarkers(owner, live, m.Name, m.GetUID()) {
-			if checkpointed {
-				if err := finishConfigurationWrite(ctx, cli, ownerObj, nil); err != nil {
-					return nil, err
-				}
+		var confirmed *v1.RenderedConfigurationResource
+		if hasConfigurationLifecycleMarkers(owner, live, m.Name, m.GetUID()) {
+			if err := syncConfigurationOwnerReference(ctx, cli, ownerObj, live, entry); err != nil {
+				return nil, err
 			}
-			return &renderedConfigurationApplyResult{identity: entry}, nil
+			entry.ResourceUID = live.GetUID()
+			confirmed = &entry
 		}
-		if err := syncConfigurationOwnerReference(ctx, cli, ownerObj, live, entry); err != nil {
-			return nil, err
-		}
-		entry.ResourceUID = live.GetUID()
 		if checkpointed {
-			if err := finishConfigurationWrite(ctx, cli, ownerObj, &entry); err != nil {
+			if err := finishConfigurationWrite(ctx, cli, ownerObj, confirmed); err != nil {
 				return nil, err
 			}
 		}
-		return &renderedConfigurationApplyResult{identity: entry, inventory: &entry}, nil
+		return &renderedConfigurationApplyResult{identity: entry, inventory: confirmed}, nil
 
 	case consts.HandleActionDelete:
 		old, err := k8s.GetCustomResource(ctx, cli, obj.GetName(), obj.GetNamespace(), obj.GroupVersionKind())
@@ -257,53 +235,7 @@ func confirmedConfigurationTarget(owner client.Object, live *unstructured.Unstru
 		return false
 	}
 	entry.ResourceUID = live.GetUID()
-	for i := range *records {
-		if reflect.DeepEqual((*records)[i], entry) {
-			return true
-		}
-	}
-	return false
-}
-
-// UpdateStatus updates the MiddlewareConfiguration status
-func UpdateStatus(ctx context.Context, cli client.Client, m *v1.MiddlewareConfiguration) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		// Get the CR
-		m.Status.ObservedGeneration = m.Generation
-		now, err := k8s.GetMiddlewareConfiguration(ctx, cli, m.Name)
-		if err != nil {
-			return fmt.Errorf("get middleware configuration error: %w", err)
-		}
-
-		log.FromContext(ctx).V(1).Info("updating MiddlewareConfiguration status", "version", now.ResourceVersion)
-		now.Status = m.Status
-
-		// Retry updating the CR
-		err = cli.Status().Update(ctx, now)
-		if err != nil {
-			return fmt.Errorf("update middleware configuration status error: %w", err)
-		}
-		return nil
+	return slices.ContainsFunc(*records, func(record v1.RenderedConfigurationResource) bool {
+		return reflect.DeepEqual(record, entry)
 	})
-}
-
-// Deploy deploys a MiddlewareConfiguration
-func Deploy(ctx context.Context, cli client.Client, component, pkgverison, pkgname string, dryrun bool, m *v1.MiddlewareConfiguration, owner metav1.Object) error {
-	lbs := make(labels.Set)
-	lbs[v1.LabelComponent] = component
-	lbs[v1.LabelPackageVersion] = pkgverison
-	lbs[v1.LabelPackageName] = pkgname
-	m.Labels = lbs
-
-	if owner != nil {
-		// Create MiddlewareConfiguration
-		err := ctrl.SetControllerReference(owner, m, cli.Scheme())
-		if err != nil {
-			return err
-		}
-	}
-	if !dryrun {
-		return k8s.CreateMiddlewareConfiguration(ctx, cli, m)
-	}
-	return nil
 }

@@ -388,3 +388,61 @@ func TestHandleResource_DoesNotMutateCallerInput(t *testing.T) {
 		t.Fatalf("expected TemplateParseWithBaseline=True synced back to caller Status, got %#v", cond)
 	}
 }
+
+func TestRenderMiddlewareBaselinePreActions(t *testing.T) {
+	middlewarebaseline.BaselineCache.Clear()
+	t.Cleanup(middlewarebaseline.BaselineCache.Clear)
+	scheme := runtime.NewScheme()
+	if err := v1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	labels := map[string]string{v1.LabelPackageName: "preactions"}
+	base := &v1.MiddlewareBaseline{ObjectMeta: metav1.ObjectMeta{Name: "base", Labels: labels}}
+	base.Spec.PreActions = []v1.PreAction{
+		{Name: "prepare", Fixed: true},
+		{Name: "configure", Parameters: runtime.RawExtension{Raw: []byte(`{"name":"{{ .Globe.Name }}"}`)}},
+	}
+	mid := &v1.Middleware{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "test", Labels: labels}}
+	mid.Spec.Baseline = base.Name
+	base.Spec.Parameters.Raw = []byte(`{"enabled":true}`)
+	mid.Spec.Parameters.Raw = []byte(`{}`)
+	mid.Spec.PreActions = []v1.PreAction{
+		{Name: "extra"}, {Name: "configure", Exposed: true, Parameters: runtime.RawExtension{Raw: []byte(`{}`)}}, {Name: "prepare", Exposed: true},
+	}
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(base).Build()
+	if err := renderMiddlewareWithBaseline(t.Context(), cli, mid); err != nil {
+		t.Fatal(err)
+	}
+	got := mid.Spec.PreActions
+	if len(got) != 2 || got[0].Name != "prepare" || !got[0].Fixed || got[0].Exposed ||
+		got[1].Name != "configure" || !got[1].Exposed || string(got[1].Parameters.Raw) != `{"name":"demo"}` {
+		t.Fatalf("expected baseline order with only the editable action overridden, got %+v", got)
+	}
+}
+
+func TestRenderMiddlewareDuplicatePreActions(t *testing.T) {
+	middlewarebaseline.BaselineCache.Clear()
+	t.Cleanup(middlewarebaseline.BaselineCache.Clear)
+	scheme := runtime.NewScheme()
+	if err := v1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	labels := map[string]string{v1.LabelPackageName: "duplicate-actions"}
+	base := &v1.MiddlewareBaseline{ObjectMeta: metav1.ObjectMeta{Name: "base", Labels: labels}}
+	base.Spec.PreActions = []v1.PreAction{{Name: "configure"}, {Name: "configure", Fixed: true}}
+	mid := &v1.Middleware{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "test", Labels: labels}}
+	mid.Spec.Baseline = base.Name
+	mid.Spec.Parameters.Raw = []byte("{}")
+	mid.Spec.PreActions = []v1.PreAction{
+		{Name: "configure", Exposed: true, Parameters: runtime.RawExtension{Raw: []byte(`{"port":6379}`)}},
+		{Name: "configure", Parameters: runtime.RawExtension{Raw: []byte(`{"port":6380}`)}},
+	}
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(base).Build()
+	if err := renderMiddlewareWithBaseline(t.Context(), cli, mid); err != nil {
+		t.Fatal(err)
+	}
+	got := mid.Spec.PreActions
+	if len(got) != 2 || !got[0].Exposed || string(got[0].Parameters.Raw) != `{"port":6379}` || !got[1].Fixed || got[1].Exposed {
+		t.Fatalf("expected first override and fixed action in baseline order, got %+v", got)
+	}
+}

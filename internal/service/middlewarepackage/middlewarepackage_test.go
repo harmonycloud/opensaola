@@ -791,3 +791,42 @@ func TestHandleSecretInvalidatesPackageCacheOnCleanup(t *testing.T) {
 		assertEvicted(t, stripped)
 	})
 }
+
+func TestRequestedUninstallReportsUsersInOrder(t *testing.T) {
+	const name = "requested-uninstall"
+	t.Cleanup(func() { packages.InvalidatePackageCache(name) })
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: packages.DataNamespace,
+			Labels:      map[string]string{v1.LabelEnabled: "true"},
+			Annotations: map[string]string{v1.LabelUnInstall: "true", "keep": "value"},
+			Finalizers:  []string{v1.FinalizerPackageSecret},
+		},
+		Data: map[string][]byte{packages.Release: buildPackageRelease(t, "redis-1.0", map[string]string{
+			"metadata.yaml": "name: redis\nversion: '1.0'\n",
+		})},
+	}
+	labels := map[string]string{v1.LabelPackageName: name}
+	mid := &v1.Middleware{ObjectMeta: metav1.ObjectMeta{Name: "cache", Namespace: "prod", Labels: labels}}
+	mid.Spec.Baseline, mid.Status.State = "cluster", "Ready"
+	op := &v1.MiddlewareOperator{ObjectMeta: metav1.ObjectMeta{Name: "operator", Namespace: "app", Labels: labels}}
+	op.Status.State = "Running"
+	cli := newMiddlewarePackageTestClient(t, secret, op, mid)
+	if err := HandleSecret(t.Context(), cli, secret, consts.HandleActionUpdate); err != nil {
+		t.Fatal(err)
+	}
+	got := new(corev1.Secret)
+	if err := cli.Get(t.Context(), client.ObjectKeyFromObject(secret), got); err != nil {
+		t.Fatal(err)
+	}
+	if _, pending := got.Annotations[v1.LabelUnInstall]; pending {
+		t.Fatal("blocked uninstall request was not consumed")
+	}
+	if got.Labels[v1.LabelEnabled] != "true" || got.Annotations["keep"] != "value" || !controllerutil.ContainsFinalizer(got, v1.FinalizerPackageSecret) {
+		t.Fatalf("blocked uninstall changed package state: %+v", got.ObjectMeta)
+	}
+	const users = "middleware prod/cache(baseline=cluster,state=Ready) middlewareoperator app/operator(state=Running)"
+	if msg := got.Annotations[v1.AnnotationUninstallError]; !strings.HasSuffix(msg, users) {
+		t.Fatalf("unexpected uninstall error: %q", msg)
+	}
+}

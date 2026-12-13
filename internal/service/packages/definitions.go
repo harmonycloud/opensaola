@@ -169,27 +169,17 @@ func GetMiddlewareActionBaselines(ctx context.Context, cli client.Client, packag
 }
 
 func GetMiddlewareBaseline(ctx context.Context, cli client.Client, name, packageName string) (*v1.MiddlewareBaseline, error) {
-	items, err := GetMiddlewareBaselines(ctx, cli, packageName)
-	if err != nil {
-		return nil, err
+	item, err := FindByName(ctx, cli, packageName, name, GetMiddlewareBaselines)
+	if err == nil && item == nil {
+		return nil, apierrors.NewNotFound(k8s.MiddlewareBaselineGroupResource(), name)
 	}
-	for _, item := range items {
-		if item.Name == name {
-			return item, nil
-		}
-	}
-	return nil, apierrors.NewNotFound(k8s.MiddlewareBaselineGroupResource(), name)
+	return item, err
 }
 
 func GetMiddlewareOperatorBaseline(ctx context.Context, cli client.Client, name, packageName string) (*v1.MiddlewareOperatorBaseline, error) {
-	items, err := GetMiddlewareOperatorBaselines(ctx, cli, packageName)
-	if err != nil {
-		return nil, err
+	item, err := FindByName(ctx, cli, packageName, name, GetMiddlewareOperatorBaselines)
+	if err == nil && item == nil {
+		return nil, apierrors.NewNotFound(k8s.MiddlewareOperatorBaselineGroupResource(), name)
 	}
-	for _, item := range items {
-		if item.Name == name {
-			return item, nil
-		}
-	}
-	return nil, apierrors.NewNotFound(k8s.MiddlewareOperatorBaselineGroupResource(), name)
+	return item, err
 }

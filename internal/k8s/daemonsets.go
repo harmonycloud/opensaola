@@ -17,24 +17,9 @@ limitations under the License.
 package k8s
 
 import (
-	"context"
-
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
-
-func GetDaemonSets(ctx context.Context, kubeClient client.Client, namespace string, labels client.MatchingLabels) (*appsv1.DaemonSetList, error) {
-	daemonSets := &appsv1.DaemonSetList{}
-	err := kubeClient.List(ctx, daemonSets, client.InNamespace(namespace), labels)
-	return daemonSets, err
-}
-
-func GetDaemonSet(ctx context.Context, kubeClient client.Client, name, namespace string) (*appsv1.DaemonSet, error) {
-	daemonSet := &appsv1.DaemonSet{}
-	err := kubeClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, daemonSet)
-	return daemonSet, err
-}
 
 // DeriveDaemonSetPhase derives OpenSaola's lifecycle phase from the complete
 // DaemonSet object. DaemonSet has no native phase field, so readiness is based

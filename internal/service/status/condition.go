@@ -20,28 +20,10 @@ import (
 	"context"
 	"strings"
 
-	middlewarecnv1 "github.com/harmonycloud/opensaola/api/v1"
+	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
-
-// // ConditionInit initializes Conditions
-// func ConditionInit(ctx context.Context, c *[]metav1.Condition, og int64, size int) error {
-// 	// Initialize middlewareConfiguration.Status.Conditions
-// 	if *c == nil {
-// 		*c = make([]metav1.Condition, size)
-// 		for i := 0; i < size; i++ {
-// 			(*c)[i].Status = metav1.ConditionUnknown
-// 			(*c)[i].Type = middlewarecnv1.CondTypeUnknown
-// 			(*c)[i].LastTransitionTime = metav1.Now()
-// 			(*c)[i].ObservedGeneration = og
-// 			(*c)[i].Reason = middlewarecnv1.CondReasonIniting
-// 			(*c)[i].Message = "Initializing"
-// 		}
-// 		return nil
-// 	}
-// 	return errors.New("conditions is not nil")
-// }
 
 type Condition struct {
 	*metav1.Condition
@@ -51,7 +33,7 @@ type Condition struct {
 // controller upgrade and the migration failure reported by the current writer.
 func FieldTopologyRetry(c metav1.Condition, generation int64) bool {
 	if c.Status != metav1.ConditionFalse || c.ObservedGeneration != generation ||
-		(c.Type != middlewarecnv1.CondTypeBuildExtraResource && c.Type != middlewarecnv1.CondTypeApplyCluster) {
+		(c.Type != v1.CondTypeBuildExtraResource && c.Type != v1.CondTypeApplyCluster) {
 		return false
 	}
 	return topologyFailureMessage(c.Message)
@@ -73,6 +55,23 @@ func topologyFailureMessage(message string) bool {
 	return false
 }
 
+// Unknown condition types retain their previous reason. Step receipts
+// have separate rules in Failed and SuccessWithMsg.
+var conditionReasons = map[string]struct{ success, failed string }{
+	v1.CondTypeChecked:                   {v1.CondReasonCheckedSuccess, v1.CondReasonCheckedFailed},
+	v1.CondTypeBuildExtraResource:        {v1.CondReasonBuildExtraResourceSuccess, v1.CondReasonBuildExtraResourceFailed},
+	v1.CondTypeApplyRBAC:                 {v1.CondReasonApplyRBACSuccess, v1.CondReasonApplyRBACFailed},
+	v1.CondTypeApplyOperator:             {v1.CondReasonApplyOperatorSuccess, v1.CondReasonApplyOperatorFailed},
+	v1.CondTypeApplyCluster:              {v1.CondReasonApplyClusterSuccess, v1.CondReasonApplyClusterFailed},
+	v1.CondTypeMapCueFields:              {v1.CondReasonMapCueFieldsSuccess, v1.CondReasonMapCueFieldsFailed},
+	v1.CondTypeExecuteAction:             {v1.CondReasonExecuteActionSuccess, v1.CondReasonExecuteActionFailed},
+	v1.CondTypeExecuteCue:                {v1.CondReasonExecuteCueSuccess, v1.CondReasonExecuteCueFailed},
+	v1.CondTypeExecuteCmd:                {v1.CondReasonExecuteCmdSuccess, v1.CondReasonExecuteCmdFailed},
+	v1.CondTypeRunning:                   {v1.CondReasonRunningSuccess, v1.CondReasonRunningFailed},
+	v1.CondTypeUpdating:                  {v1.CondReasonUpdatingSuccess, v1.CondReasonUpdatingFailed},
+	v1.CondTypeTemplateParseWithBaseline: {v1.CondReasonTemplateParseWithBaselineSuccess, v1.CondReasonTemplateParseWithBaselineFailed},
+}
+
 // Failed marks the condition as failed
 func (c *Condition) Failed(ctx context.Context, message string, og int64) {
 	// A temporary API error during recovery must not send a same-generation
@@ -85,35 +84,10 @@ func (c *Condition) Failed(ctx context.Context, message string, og int64) {
 	c.ObservedGeneration = og
 	c.Message = message
 
-	switch c.Type {
-	case middlewarecnv1.CondTypeChecked:
-		c.Reason = middlewarecnv1.CondReasonCheckedFailed
-	case middlewarecnv1.CondTypeBuildExtraResource:
-		c.Reason = middlewarecnv1.CondReasonBuildExtraResourceFailed
-	case middlewarecnv1.CondTypeApplyRBAC:
-		c.Reason = middlewarecnv1.CondReasonApplyRBACFailed
-	case middlewarecnv1.CondTypeApplyOperator:
-		c.Reason = middlewarecnv1.CondReasonApplyOperatorFailed
-	case middlewarecnv1.CondTypeApplyCluster:
-		c.Reason = middlewarecnv1.CondReasonApplyClusterFailed
-	case middlewarecnv1.CondTypeMapCueFields:
-		c.Reason = middlewarecnv1.CondReasonMapCueFieldsFailed
-	case middlewarecnv1.CondTypeExecuteAction:
-		c.Reason = middlewarecnv1.CondReasonExecuteActionFailed
-	case middlewarecnv1.CondTypeExecuteCue:
-		c.Reason = middlewarecnv1.CondReasonExecuteCueFailed
-	case middlewarecnv1.CondTypeExecuteCmd:
-		c.Reason = middlewarecnv1.CondReasonExecuteCmdFailed
-	case middlewarecnv1.CondTypeRunning:
-		c.Reason = middlewarecnv1.CondReasonRunningFailed
-	case middlewarecnv1.CondTypeUpdating:
-		c.Reason = middlewarecnv1.CondReasonUpdatingFailed
-	case middlewarecnv1.CondTypeTemplateParseWithBaseline:
-		c.Reason = middlewarecnv1.CondReasonTemplateParseWithBaselineFailed
-	}
-
-	if strings.HasPrefix(c.Type, "STEP-") {
-		c.Reason = middlewarecnv1.CondReasonExecuteActionFailed
+	if reasons, ok := conditionReasons[c.Type]; ok {
+		c.Reason = reasons.failed
+	} else if strings.HasPrefix(c.Type, "STEP-") {
+		c.Reason = v1.CondReasonExecuteActionFailed
 	}
 }
 
@@ -123,31 +97,8 @@ func (c *Condition) Success(ctx context.Context, og int64) {
 	c.LastTransitionTime = metav1.Now()
 	c.ObservedGeneration = og
 	c.Message = "Succeeded"
-	switch c.Type {
-	case middlewarecnv1.CondTypeChecked:
-		c.Reason = middlewarecnv1.CondReasonCheckedSuccess
-	case middlewarecnv1.CondTypeBuildExtraResource:
-		c.Reason = middlewarecnv1.CondReasonBuildExtraResourceSuccess
-	case middlewarecnv1.CondTypeApplyRBAC:
-		c.Reason = middlewarecnv1.CondReasonApplyRBACSuccess
-	case middlewarecnv1.CondTypeApplyOperator:
-		c.Reason = middlewarecnv1.CondReasonApplyOperatorSuccess
-	case middlewarecnv1.CondTypeApplyCluster:
-		c.Reason = middlewarecnv1.CondReasonApplyClusterSuccess
-	case middlewarecnv1.CondTypeMapCueFields:
-		c.Reason = middlewarecnv1.CondReasonMapCueFieldsSuccess
-	case middlewarecnv1.CondTypeExecuteAction:
-		c.Reason = middlewarecnv1.CondReasonExecuteActionSuccess
-	case middlewarecnv1.CondTypeExecuteCue:
-		c.Reason = middlewarecnv1.CondReasonExecuteCueSuccess
-	case middlewarecnv1.CondTypeExecuteCmd:
-		c.Reason = middlewarecnv1.CondReasonExecuteCmdSuccess
-	case middlewarecnv1.CondTypeRunning:
-		c.Reason = middlewarecnv1.CondReasonRunningSuccess
-	case middlewarecnv1.CondTypeUpdating:
-		c.Reason = middlewarecnv1.CondReasonUpdatingSuccess
-	case middlewarecnv1.CondTypeTemplateParseWithBaseline:
-		c.Reason = middlewarecnv1.CondReasonTemplateParseWithBaselineSuccess
+	if reasons, ok := conditionReasons[c.Type]; ok {
+		c.Reason = reasons.success
 	}
 }
 
@@ -158,14 +109,14 @@ func (c *Condition) SuccessWithMsg(ctx context.Context, msg string, og int64) {
 	c.ObservedGeneration = og
 	c.Message = msg
 	switch c.Type {
-	case middlewarecnv1.CondTypeExecuteCmd:
-		c.Reason = middlewarecnv1.CondReasonExecuteCmdSuccess
-	case middlewarecnv1.CondTypeExecuteCue:
-		c.Reason = middlewarecnv1.CondReasonExecuteCueSuccess
+	case v1.CondTypeExecuteCmd:
+		c.Reason = v1.CondReasonExecuteCmdSuccess
+	case v1.CondTypeExecuteCue:
+		c.Reason = v1.CondReasonExecuteCueSuccess
 	}
 
 	if strings.HasPrefix(c.Type, "STEP-") {
-		c.Reason = middlewarecnv1.CondReasonExecuteActionSuccess
+		c.Reason = v1.CondReasonExecuteActionSuccess
 	}
 }
 
@@ -185,7 +136,7 @@ func ConditionInit(ctx context.Context, typo string, og int64) metav1.Condition 
 		Status:             metav1.ConditionUnknown,
 		ObservedGeneration: og,
 		LastTransitionTime: metav1.Now(),
-		Reason:             middlewarecnv1.CondReasonIniting,
+		Reason:             v1.CondReasonIniting,
 		Message:            "Initializing",
 	}
 }

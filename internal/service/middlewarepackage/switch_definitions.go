@@ -18,7 +18,6 @@ package middlewarepackage
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,7 +68,7 @@ type switchChange struct {
 
 func readDefinition(ctx context.Context, cli client.Client, key definitionKey) (*unstructured.Unstructured, error) {
 	o := key.object()
-	err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Name: key.Name}, o)
+	err := apply.ManagedResourceReader(cli).Get(ctx, client.ObjectKey{Name: key.Name}, o)
 	if apierrors.IsNotFound(err) {
 		return nil, nil
 	}
@@ -86,31 +85,37 @@ func definitionHash(o *unstructured.Unstructured) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("encode %s %s for package verification: %w", o.GetKind(), o.GetName(), err)
 	}
-	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+	return digestHex(data), nil
 }
-func hasDeclaredMetadata(next, probe *unstructured.Unstructured) bool {
-	for k, v := range next.GetAnnotations() {
-		if observed, ok := probe.GetAnnotations()[k]; !ok || observed != v {
-			return false
-		}
-	}
-	for k, v := range next.GetLabels() {
-		if observed, ok := probe.GetLabels()[k]; !ok || observed != v {
-			return false
-		}
-	}
-	for _, f := range next.GetFinalizers() {
-		if !slices.Contains(probe.GetFinalizers(), f) {
-			return false
-		}
-	}
-	for _, owner := range next.GetOwnerReferences() {
-		if !slices.ContainsFunc(probe.GetOwnerReferences(), func(actual metav1.OwnerReference) bool { return reflect.DeepEqual(owner, actual) }) {
+
+func containsMetadata(actual, declared map[string]string) bool {
+	for k, v := range declared {
+		if got, ok := actual[k]; !ok || got != v {
 			return false
 		}
 	}
 	return true
 }
+
+func hasDeclaredMetadata(next, probe *unstructured.Unstructured) bool {
+	if !containsMetadata(probe.GetAnnotations(), next.GetAnnotations()) || !containsMetadata(probe.GetLabels(), next.GetLabels()) {
+		return false
+	}
+	finalizers := probe.GetFinalizers()
+	for _, f := range next.GetFinalizers() {
+		if !slices.Contains(finalizers, f) {
+			return false
+		}
+	}
+	owners := probe.GetOwnerReferences()
+	for _, owner := range next.GetOwnerReferences() {
+		if !slices.ContainsFunc(owners, func(actual metav1.OwnerReference) bool { return reflect.DeepEqual(owner, actual) }) {
+			return false
+		}
+	}
+	return true
+}
+
 func copySpec(to, from *unstructured.Unstructured) {
 	if spec, ok := from.Object["spec"]; ok {
 		to.Object["spec"] = spec
@@ -137,15 +142,7 @@ func declaredSpecMatches(wanted, actual any) bool {
 		return true
 	case []any:
 		got, ok := actual.([]any)
-		if !ok || len(value) != len(got) {
-			return false
-		}
-		for i, v := range value {
-			if !declaredSpecMatches(v, got[i]) {
-				return false
-			}
-		}
-		return true
+		return ok && slices.EqualFunc(value, got, declaredSpecMatches)
 	default:
 		return reflect.DeepEqual(wanted, actual)
 	}
@@ -157,23 +154,18 @@ func definitionOwnedBy(o *unstructured.Unstructured, name string, uid types.UID,
 }
 
 func desiredDefinition(def, live, old *unstructured.Unstructured, mp *v1.MiddlewarePackage, token string) *unstructured.Unstructured {
-	next := def.DeepCopy()
+	var next *unstructured.Unstructured
 	if live != nil {
 		next = live.DeepCopy()
 	} else {
+		next = def.DeepCopy()
 		next.SetLabels(nil)
 	}
 	copySpec(next, def)
-	labels := next.GetLabels()
-	if labels == nil {
-		labels = map[string]string{}
-	}
+	labels := writableMetadata(next.GetLabels())
 	labels[v1.LabelPackageName], labels[v1.LabelPackageVersion], labels[v1.LabelComponent] = mp.Name, mp.Spec.Version, mp.Spec.Name
 	next.SetLabels(labels)
-	annotations := next.GetAnnotations()
-	if annotations == nil {
-		annotations = map[string]string{}
-	}
+	annotations := writableMetadata(next.GetAnnotations())
 	if old != nil {
 		for key := range old.GetAnnotations() {
 			delete(annotations, key)
@@ -183,38 +175,34 @@ func desiredDefinition(def, live, old *unstructured.Unstructured, mp *v1.Middlew
 	annotations[switchWrite] = token
 	next.SetAnnotations(annotations)
 	finalizers := next.GetFinalizers()
+	wanted := def.GetFinalizers()
+	var oldOwners []metav1.OwnerReference
 	if old != nil {
-		finalizers = slices.DeleteFunc(finalizers, func(f string) bool {
-			return slices.Contains(old.GetFinalizers(), f) && !slices.Contains(def.GetFinalizers(), f)
-		})
+		prior := old.GetFinalizers()
+		finalizers = slices.DeleteFunc(finalizers, func(f string) bool { return slices.Contains(prior, f) && !slices.Contains(wanted, f) })
+		oldOwners = old.GetOwnerReferences()
 	}
-	for _, f := range def.GetFinalizers() {
+	for _, f := range wanted {
 		if !slices.Contains(finalizers, f) {
 			finalizers = append(finalizers, f)
 		}
 	}
 	next.SetFinalizers(finalizers)
-	owners := next.GetOwnerReferences()
-	kept := owners[:0]
-	for _, ref := range owners {
-		if ref.Controller != nil && *ref.Controller {
-			continue
-		}
-		if old != nil && slices.ContainsFunc(old.GetOwnerReferences(), func(prior metav1.OwnerReference) bool { return prior.UID == ref.UID }) {
-			continue
-		}
-		kept = append(kept, ref)
-	}
+	// Owner membership is keyed by UID. Preserve the order of retained entries.
+	kept := slices.DeleteFunc(next.GetOwnerReferences(), func(ref metav1.OwnerReference) bool {
+		return ref.Controller != nil && *ref.Controller || hasOwnerUID(oldOwners, ref.UID)
+	})
 	for _, ref := range def.GetOwnerReferences() {
-		if ref.Controller != nil && *ref.Controller {
-			continue
-		}
-		if !slices.ContainsFunc(kept, func(r metav1.OwnerReference) bool { return r.UID == ref.UID }) {
+		if (ref.Controller == nil || !*ref.Controller) && !hasOwnerUID(kept, ref.UID) {
 			kept = append(kept, ref)
 		}
 	}
 	next.SetOwnerReferences(append(kept, *metav1.NewControllerRef(mp, v1.GroupVersion.WithKind("MiddlewarePackage"))))
 	return next
+}
+
+func hasOwnerUID(owners []metav1.OwnerReference, uid types.UID) bool {
+	return slices.ContainsFunc(owners, func(ref metav1.OwnerReference) bool { return ref.UID == uid })
 }
 
 func writeDefinition(ctx context.Context, cli client.Client, obj *unstructured.Unstructured, create, dry bool) error {
@@ -256,18 +244,19 @@ func prepareDefinitions(ctx context.Context, cli client.Client, mp *v1.Middlewar
 		for _, def := range prior {
 			key := keyFor(def)
 			previous[src.Name][key] = def
-			if !wanted[key] {
-				live, err := readDefinition(ctx, cli, key)
-				if err != nil {
+			if wanted[key] {
+				continue
+			}
+			live, err := readDefinition(ctx, cli, key)
+			if err != nil {
+				return nil, err
+			}
+			if live != nil {
+				if err := retireDefinition(ctx, cli, src.packageObject(), live, true); err != nil {
 					return nil, err
 				}
-				if live != nil {
-					if err := retireDefinition(ctx, cli, src.packageObject(), live, true); err != nil {
-						return nil, err
-					}
-				}
-				src.Retire = append(src.Retire, key)
 			}
+			src.Retire = append(src.Retire, key)
 		}
 	}
 	var writes []*unstructured.Unstructured
@@ -355,29 +344,28 @@ func rollbackDefinition(ctx context.Context, cli client.Client, step switchChang
 	}
 	if before == nil {
 		uid, rv := live.GetUID(), live.GetResourceVersion()
-		err = client.IgnoreNotFound(cli.Delete(ctx, live, client.Preconditions{UID: &uid, ResourceVersion: &rv}))
-		if err == nil {
-			current, readErr := readDefinition(ctx, cli, step.Key)
-			if readErr != nil {
-				return readErr
-			}
-			if current != nil && current.GetUID() == uid {
-				return fmt.Errorf("waiting for rollback deletion of %s %s", step.Key.Kind, step.Key.Name)
-			}
+		if err := client.IgnoreNotFound(cli.Delete(ctx, live, client.Preconditions{UID: &uid, ResourceVersion: &rv})); err != nil {
+			return err
 		}
-	} else {
-		copySpec(live, before)
-		live.SetLabels(before.GetLabels())
-		live.SetAnnotations(before.GetAnnotations())
-		live.SetOwnerReferences(before.GetOwnerReferences())
-		live.SetFinalizers(before.GetFinalizers())
-		err = cli.Update(ctx, live)
-		if err == nil && !reflect.DeepEqual(definitionContent(live), definitionContent(before)) {
-			return fmt.Errorf("rollback of %s %s was modified by admission", step.Key.Kind, step.Key.Name)
+		current, err := readDefinition(ctx, cli, step.Key)
+		if err != nil {
+			return err
 		}
+		if current != nil && current.GetUID() == uid {
+			return fmt.Errorf("waiting for rollback deletion of %s %s", step.Key.Kind, step.Key.Name)
+		}
+		return nil
 	}
-	if err != nil {
+	copySpec(live, before)
+	live.SetLabels(before.GetLabels())
+	live.SetAnnotations(before.GetAnnotations())
+	live.SetOwnerReferences(before.GetOwnerReferences())
+	live.SetFinalizers(before.GetFinalizers())
+	if err := cli.Update(ctx, live); err != nil {
 		return err
+	}
+	if !reflect.DeepEqual(definitionContent(live), definitionContent(before)) {
+		return fmt.Errorf("rollback of %s %s was modified by admission", step.Key.Kind, step.Key.Name)
 	}
 	return nil
 }

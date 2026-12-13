@@ -19,15 +19,14 @@ package middlewareconfiguration
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
-	"sort"
 	"strings"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -60,7 +59,6 @@ func ReconcileRenderedConfigurationResources(
 	}
 	previous := slices.Clone(*records)
 	seen := make(map[string]string, len(configurations))
-	current := make([]v1.RenderedConfigurationResource, 0, len(configurations))
 	currentlyRendered := make([]v1.RenderedConfigurationResource, 0, len(configurations))
 	for _, configuration := range configurations {
 		result, err := handleRenderedConfiguration(ctx, cli, owner, action, configuration, seen)
@@ -69,9 +67,6 @@ func ReconcileRenderedConfigurationResources(
 		}
 		if result != nil {
 			currentlyRendered = append(currentlyRendered, result.identity)
-			if result.inventory != nil {
-				current = append(current, *result.inventory)
-			}
 		}
 	}
 
@@ -80,15 +75,16 @@ func ReconcileRenderedConfigurationResources(
 	if err != nil {
 		return nil, err
 	}
-	current, err = normalizeRenderedConfigurationResources(current)
-	if err != nil {
-		return nil, err
-	}
 	// A retry can still be classified as Publish after a partial first
 	// publication. Its previously confirmed resources also need retirement.
 	if err := DeleteDisabledRenderedConfigurationResources(ctx, cli, owner, previous, currentlyRendered); err != nil {
 		return *records, err
 	}
+	// Every rendered address protects its existing target above. Only a
+	// verified publication has a UID and can authorize later cleanup.
+	current := slices.DeleteFunc(currentlyRendered, func(resource v1.RenderedConfigurationResource) bool {
+		return resource.ResourceUID == ""
+	})
 	if err := commitConfigurationInventory(ctx, cli, ownerObj, current); err != nil {
 		return *records, err
 	}
@@ -106,10 +102,10 @@ func DeleteDisabledRenderedConfigurationResources(
 	previous []v1.RenderedConfigurationResource,
 	currentlyRendered []v1.RenderedConfigurationResource,
 ) error {
-	currentKeys := make(map[string]struct{}, len(currentlyRendered))
+	currentKeys := make(map[string]bool, len(currentlyRendered))
 	for _, resource := range currentlyRendered {
 		if key := renderedConfigurationResourceKey(resource); key != "" {
-			currentKeys[key] = struct{}{}
+			currentKeys[key] = true
 		}
 	}
 
@@ -123,7 +119,7 @@ func DeleteDisabledRenderedConfigurationResources(
 			log.FromContext(ctx).Info("skipping invalid rendered configuration inventory entry", "warning", true, "resource", resource)
 			continue
 		}
-		if _, stillRendered := currentKeys[key]; stillRendered {
+		if currentKeys[key] {
 			continue
 		}
 		if old, found := stale[key]; !found || (old.DisablePolicy != v1.ConfigurationDisablePolicyDelete && resource.DisablePolicy == v1.ConfigurationDisablePolicyDelete) {
@@ -131,12 +127,7 @@ func DeleteDisabledRenderedConfigurationResources(
 		}
 	}
 
-	keys := make([]string, 0, len(stale))
-	for key := range stale {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
+	for _, key := range slices.Sorted(maps.Keys(stale)) {
 		if err := deleteDisabledRenderedConfigurationResource(ctx, cli, owner, stale[key]); err != nil {
 			return err
 		}
@@ -145,23 +136,17 @@ func DeleteDisabledRenderedConfigurationResources(
 }
 
 func deleteDisabledRenderedConfigurationResource(ctx context.Context, cli client.Client, owner metav1.Object, resource v1.RenderedConfigurationResource) error {
+	logger := log.FromContext(ctx)
 	if resource.DisablePolicy != v1.ConfigurationDisablePolicyDelete {
-		log.FromContext(ctx).Info("leaving disabled configuration resource orphaned by policy",
-			"configuration", resource.ConfigurationName,
-			"gvk", renderedConfigurationResourceKey(resource),
-			"namespace", resource.Namespace,
-			"name", resource.Name,
-		)
+		logger.Info("leaving disabled configuration resource orphaned by policy",
+			"configuration", resource.ConfigurationName, "gvk", renderedConfigurationResourceKey(resource),
+			"namespace", resource.Namespace, "name", resource.Name)
 		return nil
 	}
-
-	gvk := schema.GroupVersionKind{Group: resource.Group, Version: resource.Version, Kind: resource.Kind}
+	gvk := recordedGVK(resource)
 	if isCustomResourceDefinition(gvk) {
-		log.FromContext(ctx).Info("leaving disabled CustomResourceDefinition intact",
-			"configuration", resource.ConfigurationName,
-			"gvk", gvk.String(),
-			"name", resource.Name,
-		)
+		logger.Info("leaving disabled CustomResourceDefinition intact",
+			"configuration", resource.ConfigurationName, "gvk", gvk.String(), "name", resource.Name)
 		return nil
 	}
 	obj, err := getRecordedConfigurationResource(ctx, cli, resource, gvk)
@@ -172,30 +157,21 @@ func deleteDisabledRenderedConfigurationResource(ctx context.Context, cli client
 		return nil
 	}
 	if !shouldDeleteDisabledRenderedResource(owner, obj, resource) {
-		log.FromContext(ctx).Info("skipping disabled configuration cleanup because live identity is not managed by this inventory",
-			"warning", true,
-			"configuration", resource.ConfigurationName,
-			"gvk", gvk.String(),
-			"namespace", resource.Namespace,
-			"name", resource.Name,
-			"ownerUID", resource.OwnerUID,
-			"resourceUID", resource.ResourceUID,
-			"controllerOwner", metav1.GetControllerOf(obj),
-		)
+		logger.Info("skipping disabled configuration cleanup because live identity is not managed by this inventory",
+			"warning", true, "configuration", resource.ConfigurationName, "gvk", gvk.String(),
+			"namespace", resource.Namespace, "name", resource.Name,
+			"ownerUID", resource.OwnerUID, "resourceUID", resource.ResourceUID,
+			"controllerOwner", metav1.GetControllerOf(obj))
 		return nil
 	}
 	// Fence the identity and ownership checks above against both replacement
 	// and an in-place controller handoff before the API server receives DELETE.
-	uid, rv := obj.GetUID(), obj.GetResourceVersion()
-	if err := cli.Delete(ctx, obj, client.Preconditions{UID: &uid, ResourceVersion: &rv}, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !apierrors.IsNotFound(err) {
+	if err := deleteObservedConfiguration(ctx, cli, obj); err != nil {
 		return fmt.Errorf("delete disabled configuration resource %s %s/%s: %w", gvk.String(), resource.Namespace, resource.Name, err)
 	}
-	log.FromContext(ctx).Info("deleted disabled configuration resource",
-		"configuration", resource.ConfigurationName,
-		"gvk", gvk.String(),
-		"namespace", resource.Namespace,
-		"name", resource.Name,
-	)
+	logger.Info("deleted disabled configuration resource",
+		"configuration", resource.ConfigurationName, "gvk", gvk.String(),
+		"namespace", resource.Namespace, "name", resource.Name)
 	return nil
 }
 
@@ -212,13 +188,8 @@ func normalizeRenderedConfigurationResources(resources []v1.RenderedConfiguratio
 		byKey[key] = resource
 	}
 
-	keys := make([]string, 0, len(byKey))
-	for key := range byKey {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	result := make([]v1.RenderedConfigurationResource, 0, len(keys))
-	for _, key := range keys {
+	result := make([]v1.RenderedConfigurationResource, 0, len(byKey))
+	for _, key := range slices.Sorted(maps.Keys(byKey)) {
 		result = append(result, byKey[key])
 	}
 	return result, nil

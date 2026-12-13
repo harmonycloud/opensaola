@@ -27,7 +27,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"k8s.io/apimachinery/pkg/runtime"
 	"maps"
 	"regexp"
 	"slices"
@@ -37,6 +36,8 @@ import (
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/pkg/tools"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	kjson "sigs.k8s.io/json"
 	"sigs.k8s.io/yaml"
 )
@@ -245,22 +246,17 @@ func (r *inputReads) indexKey(key parse.Node, path []string) (string, bool) {
 	if len(path) < 3 {
 		return "", false
 	}
-	var value any
+	var input map[string]any
 	switch path[1] {
 	case "Globe":
-		value = r.base.Globe
+		input = r.base.Globe
 	case "Necessary":
-		value = r.base.Necessary
+		input = r.base.Necessary
 	default:
 		return "", false
 	}
-	for _, key := range path[2:] {
-		object, ok := value.(map[string]any)
-		if !ok {
-			return "", false
-		}
-		value = object[key]
-	}
+	// A missing or non-map path cannot prove a key.
+	value, _, _ := unstructured.NestedFieldNoCopy(input, path[2:]...)
 	switch key := value.(type) {
 	case string:
 		return key, true
@@ -373,12 +369,8 @@ func (r *inputReads) list(list *parse.ListNode, s inputScope) {
 			if len(n.Pipe.Decl) == 0 {
 				r.read(path, true)
 			}
-		case *parse.IfNode:
-			r.branch(&n.BranchNode, s)
-		case *parse.WithNode:
-			r.branch(&n.BranchNode, s)
-		case *parse.RangeNode:
-			r.branch(&n.BranchNode, s)
+		case *parse.IfNode, *parse.RangeNode, *parse.WithNode:
+			r.branch(templateBranch(node), s)
 		case *parse.TemplateNode:
 			r.helper(n.Name, r.pipe(n.Pipe, s))
 		}

@@ -415,3 +415,15 @@ func TestGetTemplateValues_CapabilitiesSingleFlightAndContextCancel(t *testing.T
 			fakeDC.versionCalls.Load(), fakeDC.groupCalls.Load())
 	}
 }
+
+func TestTemplateValuesIsolateNestedInputs(t *testing.T) {
+	q := &stubQuoter{unified: &runtime.RawExtension{Raw: []byte(`{"items":[{"id":9007199254740993}]}`)}}
+	values, err := GetTemplateValues(t.Context(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := TemplateParse(t.Context(), `{{ $_ := set (index .Globe.items 0) "id" 0 }}{{ (index .Necessary.items 0).id }}`, values)
+	if err != nil || got != "9007199254740993" {
+		t.Fatalf("Necessary after editing Globe: got %q, err %v", got, err)
+	}
+}

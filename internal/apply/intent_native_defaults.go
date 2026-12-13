@@ -68,11 +68,7 @@ func (m *intentDeclaredMerger) withdrawContainer(before, live intentDeclaredValu
 }
 
 func nativeDefaultParent(root reflect.Type, path fieldpath.Path) reflect.Type {
-	parent := declaredNativePathType(root, path[:len(path)-1])
-	for parent != nil && parent.Kind() == reflect.Pointer {
-		parent = parent.Elem()
-	}
-	return parent
+	return nativeUnderlyingType(declaredNativePathType(root, path[:len(path)-1]))
 }
 
 func nativeCaptureDefault(parent reflect.Type, field string, fields map[string]any) (any, bool) {

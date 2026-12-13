@@ -359,7 +359,7 @@ func TestPodRoutingRegisteredTargetsAreAtomic(t *testing.T) {
 			}
 			for mid, d := range registered {
 				d.mu.Lock()
-				pending := d.pending
+				pending := d.timer != nil
 				d.mu.Unlock()
 				if want := !missing && mid != "unrelated"; pending != want {
 					t.Errorf("%s scheduled=%v, want %v", mid, pending, want)
@@ -477,7 +477,7 @@ func TestNotifyWorkloadReferenceChange(t *testing.T) {
 			t.Cleanup(func() { UnregisterDebouncerIfCurrent(newMID.Namespace, newMID.Name, d) })
 			NotifyWorkloadReferenceChange(oldMID, newMID)
 			d.mu.Lock()
-			pending := d.pending
+			pending := d.timer != nil
 			d.mu.Unlock()
 			if pending != tc.want {
 				t.Fatalf("scheduled=%v, want %v", pending, tc.want)

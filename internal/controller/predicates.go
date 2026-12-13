@@ -20,6 +20,8 @@ import (
 	"maps"
 	"slices"
 
+	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/service/synchronizer"
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -30,36 +32,43 @@ import (
 // metadataChanged reports whether an object's Generation, DeletionTimestamp,
 // Annotations, Labels, or Finalizers changed between two UpdateEvent versions.
 func metadataChanged(oldObj, newObj client.Object) bool {
-	if oldObj.GetGeneration() != newObj.GetGeneration() {
-		return true
-	}
-	if (oldObj.GetDeletionTimestamp() == nil) != (newObj.GetDeletionTimestamp() == nil) {
-		return true
-	}
-	if !maps.Equal(oldObj.GetAnnotations(), newObj.GetAnnotations()) {
-		return true
-	}
-	if !maps.Equal(oldObj.GetLabels(), newObj.GetLabels()) {
-		return true
-	}
-	return !slices.Equal(oldObj.GetFinalizers(), newObj.GetFinalizers())
+	return oldObj.GetGeneration() != newObj.GetGeneration() ||
+		(oldObj.GetDeletionTimestamp() == nil) != (newObj.GetDeletionTimestamp() == nil) ||
+		!maps.Equal(oldObj.GetAnnotations(), newObj.GetAnnotations()) ||
+		!maps.Equal(oldObj.GetLabels(), newObj.GetLabels()) ||
+		!slices.Equal(oldObj.GetFinalizers(), newObj.GetFinalizers())
 }
 
-// operatorDeploymentUpdatePredicate skips status-only Deployment updates (handled by
-// MiddlewareOperatorRuntimeReconciler) while allowing spec, labels, annotations,
-// finalizers, and deletion timestamp transitions through to MiddlewareOperatorReconciler.
+// Unknown event types must still be delivered to the controller.
+func updatePredicate[T client.Object](accept func(T, T) bool) predicate.Predicate {
+	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		oldObj, oldOK := e.ObjectOld.(T)
+		newObj, newOK := e.ObjectNew.(T)
+		return !oldOK || !newOK || accept(oldObj, newObj)
+	}}
+}
+
+// MID and MO skip status-only updates. Annotation-only upgrade requests and
+// resync events (including unchanged status) must reach the reconciler.
+func middlewareUpdatePredicate() predicate.Predicate {
+	return updatePredicate(func(oldObj, newObj *v1.Middleware) bool {
+		// Refresh a previous owner even if this event also carries a status change.
+		synchronizer.NotifyWorkloadReferenceChange(oldObj, newObj)
+		return metadataChanged(oldObj, newObj) || !equality.Semantic.DeepEqual(oldObj.Spec, newObj.Spec) ||
+			equality.Semantic.DeepEqual(oldObj.Status, newObj.Status)
+	})
+}
+
+func middlewareOperatorUpdatePredicate() predicate.Predicate {
+	return updatePredicate(func(oldObj, newObj *v1.MiddlewareOperator) bool {
+		return metadataChanged(oldObj, newObj) || !equality.Semantic.DeepEqual(oldObj.Spec, newObj.Spec) ||
+			equality.Semantic.DeepEqual(oldObj.Status, newObj.Status)
+	})
+}
+
+// Deployment status has its own runtime controller.
 func operatorDeploymentUpdatePredicate() predicate.Predicate {
-	return predicate.Funcs{
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldDep, ok := e.ObjectOld.(*appsv1.Deployment)
-			if !ok {
-				return true
-			}
-			newDep, ok := e.ObjectNew.(*appsv1.Deployment)
-			if !ok {
-				return true
-			}
-			return metadataChanged(oldDep, newDep) || !equality.Semantic.DeepEqual(oldDep.Spec, newDep.Spec)
-		},
-	}
+	return updatePredicate(func(oldDep, newDep *appsv1.Deployment) bool {
+		return metadataChanged(oldDep, newDep) || !equality.Semantic.DeepEqual(oldDep.Spec, newDep.Spec)
+	})
 }

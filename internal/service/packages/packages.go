@@ -48,11 +48,7 @@ var (
 	apiReader client.Reader
 )
 
-const (
-	Release = "package"
-	// LabelFmt         = "%s=%s"
-	// DefaultLabelsFmt = "%s=%s,%s=%s"
-)
+const Release = "package"
 
 // SetAPIReader sets the direct API reader, bypassing the informer cache.
 // Must be called after manager creation.
@@ -120,16 +116,11 @@ func SetDataNamespace(namespace string) {
 // GetInstallStatus returns whether the package Secret is enabled and the last recorded install error (if any).
 // It is safe to call even when the package content is invalid (no decompression/parse performed).
 func GetInstallStatus(ctx context.Context, cli client.Client, name string) (enabled bool, installError string, err error) {
-	var secret *corev1.Secret
-	secret, err = k8s.GetSecret(ctx, cli, name, DataNamespace)
+	secret, err := k8s.GetSecret(ctx, cli, name, DataNamespace)
 	if err != nil {
 		return false, "", err
 	}
-	enabled = secret.Labels[v1.LabelEnabled] == "true"
-	if secret.Annotations != nil {
-		installError = secret.Annotations[v1.AnnotationInstallError]
-	}
-	return enabled, installError, nil
+	return secret.Labels[v1.LabelEnabled] == "true", secret.Annotations[v1.AnnotationInstallError], nil
 }
 
 func compatibleProjectListOption() client.ListOption {
@@ -139,11 +130,7 @@ func compatibleProjectListOption() client.ListOption {
 }
 
 func SelectPreferredMiddlewarePackages(items []v1.MiddlewarePackage) []v1.MiddlewarePackage {
-	if len(items) == 0 {
-		return nil
-	}
-	var current []v1.MiddlewarePackage
-	var legacy []v1.MiddlewarePackage
+	var current, legacy []v1.MiddlewarePackage
 	for _, item := range items {
 		switch item.Labels[v1.LabelProject] {
 		case consts.ProjectOpenSaola:
@@ -183,9 +170,7 @@ func List(ctx context.Context, cli client.Client, opt Option) ([]*Package, error
 
 	var pkgs []*Package
 	for _, item := range secrets.Items {
-		// Read file
-		var pkg *Package
-		pkg, err = Get(ctx, cli, item.Name)
+		pkg, err := Get(ctx, cli, item.Name)
 		if err != nil {
 			return nil, err
 		}
@@ -200,16 +185,18 @@ var ErrInvalidArchive = errors.New("invalid package archive")
 
 func Get(ctx context.Context, cli client.Client, name string) (*Package, error) {
 	key := packageCacheKey(DataNamespace, name)
-	reader := client.Reader(cli)
-	if apiReader != nil {
-		reader = apiReader
+	id := client.ObjectKey{Name: name, Namespace: DataNamespace}
+	// Use the direct reader for metadata and data. The Secret informer strips Data.
+	reader := apiReader
+	if reader == nil {
+		reader = cli
 	}
 
 	// Precheck lightweight Secret metadata before pulling the compressed archive on cache hit.
 	if ce, ok := packageCache.Get(key); ok && reader != nil {
 		meta := &metav1.PartialObjectMetadata{}
 		meta.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Secret"))
-		metaErr := reader.Get(ctx, client.ObjectKey{Name: name, Namespace: DataNamespace}, meta)
+		metaErr := reader.Get(ctx, id, meta)
 		if metaErr == nil {
 			if ce.uid == meta.UID && ce.resourceVersion == meta.ResourceVersion {
 				return ce.pkg, nil
@@ -221,25 +208,13 @@ func Get(ctx context.Context, cli client.Client, name string) (*Package, error) 
 		}
 	}
 
-	// Use APIReader (direct API call) if available, because the informer
-	// cache strips Secret.Data via TransformFunc to save memory.
-	var s *corev1.Secret
-	var err error
-	if apiReader != nil {
-		s = new(corev1.Secret)
-		err = apiReader.Get(ctx, client.ObjectKey{Name: name, Namespace: DataNamespace}, s)
-	} else {
-		s, err = k8s.GetSecret(ctx, cli, name, DataNamespace)
-	}
-	if err != nil {
+	s := new(corev1.Secret)
+	if err := reader.Get(ctx, id, s); err != nil {
 		return nil, fmt.Errorf("get secret failed: %w", err)
 	}
-
 	// Re-check after fetch in case metadata precheck fell through.
-	if ce, ok := packageCache.Get(key); ok {
-		if ce.uid == s.UID && ce.resourceVersion == s.ResourceVersion {
-			return ce.pkg, nil
-		}
+	if ce, ok := packageCache.Get(key); ok && ce.uid == s.UID && ce.resourceVersion == s.ResourceVersion {
+		return ce.pkg, nil
 	}
 
 	// Decompress data
@@ -254,8 +229,7 @@ func Get(ctx context.Context, cli client.Client, name string) (*Package, error) 
 	}
 
 	var metadata Metadata
-	err = yaml.Unmarshal(info.Files["metadata.yaml"], &metadata)
-	if err != nil {
+	if err := yaml.Unmarshal(info.Files["metadata.yaml"], &metadata); err != nil {
 		return nil, fmt.Errorf("%w: unmarshal metadata failed: %w", ErrInvalidArchive, err)
 	}
 	pkg := &Package{
@@ -282,10 +256,8 @@ func GetMetadata(ctx context.Context, cli client.Client, packageName string) (*M
 		return nil, err
 	}
 
-	// Read metadata
 	var metadata Metadata
-	err = yaml.Unmarshal(pkg.Files["metadata.yaml"], &metadata)
-	if err != nil {
+	if err := yaml.Unmarshal(pkg.Files["metadata.yaml"], &metadata); err != nil {
 		return nil, err
 	}
 
@@ -293,8 +265,8 @@ func GetMetadata(ctx context.Context, cli client.Client, packageName string) (*M
 }
 
 func Compress(data []byte) ([]byte, int, error) {
-	buf := bytes.NewBuffer([]byte{})
-	w, err := zstd.NewWriter(buf, zstd.WithEncoderLevel(zstd.SpeedBestCompression))
+	var buf bytes.Buffer
+	w, err := zstd.NewWriter(&buf, zstd.WithEncoderLevel(zstd.SpeedBestCompression))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -314,8 +286,7 @@ const maxDecompressedPackageBytes = 64 << 20
 // DeCompress decompresses zstd-compressed package data, enforcing an upper
 // size bound to protect against compression bombs.
 func DeCompress(data []byte) ([]byte, error) {
-	buf := bytes.NewBuffer(data)
-	decoder, err := zstd.NewReader(buf, zstd.IgnoreChecksum(true))
+	decoder, err := zstd.NewReader(bytes.NewBuffer(data), zstd.IgnoreChecksum(true))
 	if err != nil {
 		return nil, err
 	}

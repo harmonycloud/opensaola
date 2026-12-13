@@ -56,8 +56,8 @@
   - [10.3 TAR Operations (tar.go)](#103-tar-operations-targo)
   - [10.4 JSON/Map Utilities (json.go)](#104-jsonmap-utilities-jsongo)
   - [10.5 Other Utilities](#105-other-utilities)
-- [11. K8s Operations Wrapper (pkg/k8s)](#11-k8s-operations-wrapper-pkgk8s)
-  - [11.1 Client Factory (kubeClient/client.go)](#111-client-factory-kubeclientclientgo)
+- [11. K8s Operations Wrapper (internal/k8s)](#11-k8s-operations-wrapper-internalk8s)
+  - [11.1 Client Factory (kubeclient/client.go)](#111-client-factory-kubeclientclientgo)
   - [11.2 CRD Resource CRUD](#112-crd-resource-crud)
   - [11.3 Native Resource Operations](#113-native-resource-operations)
   - [11.4 Informer (informer.go)](#114-informerinformergo)
@@ -1008,20 +1008,18 @@ HandleResource(Delete)
    - **Exists**:
      - Secret is being deleted and has the `package-secret-cleanup` finalizer: check references -> HandleResource(Delete) -> delete MiddlewarePackage -> remove finalizer
      - Parse package -> create/update MiddlewarePackage
-     - Has `install` annotation: Disable other enabled packages of the same component -> HandleResource(Publish) (publish Baseline/Config/Action) -> set enabled=true
+     - Has `install` annotation: Call `activatePackage` to publish definitions, then enable the target and retire older packages after commit
      - Has `uninstall` annotation: compatible soft-uninstall path, check references -> HandleResource(Delete) -> set enabled=false
    - **Does not exist** (delete event):
      - Delete the corresponding MiddlewarePackage
 
-**HandleResource(Publish) Call Chain**:
-```
-HandleResource(Publish)
-    -> Get all MiddlewareBaselines from package -> Deploy each (set labels + OwnerReference -> Create)
-    -> Get all MiddlewareOperatorBaselines from package -> Deploy each
-    -> Get all MiddlewareActionBaselines from package -> Deploy each
-    -> Get all MiddlewareConfigurations from package -> Deploy each
-    (Each step rolls back already-published resources of the same type on failure)
-```
+**Package definition publication**
+
+`HandleResource(Publish)` marks the package Secret for installation and delegates to `HandleSecret` and `activatePackage`. All four definition types (MB, MOB, MAB and MCF) use the same write path in `internal/service/middlewarepackage/switch_definitions.go`.
+
+1. `prepareDefinitions` checks ownership, dry-runs creates and updates on the API server, and prepares the undo log.
+2. After persisting the journal, the controller calls `writeDefinition` for each object and verifies each UID and content hash.
+3. Write and verification failures before commit trigger rollback from the journal. After commit, the controller enables the target and retires old definitions. Cleanup can resume after a restart.
 
 ### 5.6 MiddlewareAction Controller
 
@@ -1080,7 +1078,6 @@ HandleResource(Publish)
 |--------|---------------|
 | `Check` | Validate and update status |
 | `Get` | Get from cluster, or get from package and cache (`sync.Map`) |
-| `Deploy` | Set labels + OwnerReference -> create resource |
 
 #### middlewareoperator (pkg/service/middlewareoperator/)
 
@@ -1100,7 +1097,7 @@ HandleResource(Publish)
 |--------|---------------|
 | `Check` | Validate and update status |
 | `HandleSecret` | Handle Secret events: create MiddlewarePackage -> execute install/uninstall based on annotations |
-| `HandleResource` | Get all Baselines/Configurations/Actions from package -> batch Deploy/Delete (rollback on failure) |
+| `HandleResource` | Request package activation or clean up definitions owned by the package |
 
 #### middlewareaction (pkg/service/middlewareaction/)
 
@@ -1129,7 +1126,6 @@ HandleResource(Publish)
 | `Get` | Get from cluster, or get from package and cache |
 | `GetTemplateParsedMiddlewareConfigurations` | Get and render all Configuration templates |
 | `Handle` | Parse rendered template into unstructured -> determine if Namespaced -> set labels/annotations/ownerRef -> create/update/delete |
-| `Deploy` | Set labels + OwnerReference -> create resource |
 
 #### packages (pkg/service/packages/)
 
@@ -1459,47 +1455,44 @@ Flattens nested JSON into a flat map with `key.subkey.index` format
 
 ---
 
-## 11. K8s Operations Wrapper (pkg/k8s)
+## 11. K8s Operations Wrapper (internal/k8s)
 
-### 11.1 Client Factory (kubeClient/client.go)
+### 11.1 Client Factory (kubeclient/client.go)
 
 | Method | Return Type | Purpose |
 |--------|------------|---------|
 | `GetDynClient` | `*dynamic.DynamicClient` | Dynamic client (used by Informer) |
-| `GetRuntimeClient` | `client.Client` | controller-runtime client |
 | `GetApiextensionsv1Client` | `*apiextclientset.Clientset` | CRD operations client |
 | `GetClientSet` | `*kubernetes.Clientset` | Standard clientset (used for Pod exec) |
 | `GetDiscoveryClient` | `*discovery.DiscoveryClient` | Resource discovery client |
 
 ### 11.2 CRD Resource CRUD
 
-Each CRD resource has a corresponding k8s operations file providing a unified CRUD interface:
+The four cluster-scoped definitions share reads and validation status writes in `definition.go`. The first read uses the client. After an update conflict, retries prefer the API reader for a fresh resource version. Each service retains its own validation rules.
 
 | Resource | File | Scope | Cache | Status Update |
 |----------|------|-------|-------|---------------|
 | Middleware | middleware.go | Namespaced | `MiddlewareCache` (sync.Map) | RetryOnConflict + DeepEqual skip |
 | MiddlewareOperator | middlewareoperator.go | Namespaced | `MiddlewareOperatorCache` | RetryOnConflict + DeepEqual skip |
-| MiddlewareBaseline | middlewarebaseline.go | Cluster | None | RetryOnConflict |
-| MiddlewareOperatorBaseline | middlewareoperatorbaseline.go | Cluster | None | RetryOnConflict |
+| MiddlewareBaseline | definition.go | Cluster | None | RetryOnConflict |
+| MiddlewareOperatorBaseline | definition.go | Cluster | None | RetryOnConflict |
 | MiddlewarePackage | middlewarepackage.go | Cluster | `MiddlewarePackageCache` | RetryOnConflict |
 | MiddlewareAction | middlewareaction.go | Namespaced | None | RetryOnConflict |
-| MiddlewareActionBaseline | middlewareactionbaseline.go | Cluster | None | RetryOnConflict |
-| MiddlewareConfiguration | middlewareconfiguration.go | Cluster | None | RetryOnConflict |
+| MiddlewareActionBaseline | definition.go | Cluster | None | RetryOnConflict |
+| MiddlewareConfiguration | definition.go | Cluster | None | RetryOnConflict |
 
 ### 11.3 Native Resource Operations
 
 | File | Resource | Operations |
 |------|----------|-----------|
-| deployment.go | Deployment | Create, CreateOrUpdate, Update, Get, GetList, Delete, CompareSpec |
-| secret.go | Secret | Create, Delete, Update, Get, GetList |
+| deployment.go | Deployment | Create, CreateOrPatch, Patch, Get, Delete, ReconcileDeploymentSpec |
+| secret.go | Secret | Update, Get, GetList |
 | rbac.go | ServiceAccount, Role, ClusterRole, RoleBinding, ClusterRoleBinding | Create, CreateOrUpdate, Update, Get, Delete |
-| customresource.go | Unstructured | Create, CreateOrUpdate, Update, Get, List, Delete, IsNamespaced |
-| sts.go | StatefulSet | GetList |
-| pod.go | Pod | GetList |
-| pvc.go | PVC | GetList |
-| svc.go | Service | GetList |
-| daemonsets.go | DaemonSet | GetList |
-| replicaSet.go | ReplicaSet | GetList |
+| customresource.go | Unstructured | Get, List, Delete |
+| sts.go | StatefulSet | DeriveStatefulSetPhase |
+| daemonsets.go | DaemonSet | DeriveDaemonSetPhase |
+
+The synchronizer lists workloads, Pods, Services and PVCs from the namespace cache in `internal/service/synchronizer/resource_cache_informer.go`.
 
 ### 11.4 Informer (informer.go)
 

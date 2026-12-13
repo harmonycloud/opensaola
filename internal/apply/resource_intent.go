@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -39,6 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
+	"sigs.k8s.io/structured-merge-diff/v6/typed"
 	"sigs.k8s.io/structured-merge-diff/v6/value"
 )
 
@@ -140,7 +142,7 @@ func (w *ManagedResourceWriter) preflightResourceIntent(ctx context.Context, own
 	input := intentObject(desired)
 	_, err = converter.ObjectToTyped(input)
 	if err != nil {
-		return fmt.Errorf("rendered intent does not match the resource schema")
+		return formatSchemaValidationError("rendered intent does not match the resource schema", err)
 	}
 	if err := w.archiveCurrentSchema(ctx, owner, converter); err != nil {
 		return err
@@ -452,7 +454,7 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 	}
 	input := intentObject(desired)
 	if _, err := converter.ObjectToTyped(input); err != nil {
-		return fmt.Errorf("rendered intent does not match the resource schema")
+		return formatSchemaValidationError("rendered intent does not match the resource schema", err)
 	}
 	var before *unstructured.Unstructured
 	effectiveInput := input
@@ -649,4 +651,243 @@ type intentRecorderKey struct{}
 // WithResourceIntentEvents attaches the owning controller's recorder to writes.
 func WithResourceIntentEvents(ctx context.Context, recorder record.EventRecorder) context.Context {
 	return context.WithValue(ctx, intentRecorderKey{}, recorder)
+}
+
+const maxSchemaValidationErrors = 8
+
+// formatSchemaValidationError formats structured-merge-diff validation failures
+// using redacted field paths and allowlisted reasons so credentials and values
+// never leak into controller errors, Events, or Middleware status.
+func formatSchemaValidationError(prefix string, err error) error {
+	var validationErrs typed.ValidationErrors
+	if !errors.As(err, &validationErrs) || len(validationErrs) == 0 {
+		var single typed.ValidationError
+		if !errors.As(err, &single) {
+			return fmt.Errorf("%s", prefix)
+		}
+		validationErrs = typed.ValidationErrors{single}
+	}
+
+	seen := make(map[string]struct{}, len(validationErrs))
+	parts := make([]string, 0, min(len(validationErrs), maxSchemaValidationErrors))
+	extra := 0
+	for _, ve := range validationErrs {
+		entry := formatSchemaValidationEntry(ve)
+		if _, dup := seen[entry]; dup {
+			continue
+		}
+		seen[entry] = struct{}{}
+		if len(parts) < maxSchemaValidationErrors {
+			parts = append(parts, entry)
+		} else {
+			extra++
+		}
+	}
+	if extra > 0 {
+		parts = append(parts, fmt.Sprintf("... (+%d more)", extra))
+	}
+	return fmt.Errorf("%s: %s", prefix, strings.Join(parts, "; "))
+}
+
+func formatSchemaValidationEntry(ve typed.ValidationError) string {
+	safePath := redactSchemaValidationPath(ve.Path)
+	safeMsg := redactSchemaValidationMessage(ve.ErrorMessage)
+	if safePath == "" {
+		return safeMsg
+	}
+	return safePath + ": " + safeMsg
+}
+
+func redactSchemaValidationPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(path))
+	for i := 0; i < len(path); {
+		ch := path[i]
+		if ch == ']' {
+			return "<redacted-path>"
+		}
+		if ch != '[' {
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+		end, ok := findMatchingBracket(path, i)
+		if !ok {
+			return "<redacted-path>"
+		}
+		b.WriteString(redactBracketSegment(path[i+1 : end]))
+		i = end + 1
+	}
+	return b.String()
+}
+
+func stepQuoteAndBracket(ch byte, inQuotes, escaped *bool, depth *int) (handled, valid bool) {
+	if *inQuotes {
+		if *escaped {
+			*escaped = false
+			return true, true
+		}
+		if ch == '\\' {
+			*escaped = true
+			return true, true
+		}
+		if ch == '"' {
+			*inQuotes = false
+		}
+		return true, true
+	}
+	switch ch {
+	case '"':
+		*inQuotes = true
+		return true, true
+	case '[':
+		*depth++
+		return true, true
+	case ']':
+		*depth--
+		return true, *depth >= 0
+	default:
+		return false, true
+	}
+}
+
+func findMatchingBracket(s string, openIdx int) (int, bool) {
+	depth, inQuotes, escaped := 0, false, false
+	for i := openIdx; i < len(s); i++ {
+		handled, valid := stepQuoteAndBracket(s[i], &inQuotes, &escaped, &depth)
+		if !valid {
+			return -1, false
+		}
+		if handled && !inQuotes && depth == 0 && s[i] == ']' {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func redactBracketSegment(inside string) string {
+	if inside == "" {
+		return "[<redacted>]"
+	}
+	if isAllASCIIDigits(inside) {
+		return "[" + inside + "]"
+	}
+	if strings.HasPrefix(inside, "=") {
+		return "[set-item]"
+	}
+	pairs, ok := splitTopLevelCommas(inside)
+	if !ok {
+		return "[<redacted>]"
+	}
+	redactedPairs := make([]string, 0, len(pairs))
+	for _, pair := range pairs {
+		eq := strings.IndexByte(pair, '=')
+		if eq <= 0 {
+			return "[<redacted>]"
+		}
+		key := pair[:eq]
+		if !isSafeSchemaKeyName(key) {
+			return "[<redacted>]"
+		}
+		redactedPairs = append(redactedPairs, key+"=<redacted>")
+	}
+	return "[" + strings.Join(redactedPairs, ",") + "]"
+}
+
+func splitTopLevelCommas(s string) ([]string, bool) {
+	var parts []string
+	start, depth, inQuotes, escaped := 0, 0, false, false
+	for i := 0; i < len(s); i++ {
+		handled, valid := stepQuoteAndBracket(s[i], &inQuotes, &escaped, &depth)
+		if !valid {
+			return nil, false
+		}
+		if !handled && depth == 0 && s[i] == ',' {
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	if inQuotes || depth != 0 {
+		return nil, false
+	}
+	return append(parts, s[start:]), true
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeSchemaKeyName(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		ch := key[i]
+		isAlpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+		isDigit := ch >= '0' && ch <= '9'
+		if !isAlpha && !isDigit && ch != '_' && ch != '.' && ch != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func redactSchemaValidationMessage(msg string) string {
+	switch {
+	case msg == "field not declared in schema":
+		return "field not declared in schema"
+	case strings.HasPrefix(msg, "expected numeric (int or float)"):
+		return "expected numeric (int or float)"
+	case strings.HasPrefix(msg, "expected string"):
+		return "expected string"
+	case strings.HasPrefix(msg, "expected boolean"):
+		return "expected boolean"
+	case strings.HasPrefix(msg, "expected any scalar"):
+		return "expected any scalar"
+	case strings.HasPrefix(msg, "expected list"):
+		return "expected list"
+	case strings.HasPrefix(msg, "expected map"):
+		return "expected map"
+	case strings.HasPrefix(msg, "duplicate entries for key"):
+		return "duplicate entries for key"
+	case strings.HasPrefix(msg, "element "):
+		rest, _ := strings.CutPrefix(msg, "element ")
+		if idx, elemRest, found := strings.Cut(rest, ": "); found && isAllASCIIDigits(idx) {
+			return "element " + idx + ": " + redactElementValidationMessage(elemRest)
+		}
+		return "invalid list element"
+	case strings.HasPrefix(msg, "schema error:") || strings.HasPrefix(msg, "unexpected scalar type in schema"):
+		return "invalid schema definition"
+	default:
+		return "invalid value for schema"
+	}
+}
+
+func redactElementValidationMessage(rest string) string {
+	switch {
+	case rest == "associative list with keys may not have a null element",
+		rest == "associative list with keys may not have non-map elements",
+		rest == "associative list without keys has an element that's a map type",
+		rest == "not supported: associative list with lists as elements",
+		rest == "associative list without keys has an element that's an explicit null",
+		rest == "invalid indexing of non-associative list":
+		return rest
+	case strings.HasPrefix(rest, "associative list with keys has an element that omits all key fields "):
+		return "missing associative list key fields"
+	case strings.HasPrefix(rest, "couldn't find default value for "):
+		return "missing associative list key default"
+	default:
+		return "invalid list element"
+	}
 }

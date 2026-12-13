@@ -56,8 +56,8 @@
   - [10.3 TAR 操作（tar.go）](#103-tar-操作targo)
   - [10.4 JSON/Map 工具（json.go）](#104-jsonmap-工具jsongo)
   - [10.5 其他工具](#105-其他工具)
-- [11. K8s 操作封装（pkg/k8s）](#11-k8s-操作封装pkgk8s)
-  - [11.1 Client 工厂（kubeClient/client.go）](#111-client-工厂kubeclientclientgo)
+- [11. K8s 操作封装（internal/k8s）](#11-k8s-操作封装internalk8s)
+  - [11.1 Client 工厂（kubeclient/client.go）](#111-client-工厂kubeclientclientgo)
   - [11.2 CRD 资源 CRUD](#112-crd-资源-crud)
   - [11.3 原生资源操作](#113-原生资源操作)
   - [11.4 Informer（informer.go）](#114-informerinformergo)
@@ -1005,20 +1005,18 @@ HandleResource(Delete)
    - **存在**：
      - Secret 正在删除且带 `package-secret-cleanup` finalizer：检查引用 -> HandleResource(Delete) -> 删除 MiddlewarePackage -> 移除 finalizer
      - 解析包 -> 创建/更新 MiddlewarePackage
-     - 有 `install` 注解：禁用同组件的其他已启用包 -> HandleResource(Publish)（发布 Baseline/Config/Action） -> 设置 enabled=true
+     - 有 `install` 注解：调用 `activatePackage` 发布定义，提交后启用目标包并停用旧包
      - 有 `uninstall` 注解：兼容软卸载路径，检查引用 -> HandleResource(Delete) -> 设置 enabled=false
    - **不存在**（删除事件）：
      - 删除对应的 MiddlewarePackage
 
-**HandleResource(Publish) 调用链**：
-```
-HandleResource(Publish)
-    -> 获取包中所有 MiddlewareBaseline -> 逐个 Deploy（设置 labels + OwnerReference -> Create）
-    -> 获取包中所有 MiddlewareOperatorBaseline -> 逐个 Deploy
-    -> 获取包中所有 MiddlewareActionBaseline -> 逐个 Deploy
-    -> 获取包中所有 MiddlewareConfiguration -> 逐个 Deploy
-    （每一步失败都会回滚已发布的同类资源）
-```
+**包定义发布流程**
+
+`HandleResource(Publish)` 在包 Secret 上设置安装注解，交给 `HandleSecret` 和 `activatePackage`。四类定义（MB、MOB、MAB、MCF）共用 `internal/service/middlewarepackage/switch_definitions.go` 中的写入逻辑。
+
+1. `prepareDefinitions` 检查归属，对创建或更新请求做服务端预检，准备回滚记录。
+2. 持久化切换记录后，`writeDefinition` 逐个写入。控制器读回并核对对象 UID 和内容摘要。
+3. 提交前写入或核对失败时，按记录回滚。提交后启用目标包并清理旧版本，重启后可继续处理。
 
 ### 5.6 MiddlewareAction Controller
 
@@ -1077,7 +1075,6 @@ HandleResource(Publish)
 |------|------|
 | `Check` | 校验并更新状态 |
 | `Get` | 从集群获取，或从包中获取并缓存（`sync.Map`） |
-| `Deploy` | 设置 labels + OwnerReference -> 创建资源 |
 
 #### middlewareoperator（pkg/service/middlewareoperator/）
 
@@ -1097,7 +1094,7 @@ HandleResource(Publish)
 |------|------|
 | `Check` | 校验并更新状态 |
 | `HandleSecret` | 处理 Secret 事件：创建 MiddlewarePackage -> 根据注解执行安装/卸载 |
-| `HandleResource` | 从包中获取所有 Baseline/Configuration/Action -> 批量 Deploy/Delete（失败回滚） |
+| `HandleResource` | 请求激活中间件包，或清理该包持有的定义 |
 
 #### middlewareaction（pkg/service/middlewareaction/）
 
@@ -1126,7 +1123,6 @@ HandleResource(Publish)
 | `Get` | 从集群获取，或从包中获取并缓存 |
 | `GetTemplateParsedMiddlewareConfigurations` | 获取并渲染所有 Configuration 模板 |
 | `Handle` | 将渲染后的模板解析为 unstructured -> 判断是否 Namespaced -> 设置 labels/annotations/ownerRef -> 创建/更新/删除 |
-| `Deploy` | 设置 labels + OwnerReference -> 创建资源 |
 
 #### packages（pkg/service/packages/）
 
@@ -1456,47 +1452,44 @@ type TarInfo struct {
 
 ---
 
-## 11. K8s 操作封装（pkg/k8s）
+## 11. K8s 操作封装（internal/k8s）
 
-### 11.1 Client 工厂（kubeClient/client.go）
+### 11.1 Client 工厂（kubeclient/client.go）
 
 | 方法 | 返回类型 | 用途 |
 |------|---------|------|
 | `GetDynClient` | `*dynamic.DynamicClient` | 动态客户端（Informer 使用） |
-| `GetRuntimeClient` | `client.Client` | controller-runtime 客户端 |
 | `GetApiextensionsv1Client` | `*apiextclientset.Clientset` | CRD 操作客户端 |
 | `GetClientSet` | `*kubernetes.Clientset` | 标准客户端集（Pod exec 使用） |
 | `GetDiscoveryClient` | `*discovery.DiscoveryClient` | 资源发现客户端 |
 
 ### 11.2 CRD 资源 CRUD
 
-每个 CRD 资源都有对应的 k8s 操作文件，提供统一的 CRUD 接口：
+四类集群级定义通过 `definition.go` 读取对象、更新校验状态。首次从客户端读取，更新冲突后优先用 APIReader 获取最新资源版本。各自的校验规则仍由对应的 Service 维护。
 
 | 资源 | 文件 | 作用域 | 缓存 | 状态更新 |
 |------|------|--------|------|----------|
 | Middleware | middleware.go | Namespaced | `MiddlewareCache` (sync.Map) | RetryOnConflict + DeepEqual 跳过 |
 | MiddlewareOperator | middlewareoperator.go | Namespaced | `MiddlewareOperatorCache` | RetryOnConflict + DeepEqual 跳过 |
-| MiddlewareBaseline | middlewarebaseline.go | Cluster | 无 | RetryOnConflict |
-| MiddlewareOperatorBaseline | middlewareoperatorbaseline.go | Cluster | 无 | RetryOnConflict |
+| MiddlewareBaseline | definition.go | Cluster | 无 | RetryOnConflict |
+| MiddlewareOperatorBaseline | definition.go | Cluster | 无 | RetryOnConflict |
 | MiddlewarePackage | middlewarepackage.go | Cluster | `MiddlewarePackageCache` | RetryOnConflict |
 | MiddlewareAction | middlewareaction.go | Namespaced | 无 | RetryOnConflict |
-| MiddlewareActionBaseline | middlewareactionbaseline.go | Cluster | 无 | RetryOnConflict |
-| MiddlewareConfiguration | middlewareconfiguration.go | Cluster | 无 | RetryOnConflict |
+| MiddlewareActionBaseline | definition.go | Cluster | 无 | RetryOnConflict |
+| MiddlewareConfiguration | definition.go | Cluster | 无 | RetryOnConflict |
 
 ### 11.3 原生资源操作
 
 | 文件 | 资源 | 操作 |
 |------|------|------|
-| deployment.go | Deployment | Create, CreateOrUpdate, Update, Get, GetList, Delete, CompareSpec |
-| secret.go | Secret | Create, Delete, Update, Get, GetList |
+| deployment.go | Deployment | Create, CreateOrPatch, Patch, Get, Delete, ReconcileDeploymentSpec |
+| secret.go | Secret | Update, Get, GetList |
 | rbac.go | ServiceAccount, Role, ClusterRole, RoleBinding, ClusterRoleBinding | Create, CreateOrUpdate, Update, Get, Delete |
-| customresource.go | Unstructured | Create, CreateOrUpdate, Update, Get, List, Delete, IsNamespaced |
-| sts.go | StatefulSet | GetList |
-| pod.go | Pod | GetList |
-| pvc.go | PVC | GetList |
-| svc.go | Service | GetList |
-| daemonsets.go | DaemonSet | GetList |
-| replicaSet.go | ReplicaSet | GetList |
+| customresource.go | Unstructured | Get, List, Delete |
+| sts.go | StatefulSet | DeriveStatefulSetPhase |
+| daemonsets.go | DaemonSet | DeriveDaemonSetPhase |
+
+同步器通过 `internal/service/synchronizer/resource_cache_informer.go` 的命名空间缓存列出工作负载、Pod、Service 和 PVC。
 
 ### 11.4 Informer（informer.go）
 

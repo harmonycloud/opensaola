@@ -17,9 +17,11 @@ limitations under the License.
 package middlewareoperator
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -27,7 +29,6 @@ import (
 	"github.com/harmonycloud/opensaola/internal/service/middlewareaction"
 	"github.com/harmonycloud/opensaola/internal/service/middlewareoperatorbaseline"
 	"github.com/harmonycloud/opensaola/internal/service/packages"
-	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/yaml"
 
 	"github.com/harmonycloud/opensaola/api/v1"
@@ -57,10 +58,7 @@ func skipNoOperatorResource(ctx context.Context, cli client.Client, m *v1.Middle
 }
 
 func IsNoOperatorResource(m *v1.MiddlewareOperator) bool {
-	if m == nil {
-		return false
-	}
-	return m.GetAnnotations()[v1.LabelNoOperator] == "true"
+	return m != nil && m.Annotations[v1.LabelNoOperator] == "true"
 }
 
 // Step1: MiddlewareOperator validation
@@ -73,15 +71,10 @@ func Check(ctx context.Context, cli client.Client, m *v1.MiddlewareOperator) err
 	}()
 	log.FromContext(ctx).Info("validating MiddlewareOperator", "name", m.Name, "namespace", m.Namespace)
 
-	if err := skipNoOperatorResource(ctx, cli, m); err != nil {
-		conditionChecked.Success(ctx, m.Generation)
+	if skipNoOperatorResource(ctx, cli, m) == nil && m.Spec.Baseline == "" {
+		conditionChecked.Failed(ctx, "baseline must not be empty", m.Generation)
 	} else {
-		if m.Spec.Baseline == "" {
-			msg := "baseline must not be empty"
-			conditionChecked.Failed(ctx, msg, m.Generation)
-		} else {
-			conditionChecked.Success(ctx, m.Generation)
-		}
+		conditionChecked.Success(ctx, m.Generation)
 	}
 
 	return nil
@@ -104,27 +97,24 @@ func targetUpgradeBaseline(m *v1.MiddlewareOperator) string {
 	if m == nil {
 		return ""
 	}
-	if baseline := m.GetAnnotations()[v1.LabelBaseline]; baseline != "" {
-		return baseline
-	}
-	return m.Spec.Baseline
+	return cmp.Or(m.Annotations[v1.LabelBaseline], m.Spec.Baseline)
 }
 
 func clearUpgradeAnnotation(ctx context.Context, cli client.Client, live, current *v1.MiddlewareOperator) {
+	clearRequest := func(target *v1.MiddlewareOperator) {
+		delete(target.Annotations, v1.LabelUpdate)
+		delete(target.Annotations, v1.LabelBaseline)
+		delete(target.Annotations, v1.AnnotationPendingUpgrade)
+	}
 	if live != nil && live.Annotations != nil {
-		if err := patchUpgradeOwner(ctx, cli, live, func(target *v1.MiddlewareOperator) {
-			delete(target.Annotations, v1.LabelUpdate)
-			delete(target.Annotations, v1.LabelBaseline)
-			delete(target.Annotations, v1.AnnotationPendingUpgrade)
-		}); err != nil {
+		if err := patchUpgradeOwner(ctx, cli, live, clearRequest); err != nil {
 			log.FromContext(ctx).Info("failed to clear upgrade annotation on MiddlewareOperator", "warning", true, "namespace", live.Namespace, "name", live.Name, "err", err)
 		}
 	}
-	if current != nil && current.Annotations != nil {
-		delete(current.Annotations, v1.LabelUpdate)
-		delete(current.Annotations, v1.LabelBaseline)
-		delete(current.Annotations, v1.AnnotationPendingUpgrade)
+	if current != nil {
+		clearRequest(current)
 	}
+
 }
 
 func packageUnavailableMessage(targetVersion, reason string) string {
@@ -151,216 +141,121 @@ func markPackageUnavailable(ctx context.Context, conditionUpdating *status.Condi
 }
 
 func ReplacePackage(ctx context.Context, cli client.Client, m *v1.MiddlewareOperator) (retErr error) {
-	// If the upgrade annotation exists, start the upgrade flow
-	_, ok := m.GetAnnotations()[v1.LabelUpdate]
-	if ok {
-		unlock := lockOperatorUpgrade(m.Namespace, m.Name)
-		defer unlock()
-		mo, err := k8s.GetMiddlewareOperator(ctx, cli, m.Name, m.Namespace)
-		if err != nil {
-			return fmt.Errorf("failed to get MiddlewareOperator: %w", err)
+	if _, ok := m.GetAnnotations()[v1.LabelUpdate]; !ok {
+		return nil
+	}
+	unlock := lockOperatorUpgrade(m.Namespace, m.Name)
+	defer unlock()
+	mo, err := k8s.GetMiddlewareOperator(ctx, cli, m.Name, m.Namespace)
+	if err != nil {
+		return fmt.Errorf("failed to get MiddlewareOperator: %w", err)
+	}
+	if _, ok := mo.GetAnnotations()[v1.LabelUpdate]; !ok {
+		log.FromContext(ctx).V(1).Info("upgrade annotation already cleared on cluster MiddlewareOperator, skipping", "namespace", m.Namespace, "name", m.Name)
+		m.Annotations = annotationsWithoutUpgradeRequest(m.Annotations)
+		return nil
+	}
+	conditionChecked := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeChecked)
+	conditionUpdating := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeUpdating)
+	m.Status.State = v1.StateUpdating
+	if err := k8s.UpdateMiddlewareOperatorStatus(ctx, cli, m); err != nil {
+		return err
+	}
+	defer func() {
+		if retErr != nil && !errors.Is(retErr, consts.ErrPackageNotReady) {
+			log.FromContext(ctx).Error(retErr, "failed to upgrade MiddlewareOperator")
+			conditionUpdating.Failed(ctx, retErr.Error(), m.Generation)
+		} else if retErr == nil {
+			log.FromContext(ctx).Info("MiddlewareOperator upgrade succeeded")
+			conditionUpdating.Success(ctx, m.Generation)
 		}
-		if _, ok = mo.GetAnnotations()[v1.LabelUpdate]; !ok {
-			log.FromContext(ctx).V(1).Info("upgrade annotation already cleared on cluster MiddlewareOperator, skipping", "namespace", m.Namespace, "name", m.Name)
-			if len(m.Annotations) > 0 {
-				cleaned := make(map[string]string, len(m.Annotations))
-				for k, v := range m.Annotations {
-					if k != v1.LabelUpdate && k != v1.LabelBaseline {
-						cleaned[k] = v
-					}
-				}
-				m.Annotations = cleaned
-			}
-			return nil
+		if updateErr := k8s.UpdateMiddlewareOperatorStatus(ctx, cli, m); updateErr != nil {
+			log.FromContext(ctx).Error(updateErr, "failed to update MiddlewareOperator status during upgrade")
+			retErr = cmp.Or(retErr, updateErr)
 		}
-		conditionChecked := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeChecked)
-		conditionUpdating := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeUpdating)
-		m.Status.State = v1.StateUpdating
-		err = k8s.UpdateMiddlewareOperatorStatus(ctx, cli, m)
-		if err != nil {
+	}()
+
+	log.FromContext(ctx).Info("upgrading MiddlewareOperator", "name", m.Name, "namespace", m.Namespace)
+	if conditionChecked.Status != metav1.ConditionTrue {
+		return nil
+	}
+	targetVersion := m.Annotations[v1.LabelUpdate]
+	unavailable := func(reason string) error {
+		err := markPackageUnavailable(ctx, conditionUpdating, targetVersion, reason, m.Generation)
+		if errors.Is(err, consts.ErrPackageUnavailableExceeded) {
+			clearUpgradeAnnotation(ctx, cli, mo, m)
+		}
+		return err
+	}
+
+	mp, err := packages.ListCompatibleMiddlewarePackages(ctx, cli, client.MatchingLabels{
+		v1.LabelComponent:      m.Labels[v1.LabelComponent],
+		v1.LabelPackageVersion: targetVersion,
+	})
+	if err != nil {
+		return err
+	}
+	if len(mp) != 1 {
+		return unavailable(fmt.Sprintf("failed to get new package: expected 1 package but got %d", len(mp)))
+	}
+	packageName := mp[0].Name
+
+	enabled, installErr, statusErr := packages.GetInstallStatus(ctx, cli, packageName)
+	if statusErr != nil {
+		return unavailable(fmt.Sprintf("failed to get target package status: %v", statusErr))
+	}
+	if !enabled {
+		if installErr != "" {
+			clearUpgradeAnnotation(ctx, cli, mo, m)
+			return fmt.Errorf("%w: %s", consts.ErrPackageInstallFailed, installErr)
+		}
+		return unavailable(fmt.Sprintf("target package not ready: enabled=%t", enabled))
+	}
+
+	targetBaseline := targetUpgradeBaseline(m)
+	if skipNoOperatorResource(ctx, cli, m) == nil {
+		if _, err := packages.GetMiddlewareOperatorBaseline(ctx, cli, targetBaseline, packageName); err != nil {
 			return err
 		}
-		defer func() {
-			if retErr != nil && !errors.Is(retErr, consts.ErrPackageNotReady) {
-				log.FromContext(ctx).Error(retErr, "failed to upgrade MiddlewareOperator")
-				conditionUpdating.Failed(ctx, retErr.Error(), m.Generation)
-			} else if retErr == nil {
-				log.FromContext(ctx).Info("MiddlewareOperator upgrade succeeded")
-				conditionUpdating.Success(ctx, m.Generation)
-			}
-			if updateErr := k8s.UpdateMiddlewareOperatorStatus(ctx, cli, m); updateErr != nil {
-				log.FromContext(ctx).Error(updateErr, "failed to update MiddlewareOperator status during upgrade")
-				if retErr == nil {
-					retErr = updateErr
-				}
-			}
-		}()
+	}
 
-		log.FromContext(ctx).Info("upgrading MiddlewareOperator", "name", m.Name, "namespace", m.Namespace)
-		if conditionChecked.Status == metav1.ConditionTrue {
-			targetVersion := m.Annotations[v1.LabelUpdate]
+	// Recheck the target before the switch. Keep the current spec and metadata
+	// intact until the API confirms the patch, including on conflict retries.
+	pkg, err := packages.Get(ctx, cli, packageName)
+	switch {
+	case err != nil:
+		return unavailable(fmt.Sprintf("failed to re-fetch package after switching: %v", err))
+	case pkg == nil:
+		return unavailable("package is nil after switching to new package")
+	case !pkg.Enabled:
+		return unavailable(fmt.Sprintf("package still not enabled after switching: %s", packageName))
+	}
 
-			// Get the new package
-			var mp []v1.MiddlewarePackage
-			mp, err = packages.ListCompatibleMiddlewarePackages(ctx, cli, client.MatchingLabels{
-				v1.LabelComponent:      m.Labels[v1.LabelComponent],
-				v1.LabelPackageVersion: targetVersion,
-			})
-			if err != nil {
-				return err
-			}
-
-			if len(mp) != 1 {
-				err = markPackageUnavailable(
-					ctx,
-					conditionUpdating,
-					targetVersion,
-					fmt.Sprintf("failed to get new package: expected 1 package but got %d", len(mp)),
-					m.Generation,
-				)
-				if errors.Is(err, consts.ErrPackageUnavailableExceeded) {
-					clearUpgradeAnnotation(ctx, cli, mo, m)
-				}
-				return err
-			}
-
-			// Do not continue parsing/switching baseline when package is not ready: avoid tight loop stuck in Updating state.
-			enabled, installErr, statusErr := packages.GetInstallStatus(ctx, cli, mp[0].Name)
-			if statusErr != nil || !enabled {
-				if statusErr == nil && installErr != "" {
-					// Terminal failure: package content installation failed (e.g., invalid resource naming). Mark upgrade as failed and clear upgrade annotation to avoid 5s requeue spam.
-					err = fmt.Errorf("%w: %s", consts.ErrPackageInstallFailed, installErr)
-					clearUpgradeAnnotation(ctx, cli, mo, m)
-					return err
-				}
-				reason := fmt.Sprintf("target package not ready: enabled=%t", enabled)
-				if statusErr != nil {
-					reason = fmt.Sprintf("failed to get target package status: %v", statusErr)
-				}
-				err = markPackageUnavailable(ctx, conditionUpdating, targetVersion, reason, m.Generation)
-				if errors.Is(err, consts.ErrPackageUnavailableExceeded) {
-					clearUpgradeAnnotation(ctx, cli, mo, m)
-				}
-				return err
-			}
-
-			targetBaseline := targetUpgradeBaseline(m)
-
-			// Parse the new package
-			if skipErr := skipNoOperatorResource(ctx, cli, m); skipErr == nil {
-				_, err = packages.GetMiddlewareOperatorBaseline(ctx, cli, targetBaseline, mp[0].Name)
-				if err != nil {
-					return err
-				}
-			}
-
-			// Save original state; roll back in-memory changes if subsequent cluster write fails,
-			// preventing the controller defer from reading polluted Annotations/Labels/Spec.
-			origSpec := m.Spec
-			origLabels := m.Labels
-			origAnnotations := m.Annotations
-			rollback := func() {
-				m.Spec = origSpec
-				m.Labels = origLabels
-				m.Annotations = origAnnotations
-			}
-
-			oldGlobe := m.Spec.Globe
-			oldPreActions := m.Spec.PreActions
-			nextSpec := v1.MiddlewareOperatorSpec{
-				Globe:      oldGlobe,
-				PreActions: oldPreActions,
-				Baseline:   targetBaseline,
-			}
-			// Copy maps before modification to avoid mutating origLabels/origAnnotations references
-			newLabels := make(map[string]string, len(m.Labels))
-			for k, v := range m.Labels {
-				newLabels[k] = v
-			}
-			newLabels[v1.LabelPackageVersion] = targetVersion
-			newLabels[v1.LabelPackageName] = mp[0].Name
-			m.Spec = nextSpec
-			m.Labels = newLabels
-			newAnnotations := make(map[string]string, len(m.Annotations))
-			for k, v := range m.Annotations {
-				if k != v1.LabelUpdate && k != v1.LabelBaseline {
-					newAnnotations[k] = v
-				}
-			}
-			m.Annotations = newAnnotations
-
-			// Check once; if not satisfied, return a sentinel error for controller RequeueAfter
-			pkg, pkgErr := packages.Get(ctx, cli, m.Labels[v1.LabelPackageName])
-			if pkgErr != nil || pkg == nil || !pkg.Enabled {
-				reason := "validation failed after switching to new package"
-				if pkgErr != nil {
-					reason = fmt.Sprintf("failed to re-fetch package after switching: %v", pkgErr)
-				} else if pkg == nil {
-					reason = "package is nil after switching to new package"
-				} else if !pkg.Enabled {
-					reason = fmt.Sprintf("package still not enabled after switching: %s", m.Labels[v1.LabelPackageName])
-				}
-				rollback()
-				err = markPackageUnavailable(ctx, conditionUpdating, targetVersion, reason, m.Generation)
-				if errors.Is(err, consts.ErrPackageUnavailableExceeded) {
-					clearUpgradeAnnotation(ctx, cli, mo, m)
-				}
-				return err
-			}
-
-			publication := upgradePublication{
-				Target: upgradeTarget{
-					Package:  mp[0].Name,
-					Version:  targetVersion,
-					Baseline: targetBaseline,
-				},
-			}
-			err = startUpgradePublication(ctx, cli, m, nextSpec, newLabels, publication)
-			if err != nil {
-				rollback()
-				return err
-			}
-			// Refresh cache after successful upgrade
-			if _, refreshErr := k8s.GetMiddlewareOperator(ctx, cli, m.Name, m.Namespace); refreshErr != nil {
-				log.FromContext(ctx).Info("failed to refresh MiddlewareOperator cache", "warning", true, "namespace", m.Namespace, "name", m.Name, "err", refreshErr)
-			}
-		}
+	nextSpec := v1.MiddlewareOperatorSpec{
+		Globe:      m.Spec.Globe,
+		PreActions: m.Spec.PreActions,
+		Baseline:   targetBaseline,
+	}
+	nextLabels := make(map[string]string, len(m.Labels)+2)
+	maps.Copy(nextLabels, m.Labels)
+	nextLabels[v1.LabelPackageVersion] = targetVersion
+	nextLabels[v1.LabelPackageName] = packageName
+	publication := upgradePublication{Target: upgradeTarget{Package: packageName, Version: targetVersion, Baseline: targetBaseline}}
+	if err := startUpgradePublication(ctx, cli, m, nextSpec, nextLabels, publication); err != nil {
+		return err
+	}
+	if _, refreshErr := k8s.GetMiddlewareOperator(ctx, cli, m.Name, m.Namespace); refreshErr != nil {
+		log.FromContext(ctx).Info("failed to refresh MiddlewareOperator cache", "warning", true, "namespace", m.Namespace, "name", m.Name, "err", refreshErr)
 	}
 	return nil
 }
 
-// Step3: MiddlewareOperator extra resource publishing
-// handleExtraResource handles extra resources
-func handleExtraResource(ctx context.Context, cli client.Client, act consts.HandleAction, m *v1.MiddlewareOperator) (err error) {
-	conditionBuildExtraResource := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeBuildExtraResource)
-	defer func() {
-		if act != consts.HandleActionDelete {
-			if err != nil {
-				log.FromContext(ctx).Error(err, "extra resource error", "action", act)
-				conditionBuildExtraResource.Failed(ctx, err.Error(), m.Generation)
-			} else {
-				log.FromContext(ctx).Info("extra resource finished", "action", act)
-				conditionBuildExtraResource.Success(ctx, m.Generation)
-			}
-		}
-	}()
-
-	var mcs []*v1.MiddlewareConfiguration
-
-	switch act {
-	case consts.HandleActionDelete:
+func handleExtraResource(ctx context.Context, cli client.Client, act consts.HandleAction, m *v1.MiddlewareOperator) error {
+	condition := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeBuildExtraResource)
+	if act == consts.HandleActionDelete {
 		return middlewareconfiguration.DeleteTemplateRenderedResources(ctx, cli, m, m, nil)
-
-	case consts.HandleActionPublish, consts.HandleActionUpdate:
-		mcs, err = middlewareconfiguration.GetTemplateParsedMiddlewareConfigurations(ctx, cli, act, m)
-		if err != nil {
-			return err
-		}
-		_, err = middlewareconfiguration.ReconcileRenderedConfigurationResources(ctx, cli, m, act, mcs)
-		return err
 	}
-
-	return nil
+	return middlewareconfiguration.PublishExtraResources(ctx, cli, act, m, condition)
 }
 
 // HandleResource handles resources
@@ -370,9 +265,7 @@ func HandleResource(ctx context.Context, cli client.Client, action consts.Handle
 	}
 	rendered := m.DeepCopy()
 	rendered.SetGroupVersionKind(v1.GroupVersion.WithKind("MiddlewareOperator"))
-	defer func() {
-		m.Status = rendered.Status
-	}()
+	defer func() { m.Status = rendered.Status }()
 	if action != consts.HandleActionDelete && v1.IsReconcileSuspended(rendered.GetAnnotations()) {
 		log.FromContext(ctx).Info("skipping MiddlewareOperator child-resource reconciliation because it is suspended",
 			"name", rendered.Name,
@@ -409,7 +302,7 @@ func HandleResource(ctx context.Context, cli client.Client, action consts.Handle
 			)
 		}
 		// Deployment deletion only needs name/namespace
-		if err := k8s.DeleteDeployment(ctx, cli, rendered.Name, rendered.Namespace); err != nil && !apiErrors.IsNotFound(err) {
+		if err := client.IgnoreNotFound(k8s.DeleteDeployment(ctx, cli, rendered.Name, rendered.Namespace)); err != nil {
 			return fmt.Errorf("delete deployment error: %w", err)
 		}
 		return nil
@@ -438,28 +331,21 @@ func HandleResource(ctx context.Context, cli client.Client, action consts.Handle
 }
 
 func hydrateDeleteContext(ctx context.Context, cli client.Client, m *v1.MiddlewareOperator) error {
-	log.FromContext(ctx).Info("start hydrating MiddlewareOperator delete context",
-		"name", m.Name,
-		"namespace", m.Namespace,
-		"packageName", m.Labels[v1.LabelPackageName],
-		"baseline", m.Spec.Baseline,
-		"configurationsCount", len(m.Spec.Configurations),
-		"permissionsCount", len(m.Spec.Permissions),
-		"permissionScope", m.Spec.PermissionScope,
-		"hasGlobe", m.Spec.Globe != nil && len(m.Spec.Globe.Raw) > 0,
-	)
+	logger := log.FromContext(ctx).WithValues("name", m.Name, "namespace", m.Namespace)
+	scope := m.Spec.PermissionScope
+	inheritScope := scope == "" || scope == v1.PermissionScopeUnknown
+	hasGlobe := func() bool { return m.Spec.Globe != nil && len(m.Spec.Globe.Raw) > 0 }
+	configs, permissions := len(m.Spec.Configurations), len(m.Spec.Permissions)
+	labels, annotations := len(m.Labels), len(m.Annotations)
+	logger.Info("start hydrating MiddlewareOperator delete context",
+		"packageName", m.Labels[v1.LabelPackageName], "baseline", m.Spec.Baseline,
+		"configurationsCount", configs, "permissionsCount", permissions,
+		"permissionScope", scope, "hasGlobe", hasGlobe())
 
 	baseline, err := middlewareoperatorbaseline.Get(ctx, cli, m.Spec.Baseline, m.Labels[v1.LabelPackageName])
 	if err != nil {
 		return fmt.Errorf("get baseline error: %w", err)
 	}
-
-	configurationsBefore := len(m.Spec.Configurations)
-	permissionsBefore := len(m.Spec.Permissions)
-	labelsBefore := len(m.Labels)
-	annotationsBefore := len(m.Annotations)
-	scopeBefore := m.Spec.PermissionScope
-	globeHydrated := false
 
 	if err = tools.StructMerge(&baseline.Spec.Configurations, &m.Spec.Configurations, tools.StructMergeArrayType); err != nil {
 		return fmt.Errorf("struct merge configurations error: %w", err)
@@ -469,65 +355,47 @@ func hydrateDeleteContext(ctx context.Context, cli client.Client, m *v1.Middlewa
 		return fmt.Errorf("struct merge permissions error: %w", err)
 	}
 
-	// Render template expressions in permission ServiceAccountName.
-	// Baseline stores templates like "{{ .Globe.Name }}-xxx", which must be
-	// resolved to actual names (e.g. "nacos-hc-operator-xxx") before deletion.
-	// ServiceAccountName in baseline is a template expression; it must be rendered to actual names before deletion.
-	templateValues, tvErr := tools.GetTemplateValues(ctx, m)
-	if tvErr != nil {
-		return fmt.Errorf("get template values for permission rendering: %w", tvErr)
+	// Permission templates must see the owner's original Globe and metadata.
+	values, err := tools.GetTemplateValues(ctx, m)
+	if err != nil {
+		return fmt.Errorf("get template values for permission rendering: %w", err)
 	}
-	for i, perm := range m.Spec.Permissions {
-		if strings.Contains(perm.ServiceAccountName, "{{") {
-			rendered, renderErr := tools.TemplateParse(ctx, perm.ServiceAccountName, templateValues)
-			if renderErr != nil {
-				log.FromContext(ctx).Info("render permission ServiceAccountName failed", "warning", true, "err", renderErr)
-				continue
-			}
-			m.Spec.Permissions[i].ServiceAccountName = strings.TrimSpace(rendered)
+	for i := range m.Spec.Permissions {
+		perm := &m.Spec.Permissions[i]
+		if !strings.Contains(perm.ServiceAccountName, "{{") {
+			continue
 		}
+		rendered, err := tools.TemplateParse(ctx, perm.ServiceAccountName, values)
+		if err != nil {
+			log.FromContext(ctx).Info("render permission ServiceAccountName failed", "warning", true, "err", err)
+			continue
+		}
+		perm.ServiceAccountName = strings.TrimSpace(rendered)
 	}
 
-	if err = tools.StructMerge(&baseline.Labels, &m.Labels, tools.StructMergeMapType); err != nil {
-		return fmt.Errorf("struct merge labels error: %w", err)
+	if field, err := packages.MergeBaselineMetadata(&baseline.ObjectMeta, &m.ObjectMeta); err != nil {
+		return fmt.Errorf("struct merge %s error: %w", field, err)
 	}
-
-	if err = tools.StructMerge(&baseline.Annotations, &m.Annotations, tools.StructMergeMapType); err != nil {
-		return fmt.Errorf("struct merge annotations error: %w", err)
-	}
-
-	if m.Spec.PermissionScope == v1.PermissionScopeUnknown || m.Spec.PermissionScope == "" {
+	if inheritScope {
 		m.Spec.PermissionScope = baseline.Spec.PermissionScope
 	}
-
-	if (m.Spec.Globe == nil || len(m.Spec.Globe.Raw) == 0) && baseline.Spec.Globe != nil {
+	inheritGlobe := !hasGlobe() && baseline.Spec.Globe != nil
+	if inheritGlobe {
 		m.Spec.Globe = baseline.Spec.Globe.DeepCopy()
-		globeHydrated = true
 	}
 
-	log.FromContext(ctx).Info("finished hydrating MiddlewareOperator delete context",
-		"name", m.Name,
-		"namespace", m.Namespace,
-		"packageName", m.Labels[v1.LabelPackageName],
-		"baseline", m.Spec.Baseline,
-		"configurationsBefore", configurationsBefore,
-		"configurationsAfter", len(m.Spec.Configurations),
-		"permissionsBefore", permissionsBefore,
-		"permissionsAfter", len(m.Spec.Permissions),
-		"labelsBefore", labelsBefore,
-		"labelsAfter", len(m.Labels),
-		"annotationsBefore", annotationsBefore,
-		"annotationsAfter", len(m.Annotations),
-		"permissionScopeBefore", scopeBefore,
-		"permissionScopeAfter", m.Spec.PermissionScope,
-		"permissionScopeHydrated", (scopeBefore == v1.PermissionScopeUnknown || scopeBefore == "") && m.Spec.PermissionScope != "",
-		"globeHydrated", globeHydrated,
-		"hasGlobeAfterHydrate", m.Spec.Globe != nil && len(m.Spec.Globe.Raw) > 0,
-		"configurationsHydrated", len(m.Spec.Configurations) > configurationsBefore,
-		"permissionsHydrated", len(m.Spec.Permissions) > permissionsBefore,
-		"labelsHydrated", len(m.Labels) > labelsBefore,
-		"annotationsHydrated", len(m.Annotations) > annotationsBefore,
-	)
+	logger.Info("finished hydrating MiddlewareOperator delete context",
+		"packageName", m.Labels[v1.LabelPackageName], "baseline", m.Spec.Baseline,
+		"configurationsBefore", configs, "configurationsAfter", len(m.Spec.Configurations),
+		"permissionsBefore", permissions, "permissionsAfter", len(m.Spec.Permissions),
+		"labelsBefore", labels, "labelsAfter", len(m.Labels),
+		"annotationsBefore", annotations, "annotationsAfter", len(m.Annotations),
+		"permissionScopeBefore", scope, "permissionScopeAfter", m.Spec.PermissionScope,
+		"permissionScopeHydrated", inheritScope && m.Spec.PermissionScope != "",
+		"globeHydrated", inheritGlobe, "hasGlobeAfterHydrate", hasGlobe(),
+		"configurationsHydrated", len(m.Spec.Configurations) > configs,
+		"permissionsHydrated", len(m.Spec.Permissions) > permissions,
+		"labelsHydrated", len(m.Labels) > labels, "annotationsHydrated", len(m.Annotations) > annotations)
 
 	return nil
 }
@@ -549,53 +417,34 @@ func renderOperatorWithBaseline(ctx context.Context, cli client.Client, m *v1.Mi
 		return fmt.Errorf("get baseline error: %w", err)
 	}
 
-	err = tools.StructMerge(&baseline.Spec, &m.Spec, tools.StructMergeMapType)
-	if err != nil {
+	if err := tools.StructMerge(&baseline.Spec, &m.Spec, tools.StructMergeMapType); err != nil {
 		return fmt.Errorf("struct merge error: %w", err)
 	}
 
-	err = tools.StructMerge(&baseline.Labels, &m.Labels, tools.StructMergeMapType)
-	if err != nil {
+	if err := tools.StructMerge(&baseline.Labels, &m.Labels, tools.StructMergeMapType); err != nil {
 		return fmt.Errorf("struct merge error: %w", err)
 	}
 
-	for _, baselinePre := range baseline.Spec.PreActions {
-		if !baselinePre.Fixed {
-			for idx, pre := range m.Spec.PreActions {
-				if pre.Name == baselinePre.Name {
-					err = tools.StructMerge(&baselinePre, &pre, tools.StructMergeMapType)
-					if err != nil {
-						return fmt.Errorf("struct merge error: %w", err)
-					}
-					m.Spec.PreActions[idx] = pre
-					break
-				}
-			}
-		}
+	if err := middlewareaction.MergePreActions(m, baseline.Spec.PreActions); err != nil {
+		return err
 	}
 
-	var templateValues *tools.TemplateValues
-	templateValues, err = tools.GetTemplateValues(ctx, m)
+	templateValues, err := tools.GetTemplateValues(ctx, m)
 	if err != nil {
 		return fmt.Errorf("get template values error: %w", err)
 	}
 
-	var specBytes []byte
-	specBytes, err = yaml.Marshal(m.Spec)
+	specBytes, err := yaml.Marshal(m.Spec)
 	if err != nil {
 		return fmt.Errorf("marshal spec error: %w", err)
 	}
 
-	specBytes = tools.ProcessYAMLGoTemp(specBytes)
-
-	var parse string
-	parse, err = tools.TemplateParse(ctx, string(specBytes), templateValues)
+	parse, err := tools.TemplateParse(ctx, string(tools.ProcessYAMLGoTemp(specBytes)), templateValues)
 	if err != nil {
 		return fmt.Errorf("template parse error: %w", err)
 	}
 
-	err = yaml.Unmarshal([]byte(parse), &m.Spec)
-	if err != nil {
+	if err := yaml.Unmarshal([]byte(parse), &m.Spec); err != nil {
 		return fmt.Errorf("unmarshal spec error: %w", err)
 	}
 

@@ -19,64 +19,19 @@ package k8s
 import (
 	"context"
 
-	"github.com/harmonycloud/opensaola/api/v1"
+	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
-
-func MiddlewareActionGroupVersionKind() schema.GroupVersionKind {
-	return schema.GroupVersionKind{
-		Group:   "middleware.cn",
-		Version: "v1",
-		Kind:    "MiddlewareAction",
-	}
-}
-
-func MiddlewareActionGroupResource() schema.GroupResource {
-	return schema.GroupResource{
-		Group:    MiddlewareActionGroupVersionKind().Group,
-		Resource: MiddlewareActionGroupVersionKind().Kind,
-	}
-}
-
-// CreateMiddlewareAction creates a MiddlewareAction.
-func CreateMiddlewareAction(ctx context.Context, cli client.Client, m *v1.MiddlewareAction) error {
-	// First check if it already exists
-	_, err := GetMiddleware(ctx, cli, m.Name, m.Namespace)
-	if err == nil {
-		return errors.NewAlreadyExists(MiddlewareGroupResource(), m.Name)
-	}
-	return cli.Create(ctx, m)
-}
 
 func DeleteMiddlewareAction(ctx context.Context, cli client.Client, m *v1.MiddlewareAction) error {
 	return cli.Delete(ctx, m)
 }
 
-func UpdateMiddlewareAction(ctx context.Context, cli client.Client, m *v1.MiddlewareAction) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		now, err := GetMiddlewareAction(ctx, cli, m.Name, m.Namespace)
-		if err != nil {
-			return err
-		}
-		now.Spec = m.Spec
-		return cli.Update(ctx, now)
-	})
-}
-
 func GetMiddlewareAction(ctx context.Context, cli client.Client, name, namespace string) (*v1.MiddlewareAction, error) {
-	m := new(v1.MiddlewareAction)
-	err := cli.Get(ctx, client.ObjectKey{
-		Name:      name,
-		Namespace: namespace,
-	}, m)
-	if err != nil {
-		return nil, err
-	}
-	return m, nil
+	return getObject[v1.MiddlewareAction](ctx, cli, client.ObjectKey{Name: name, Namespace: namespace})
 }
 
 func ListMiddlewareActions(ctx context.Context, cli client.Client, namespace string, labelsSelector client.MatchingLabels) ([]v1.MiddlewareAction, error) {
@@ -86,11 +41,7 @@ func ListMiddlewareActions(ctx context.Context, cli client.Client, namespace str
 		return nil, err
 	}
 
-	var results []v1.MiddlewareAction
-	for _, item := range list.Items {
-		results = append(results, item)
-	}
-	return results, nil
+	return append([]v1.MiddlewareAction(nil), list.Items...), nil
 }
 
 // UpdateMiddlewareActionStatus claims a new execution with the resourceVersion
@@ -107,10 +58,7 @@ func UpdateMiddlewareActionStatus(ctx context.Context, cli client.Client, m *v1.
 			return err
 		}
 		var now v1.MiddlewareAction
-		reader := client.Reader(cli)
-		if r := getStatusAPIReader(); r != nil {
-			reader = r
-		}
+		reader := statusReader(cli)
 		if readErr := reader.Get(ctx, client.ObjectKeyFromObject(m), &now); readErr != nil {
 			return readErr
 		}

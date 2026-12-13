@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
@@ -31,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 var errOutcomeUnknown = errors.New("execution outcome unknown; verify the target before retrying")
@@ -126,60 +128,76 @@ func failAction(ctx context.Context, cli client.Client, m *v1.MiddlewareAction, 
 	return errors.Join(errors.New(string(m.Status.Reason)), k8s.UpdateMiddlewareActionStatus(ctx, cli, m, previous))
 }
 
-// TemplateParseWithBaseline parses and merges the template with baseline
+// Render before checking the receipt, as in the original execution flow.
+// A completed step can still report a template error, but must not run again.
+func executeStep(ctx *context.Context, cli client.Client, step v1.Step, m *v1.MiddlewareAction,
+	run func(v1.Step) (string, error)) (err error) {
+	condition := status.GetCondition(*ctx, &m.Status.Conditions, "STEP-"+step.Name)
+	var msg string
+	defer func() {
+		if r := recover(); r != nil {
+			buf := make([]byte, 4096)
+			n := runtime.Stack(buf, false)
+			log.FromContext(*ctx).Error(fmt.Errorf("panic: %v", r), "panic recovered in action execution", "stack", string(buf[:n]))
+			err = fmt.Errorf("panic: %v", r)
+		}
+		if err != nil {
+			condition.Failed(*ctx, safeActionDiagnosticMessage(err.Error()), m.Generation)
+		} else {
+			condition.SuccessWithMsg(*ctx, safeActionDiagnosticMessage(msg), m.Generation)
+		}
+	}()
+	values, err := tools.GetTemplateValues(*ctx, m)
+	if err != nil {
+		return err
+	}
+	if err := TemplateParseWithBaseline(*ctx, cli, &step, values); err != nil {
+		return err
+	}
+	if condition.Status != metav1.ConditionTrue {
+		msg, err = run(step)
+	}
+	return err
+}
+
+// TemplateParseWithBaseline renders step fields in their original order.
 func TemplateParseWithBaseline(ctx context.Context, cli client.Client, step *v1.Step, templateValues *tools.TemplateValues) error {
+	render := func(field *string) error {
+		value, err := tools.TemplateParse(ctx, *field, templateValues)
+		if err != nil {
+			return fmt.Errorf("template parse error: %w", err)
+		}
+		*field = value
+		return nil
+	}
 	if step.CUE != "" {
-		cueParse, err := tools.TemplateParse(ctx, step.CUE, templateValues)
-		if err != nil {
-			return fmt.Errorf("template parse error: %w", err)
-		}
-
-		step.CUE = cueParse
-	}
-
-	for idx, v := range step.CMD.Command {
-		parse, err := tools.TemplateParse(ctx, v, templateValues)
-		if err != nil {
-			return fmt.Errorf("template parse error: %w", err)
-		}
-		step.CMD.Command[idx] = parse
-	}
-
-	if step.HTTP.URL != "" {
-		parse, err := tools.TemplateParse(ctx, step.HTTP.URL, templateValues)
-		if err != nil {
-			return fmt.Errorf("template parse error: %w", err)
-		}
-		step.HTTP.URL = parse
-
-		parse, err = tools.TemplateParse(ctx, step.HTTP.Method, templateValues)
-		if err != nil {
-			return fmt.Errorf("template parse error: %w", err)
-		}
-		step.HTTP.Method = parse
-
-		parse, err = tools.TemplateParse(ctx, step.HTTP.Body, templateValues)
-		if err != nil {
-			return fmt.Errorf("template parse error: %w", err)
-		}
-		step.HTTP.Body = parse
-
-		var headersJson []byte
-		headersJson, err = json.Marshal(step.HTTP.Header)
-		if err != nil {
-			return fmt.Errorf("marshal headers error: %w", err)
-		}
-		var headersString string
-		headersString, err = tools.TemplateParse(ctx, string(headersJson), templateValues)
-		if err != nil {
-			return fmt.Errorf("template parse error: %w", err)
-		}
-
-		err = json.Unmarshal([]byte(headersString), &step.HTTP.Header)
-		if err != nil {
-			return fmt.Errorf("unmarshal headers error: %w", err)
+		if err := render(&step.CUE); err != nil {
+			return err
 		}
 	}
-
+	for i := range step.CMD.Command {
+		if err := render(&step.CMD.Command[i]); err != nil {
+			return err
+		}
+	}
+	if step.HTTP.URL == "" {
+		return nil
+	}
+	for _, field := range []*string{&step.HTTP.URL, &step.HTTP.Method, &step.HTTP.Body} {
+		if err := render(field); err != nil {
+			return err
+		}
+	}
+	raw, err := json.Marshal(step.HTTP.Header)
+	if err != nil {
+		return fmt.Errorf("marshal headers error: %w", err)
+	}
+	headers := string(raw)
+	if err := render(&headers); err != nil {
+		return err
+	}
+	if err := json.Unmarshal([]byte(headers), &step.HTTP.Header); err != nil {
+		return fmt.Errorf("unmarshal headers error: %w", err)
+	}
 	return nil
 }

@@ -62,7 +62,8 @@ func RebuildMissingPrimaryCustomResource(ctx context.Context, cli client.Client,
 	// interrupted recreation across transient read failures; safe rendering is
 	// only necessary for that case when the object is present again.
 	prior := meta.FindStatusCondition(m.Status.Conditions, v1.CondTypeApplyCluster)
-	retryRebuild := prior != nil && prior.Status == metav1.ConditionFalse && prior.ObservedGeneration == m.Generation && prior.Reason == PrimaryResourceRebuildFailedReason
+	failed := prior != nil && prior.Status == metav1.ConditionFalse && prior.ObservedGeneration == m.Generation
+	retryRebuild := failed && prior.Reason == PrimaryResourceRebuildFailedReason
 	reason := PrimaryResourceCheckFailedReason
 	if retryRebuild {
 		reason = PrimaryResourceRebuildFailedReason
@@ -90,7 +91,7 @@ func RebuildMissingPrimaryCustomResource(ctx context.Context, cli client.Client,
 			return false, err
 		}
 		if !retryRebuild {
-			if prior != nil && prior.Status == metav1.ConditionFalse && prior.ObservedGeneration == m.Generation && prior.Reason == PrimaryResourceCheckFailedReason {
+			if failed && prior.Reason == PrimaryResourceCheckFailedReason {
 				status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeApplyCluster).Success(ctx, m.Generation)
 			}
 			ensurePrimaryCRStatusObservation(ctx, cli, m, live, *gvk)
@@ -123,12 +124,7 @@ func RebuildMissingPrimaryCustomResource(ctx context.Context, cli client.Client,
 	if _, _, err = watcher.EnsureCRWatcher(ctx, cli, cr, m.Name, m.Namespace); err != nil {
 		return false, fmt.Errorf("observe recovered primary resource: %w", err)
 	}
-	observerMID := m.DeepCopy()
-	go func() {
-		if syncErr := synchronizer.SyncCustomResourceV2(ctx, cli, cr, observerMID); syncErr != nil {
-			log.FromContext(ctx).Error(syncErr, "recovered primary resource sync exited", "gvk", cr.GroupVersionKind(), "namespace", cr.GetNamespace(), "name", cr.GetName())
-		}
-	}()
+	go syncPrimaryStatus(ctx, cli, cr, m.DeepCopy(), "recovered primary resource sync exited")
 	return true, nil
 }
 
@@ -145,12 +141,7 @@ func ensurePrimaryCRStatusObservation(ctx context.Context, cli client.Client, m 
 	if synchronizer.IsSyncCustomResourceActive(m.Namespace, m.Name, gvk, observedCR.GetName()) {
 		return
 	}
-	observerMID := m.DeepCopy()
-	go func() {
-		if syncErr := synchronizer.SyncCustomResourceV2(ctx, cli, observedCR, observerMID); syncErr != nil {
-			log.FromContext(ctx).Error(syncErr, "self-healed primary resource sync exited", "gvk", gvk, "namespace", observedCR.GetNamespace(), "name", observedCR.GetName())
-		}
-	}()
+	go syncPrimaryStatus(ctx, cli, observedCR, m.DeepCopy(), "self-healed primary resource sync exited")
 }
 
 func validateRebuildPrimaryOwner(m *v1.Middleware, cr *unstructured.Unstructured) error {

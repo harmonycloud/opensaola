@@ -31,27 +31,17 @@ import (
 	"github.com/harmonycloud/opensaola/internal/service/status"
 	"github.com/harmonycloud/opensaola/pkg/tools/ctxkeys"
 	appsv1 "k8s.io/api/apps/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/tools/record"
-	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
-	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
 // MiddlewareOperatorReconciler reconciles a MiddlewareOperator object
-type MiddlewareOperatorReconciler struct {
-	client.Client
-	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
-}
+type MiddlewareOperatorReconciler Dependencies
 
 var (
 	errMiddlewareOperatorFinalizerAdded  = errors.New("middlewareoperator finalizer added")
@@ -121,25 +111,15 @@ func (r *MiddlewareOperatorReconciler) Reconcile(ctx context.Context, req ctrl.R
 // handleMiddlewareOperator handles the middlewareOperator reconcile logic.
 // Uses named return value retErr so the deferred status-write logic can detect and propagate errors.
 func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Context, mo *v1.MiddlewareOperator) (retErr error) {
-	var err error
 	if !mo.DeletionTimestamp.IsZero() {
 		return r.deleteMiddlewareOperator(ctx, mo)
 	}
 	// Object is not being deleted, ensure finalizer exists
 	if !controllerutil.ContainsFinalizer(mo, v1.FinalizerMiddlewareOperator) {
-		controllerutil.AddFinalizer(mo, v1.FinalizerMiddlewareOperator)
-		if updateErr := r.Update(ctx, mo); updateErr != nil {
-			log.FromContext(ctx).Error(updateErr, "failed to add finalizer for MiddlewareOperator", "namespace", mo.Namespace, "name", mo.Name)
-			return updateErr
+		if err := addOwnerFinalizer(ctx, r.Client, mo, v1.FinalizerMiddlewareOperator, "MiddlewareOperator"); err != nil {
+			log.FromContext(ctx).Error(err, "failed to add finalizer for MiddlewareOperator", "namespace", mo.Namespace, "name", mo.Name)
+			return err
 		}
-		log.FromContext(ctx).Info("MiddlewareOperator finalizer added",
-			"name", mo.Name,
-			"namespace", mo.Namespace,
-			"path", "mainline",
-			"finalizer_action", "add",
-			"legacy_reason", "",
-			"cleanup_result", "skipped",
-		)
 		return errMiddlewareOperatorFinalizerAdded
 	}
 	if v1.IsReconcileSuspended(mo.GetAnnotations()) {
@@ -167,28 +147,7 @@ func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Cont
 		reason := ""
 		noOperator := middlewareoperator.IsNoOperatorResource(mo) || errors.Is(retErr, consts.NoOperator)
 		if !noOperator {
-			_, upgrading := mo.Annotations[v1.LabelUpdate]
-			pendingUpgrade := mo.Annotations[v1.AnnotationPendingUpgrade] != ""
-			if !upgrading && !pendingUpgrade {
-				clearCompletedUpgradeCondition(&mo.Status.Conditions)
-			}
-
-			if condition, ok := currentFalseCondition(mo.Status.Conditions, mo.Generation); ok {
-				state = v1.StateUnavailable
-				reason = condition.Message
-			}
-
-			// When reconcile returns an error but no condition is marked False yet, fall back to writing Unavailable with the error.
-			if retErr != nil && state == v1.StateAvailable {
-				state = v1.StateUnavailable
-				reason = retErr.Error()
-			}
-
-			// If an upgrade request or pending upgrade receipt is active, keep Updating until convergence.
-			if (upgrading || pendingUpgrade) && state == v1.StateAvailable {
-				state = v1.StateUpdating
-				reason = ""
-			}
+			state, reason = publicationState(mo, &mo.Status.Conditions, retErr)
 		}
 
 		if state != mo.Status.State {
@@ -200,9 +159,7 @@ func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Cont
 
 		// Only advance ObservedGeneration when this reconcile has converged successfully and is not in Updating state.
 		if (retErr == nil || noOperator) && mo.Status.State != v1.StateUpdating {
-			if mo.Status.ObservedGeneration < mo.Generation {
-				mo.Status.ObservedGeneration = mo.Generation
-			}
+			mo.Status.ObservedGeneration = max(mo.Status.ObservedGeneration, mo.Generation)
 		}
 
 		statusErr := k8s.UpdateMiddlewareOperatorStatus(ctx, r.Client, mo)
@@ -215,22 +172,25 @@ func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Cont
 		}
 	}()
 
-	if err = middlewareoperator.Check(ctx, r.Client, mo); err != nil {
-		r.Recorder.Event(mo, "Warning", "ValidationFailed", err.Error())
-		log.FromContext(ctx).Error(err, "failed to validate MiddlewareOperator", "namespace", mo.Namespace, "name", mo.Name)
-		return fmt.Errorf("failed to validate middlewareOperatorBaseline: %w", err)
+	validate := func() error {
+		if err := middlewareoperator.Check(ctx, r.Client, mo); err != nil {
+			r.Recorder.Event(mo, "Warning", "ValidationFailed", err.Error())
+			log.FromContext(ctx).Error(err, "failed to validate MiddlewareOperator", "namespace", mo.Namespace, "name", mo.Name)
+			return fmt.Errorf("failed to validate middlewareOperatorBaseline: %w", err)
+		}
+		return nil
 	}
-
-	if err = middlewareoperator.ReplacePackage(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, mo); err != nil {
+	if err := validate(); err != nil {
+		return err
+	}
+	if err := middlewareoperator.ReplacePackage(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, mo); err != nil {
 		log.FromContext(ctx).Error(err, "failed to replace package for MiddlewareOperator", "namespace", mo.Namespace, "name", mo.Name)
 		return fmt.Errorf("upgrade failed: %w", err)
 	}
 	if mo.Generation != generation {
 		generation = mo.Generation
-		if err = middlewareoperator.Check(ctx, r.Client, mo); err != nil {
-			r.Recorder.Event(mo, "Warning", "ValidationFailed", err.Error())
-			log.FromContext(ctx).Error(err, "failed to validate MiddlewareOperator", "namespace", mo.Namespace, "name", mo.Name)
-			return fmt.Errorf("failed to validate middlewareOperatorBaseline: %w", err)
+		if err := validate(); err != nil {
+			return err
 		}
 	}
 	if middlewareoperator.IsNoOperatorResource(mo) {
@@ -238,34 +198,34 @@ func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Cont
 	}
 	ctx = apply.WithResourceIntentEvents(ctx, r.Recorder)
 	mo.SetGroupVersionKind(v1.GroupVersion.WithKind("MiddlewareOperator"))
-	// Compare generation
-	// observedGeneration == 0 means initial publish
-	// generation > observedGeneration or State == Updating means update is needed
 	pendingUpgrade := mo.Annotations[v1.AnnotationPendingUpgrade] != ""
-	if observedGeneration == 0 {
-		if err = middlewareoperator.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, consts.HandleActionPublish, mo); err != nil {
-			return fmt.Errorf("failed to generate resources: %w", err)
-		}
-		if err = middlewareoperator.CompleteUpgradePublication(ctx, r.Client, mo); err != nil {
-			return fmt.Errorf("complete upgrade publication: %w", err)
-		}
-		if wasReconcilePaused && status.GetCondition(ctx, &mo.Status.Conditions, v1.CondTypeChecked).Status == metav1.ConditionTrue {
-			removeCondition(&mo.Status.Conditions, v1.CondTypeReconcilePaused)
-		}
-		r.Recorder.Event(mo, "Normal", "Published", "MiddlewareOperator published successfully")
-	} else if generation > observedGeneration || mo.Status.State == v1.StateUpdating || pendingUpgrade || wasReconcilePaused || mo.Status.PendingConfigurationWrite != nil || needsFieldTopologyRetry(mo.Status.Conditions, generation, false) { // actual > observed means update needed
-		if err = middlewareoperator.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, consts.HandleActionUpdate, mo); err != nil {
-			return fmt.Errorf("failed to update resources: %w", err)
-		}
-		if err = middlewareoperator.CompleteUpgradePublication(ctx, r.Client, mo); err != nil {
-			return fmt.Errorf("complete upgrade publication: %w", err)
-		}
-		if wasReconcilePaused && status.GetCondition(ctx, &mo.Status.Conditions, v1.CondTypeChecked).Status == metav1.ConditionTrue {
-			removeCondition(&mo.Status.Conditions, v1.CondTypeReconcilePaused)
-		}
-		r.Recorder.Event(mo, "Normal", "Updated", "MiddlewareOperator updated successfully")
+	needsPublication := observedGeneration == 0 || generation > observedGeneration || mo.Status.State == v1.StateUpdating ||
+		pendingUpgrade || wasReconcilePaused || mo.Status.PendingConfigurationWrite != nil || needsFieldTopologyRetry(mo.Status.Conditions, generation, false)
+	if !needsPublication {
+		return nil
 	}
 
+	action := consts.HandleActionUpdate
+	if observedGeneration == 0 {
+		action = consts.HandleActionPublish
+	}
+	if err := middlewareoperator.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, action, mo); err != nil {
+		if action == consts.HandleActionPublish {
+			return fmt.Errorf("failed to generate resources: %w", err)
+		}
+		return fmt.Errorf("failed to update resources: %w", err)
+	}
+	if err := middlewareoperator.CompleteUpgradePublication(ctx, r.Client, mo); err != nil {
+		return fmt.Errorf("complete upgrade publication: %w", err)
+	}
+	if wasReconcilePaused && status.GetCondition(ctx, &mo.Status.Conditions, v1.CondTypeChecked).Status == metav1.ConditionTrue {
+		removeCondition(&mo.Status.Conditions, v1.CondTypeReconcilePaused)
+	}
+	if action == consts.HandleActionPublish {
+		r.Recorder.Event(mo, "Normal", "Published", "MiddlewareOperator published successfully")
+	} else {
+		r.Recorder.Event(mo, "Normal", "Updated", "MiddlewareOperator updated successfully")
+	}
 	return nil
 }
 
@@ -278,11 +238,7 @@ func (r *MiddlewareOperatorReconciler) deleteMiddlewareOperator(ctx context.Cont
 	}
 
 	resolved, usedLegacy, legacyReason, err := middlewareoperator.ResolveDeleteContext(ctx, r.Client, mo)
-	path := "mainline"
-	if usedLegacy {
-		path = "legacy"
-	}
-	logger = logger.WithValues("path", path, "legacy_reason", legacyReason)
+	logger = logger.WithValues("path", deletePath(usedLegacy), "legacy_reason", legacyReason)
 	if err != nil {
 		logger.Error(err, "MiddlewareOperator delete context resolution failed", "finalizer_action", "pending", "cleanup_result", "error")
 		return err
@@ -294,16 +250,9 @@ func (r *MiddlewareOperatorReconciler) deleteMiddlewareOperator(ctx context.Cont
 	}
 
 	key := client.ObjectKeyFromObject(mo)
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	if err := removeOwnerFinalizer(ctx, r.Client, mo, v1.FinalizerMiddlewareOperator, func() (client.Object, error) {
 		latest := &v1.MiddlewareOperator{}
-		if err := r.Get(ctx, key, latest); err != nil {
-			return err
-		}
-		if latest.UID != mo.UID {
-			return nil // The finalizer belonged to the previous owner.
-		}
-		controllerutil.RemoveFinalizer(latest, v1.FinalizerMiddlewareOperator)
-		return r.Update(ctx, latest)
+		return latest, r.Get(ctx, key, latest)
 	}); err != nil {
 		return err
 	}
@@ -386,29 +335,6 @@ func (r *MiddlewareOperatorReconciler) handleDeployment(ctx context.Context, req
 		return fmt.Errorf("failed to get deployment: %w", err)
 	}
 	return nil
-}
-
-func middlewareOperatorUpdatePredicate() predicate.Predicate {
-	// For: MiddlewareOperator — skip status-only updates, allow spec/metadata changes.
-	// Cannot use GenerationChangedPredicate because annotation changes (e.g. upgrade-triggered
-	// middleware.cn/update) do not bump generation, which would cause missed upgrade reconciles.
-	// Consistent with the Middleware controller filtering strategy.
-	return predicate.Funcs{
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldObj, ok := e.ObjectOld.(*v1.MiddlewareOperator)
-			if !ok {
-				return true
-			}
-			newObj, ok := e.ObjectNew.(*v1.MiddlewareOperator)
-			if !ok {
-				return true
-			}
-			if metadataChanged(oldObj, newObj) || !equality.Semantic.DeepEqual(oldObj.Spec, newObj.Spec) {
-				return true
-			}
-			return equality.Semantic.DeepEqual(oldObj.Status, newObj.Status)
-		},
-	}
 }
 
 // SetupWithManager sets up the controller with the Manager.

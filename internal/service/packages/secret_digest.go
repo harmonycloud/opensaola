@@ -19,6 +19,7 @@ package packages
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"maps"
 	"slices"
 	"sync"
 
@@ -57,15 +58,9 @@ func secretDigestKey(secret *corev1.Secret) string {
 }
 
 func hashSecretData(data map[string][]byte) [sha256.Size]byte {
-	keys := make([]string, 0, len(data))
-	for k := range data {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-
 	h := sha256.New()
 	var lenBuf [8]byte
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(data)) {
 		v := data[k]
 		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(k)))
 		h.Write(lenBuf[:])
@@ -74,22 +69,16 @@ func hashSecretData(data map[string][]byte) [sha256.Size]byte {
 		h.Write(lenBuf[:])
 		h.Write(v)
 	}
-	var out [sha256.Size]byte
-	copy(out[:], h.Sum(nil))
-	return out
+	return [sha256.Size]byte(h.Sum(nil))
 }
 
 // RecordSecretDataDigest records a deterministic SHA-256 digest of secret.Data
 // for (UID, ResourceVersion) before cache Transform strips secret.Data = nil.
 func RecordSecretDataDigest(secret *corev1.Secret) {
-	if secret == nil || secret.ResourceVersion == "" {
-		return
-	}
 	key := secretDigestKey(secret)
-	if key == "" {
+	if key == "" || secret.ResourceVersion == "" {
 		return
 	}
-	hasData := secret.Data != nil
 	digest := hashSecretData(secret.Data)
 
 	raw, _ := secretDigests.LoadOrStore(key, &secretDigestHistory{})
@@ -102,37 +91,25 @@ func RecordSecretDataDigest(secret *corev1.Secret) {
 
 	for i := range hist.entries {
 		if hist.entries[i].resourceVersion == secret.ResourceVersion {
-			if hasData {
+			if secret.Data != nil {
 				hist.entries[i].digest = digest
 			}
 			return
 		}
 	}
 
-	hist.entries = append(hist.entries, rvDigest{
-		resourceVersion: secret.ResourceVersion,
-		digest:          digest,
-	})
-	if len(hist.entries) > maxSecretDigestHistory {
-		excess := len(hist.entries) - maxSecretDigestHistory
-		copy(hist.entries, hist.entries[excess:])
-		clear(hist.entries[maxSecretDigestHistory:])
-		hist.entries = hist.entries[:maxSecretDigestHistory]
+	hist.entries = append(hist.entries, rvDigest{resourceVersion: secret.ResourceVersion, digest: digest})
+	if excess := len(hist.entries) - maxSecretDigestHistory; excess > 0 {
+		hist.entries = slices.Delete(hist.entries, 0, excess)
 	}
 }
 
 func lookupSecretDataDigest(secret *corev1.Secret) ([sha256.Size]byte, bool) {
-	if secret == nil || secret.ResourceVersion == "" {
-		return [sha256.Size]byte{}, false
-	}
 	key := secretDigestKey(secret)
-	if key == "" {
+	if key == "" || secret.ResourceVersion == "" {
 		return [sha256.Size]byte{}, false
 	}
-	raw, ok := secretDigests.Load(key)
-	if !ok {
-		return [sha256.Size]byte{}, false
-	}
+	raw, _ := secretDigests.Load(key)
 	hist, ok := raw.(*secretDigestHistory)
 	if !ok {
 		return [sha256.Size]byte{}, false
@@ -152,10 +129,7 @@ func lookupSecretDataDigest(secret *corev1.Secret) ([sha256.Size]byte, bool) {
 // falls back to recorded (UID, ResourceVersion) digests when Secret.Data was
 // stripped by the informer cache Transform.
 func SecretDataDigestChanged(oldSecret, newSecret *corev1.Secret) bool {
-	if oldSecret == nil || newSecret == nil {
-		return true
-	}
-	if !equality.Semantic.DeepEqual(oldSecret.Data, newSecret.Data) {
+	if oldSecret == nil || newSecret == nil || !equality.Semantic.DeepEqual(oldSecret.Data, newSecret.Data) {
 		return true
 	}
 	if oldSecret.Data != nil && newSecret.Data != nil {
@@ -169,17 +143,12 @@ func SecretDataDigestChanged(oldSecret, newSecret *corev1.Secret) bool {
 	if okOld && okNew {
 		return oldDigest != newDigest
 	}
-	if okOld != okNew && oldSecret.ResourceVersion != newSecret.ResourceVersion {
-		return true
-	}
-	return false
+	return okOld != okNew && oldSecret.ResourceVersion != newSecret.ResourceVersion
 }
 
 // ForgetSecretDataDigest removes stored digests when a Secret is deleted.
 func ForgetSecretDataDigest(secret *corev1.Secret) {
-	key := secretDigestKey(secret)
-	if key == "" {
-		return
+	if key := secretDigestKey(secret); key != "" {
+		secretDigests.Delete(key)
 	}
-	secretDigests.Delete(key)
 }

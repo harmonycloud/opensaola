@@ -22,8 +22,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/harmonycloud/opensaola/internal/k8s/kubeclient"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -45,19 +43,6 @@ func IsCRDNotInstalled(err error) bool {
 	errMsg := err.Error()
 	return strings.Contains(errMsg, "the server could not find the requested resource") ||
 		strings.Contains(errMsg, "no matches for kind")
-}
-
-// CreateCustomResource creates a CustomResource.
-func CreateCustomResource(ctx context.Context, cli client.Client, cr *unstructured.Unstructured) error {
-	// First check if it already exists
-	_, err := GetCustomResource(ctx, cli, cr.GetName(), cr.GetNamespace(), cr.GroupVersionKind())
-	if err == nil {
-		return apierrors.NewAlreadyExists(schema.GroupResource{
-			Group:    cr.GroupVersionKind().Group,
-			Resource: cr.GroupVersionKind().Kind,
-		}, cr.GetName())
-	}
-	return cli.Create(ctx, cr)
 }
 
 // DeleteCustomResource deletes a CustomResource.
@@ -95,28 +80,4 @@ func ListCustomResources(ctx context.Context, cli client.Client, namespace strin
 	results := make([]unstructured.Unstructured, len(list.Items))
 	copy(results, list.Items)
 	return results, nil
-}
-
-func IsNamespaced(obj *unstructured.Unstructured) (bool, error) {
-	// Get the GroupVersionKind of the resource
-	gvk := obj.GroupVersionKind()
-	discoveryClient, err := kubeclient.GetDiscoveryClient()
-	if err != nil {
-		return false, err
-	}
-
-	// Query metadata for all resources
-	resourceList, err := discoveryClient.ServerResourcesForGroupVersion(gvk.GroupVersion().String())
-	if err != nil {
-		return false, fmt.Errorf("%w: %s: %v", ErrGroupVersionNotFound, gvk.GroupVersion().String(), err)
-	}
-
-	// Iterate through resources to find a match
-	for _, resource := range resourceList.APIResources {
-		if resource.Kind == gvk.Kind {
-			return resource.Namespaced, nil
-		}
-	}
-
-	return false, fmt.Errorf("%w: kind %s not found in %s", ErrGroupVersionNotFound, gvk.Kind, gvk.GroupVersion().String())
 }

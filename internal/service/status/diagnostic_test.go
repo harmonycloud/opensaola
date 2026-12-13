@@ -208,6 +208,16 @@ func TestCauseCategory_ResourceIntentPrecedence(t *testing.T) {
 			want: "Validation",
 		},
 		{
+			name: "rendered intent schema error overrides field path keywords",
+			err:  fmt.Errorf("build cr error: %w", errors.New("rendered intent does not match the resource schema: "+path+": field not declared in schema")),
+			want: "Validation",
+		},
+		{
+			name: "bare rendered intent schema error",
+			err:  errors.New("rendered intent does not match the resource schema"),
+			want: "Validation",
+		},
+		{
 			name: "joined deletion and compensation failure",
 			err:  errors.Join(errors.New("resource did not fulfill intended deletions at "+path), errors.New("restore previous intent pointer: template update failed")),
 			want: "Validation",

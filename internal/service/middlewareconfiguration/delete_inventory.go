@@ -23,7 +23,7 @@ import (
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/k8s"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -34,22 +34,17 @@ import (
 // A published record fixes the deletion target even when it has since been
 // removed or replaced. Only releases without a usable record need discovery.
 func retireRecordedConfiguration(ctx context.Context, cli client.Client, owner metav1.Object, configuration *v1.MiddlewareConfiguration) (bool, error) {
-	obj, ok := owner.(client.Object)
-	if !ok || owner.GetUID() == "" {
+	records, _ := configurationInventory(owner)
+	if records == nil || owner.GetUID() == "" {
 		return false, nil
 	}
-	records, _ := configurationInventory(obj)
-	if records == nil {
-		return false, nil
-	}
-
 	handled := false
 	for _, entry := range *records {
 		if entry.ConfigurationName != configuration.Name || entry.OwnerUID != owner.GetUID() || !hasPublishedIdentity(entry) {
 			continue
 		}
 		handled = true
-		gvk := schema.GroupVersionKind{Group: entry.Group, Version: entry.Version, Kind: entry.Kind}
+		gvk := recordedGVK(entry)
 		if isCustomResourceDefinition(gvk) {
 			continue
 		}
@@ -67,6 +62,21 @@ func retireRecordedConfiguration(ctx context.Context, cli client.Client, owner m
 	return handled, nil
 }
 
+func recordedGVK(entry v1.RenderedConfigurationResource) schema.GroupVersionKind {
+	return schema.GroupVersionKind{Group: entry.Group, Version: entry.Version, Kind: entry.Kind}
+}
+
+// A single read never changes API versions. Only recovery and retirement
+// of a recorded identity may retry a version no longer served.
+func readConfigurationTarget(ctx context.Context, reader client.Reader, key client.ObjectKey, gvk schema.GroupVersionKind) (*unstructured.Unstructured, error) {
+	obj := new(unstructured.Unstructured)
+	obj.SetGroupVersionKind(gvk)
+	if err := reader.Get(ctx, key, obj); err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
 // A CRD can stop serving the published version without replacing the stored
 // object. Kubernetes identity is unchanged across versions of the same kind.
 func getRecordedConfigurationResource(ctx context.Context, cli client.Client, entry v1.RenderedConfigurationResource, gvk schema.GroupVersionKind) (*unstructured.Unstructured, error) {
@@ -74,23 +84,11 @@ func getRecordedConfigurationResource(ctx context.Context, cli client.Client, en
 }
 
 func getRecordedConfigurationResourceWithReader(ctx context.Context, cli client.Client, reader client.Reader, entry v1.RenderedConfigurationResource, gvk schema.GroupVersionKind) (*unstructured.Unstructured, error) {
-	get := func(version schema.GroupVersionKind) (*unstructured.Unstructured, error) {
-		obj := &unstructured.Unstructured{}
-		obj.SetGroupVersionKind(version)
-		if err := reader.Get(ctx, client.ObjectKey{Namespace: entry.Namespace, Name: entry.Name}, obj); err != nil {
-			return nil, err
-		}
-		return obj, nil
+	key := client.ObjectKey{Namespace: entry.Namespace, Name: entry.Name}
+	live, err := readConfigurationTarget(ctx, reader, key, gvk)
+	if err == nil || !configurationVersionUnavailable(err) {
+		return live, client.IgnoreNotFound(err)
 	}
-	live, err := get(gvk)
-	if !configurationVersionUnavailable(err) {
-		if apierrors.IsNotFound(err) {
-			return nil, nil
-		}
-		return live, err
-	}
-	// A positive mapping can survive a CRD version change. Refresh only
-	// after the resource endpoint itself disappears, never for an absent object.
 	mapper := cli.RESTMapper()
 	if provider, ok := mapper.(interface {
 		FreshRESTMapper() (meta.RESTMapper, error)
@@ -114,12 +112,9 @@ func getRecordedConfigurationResourceWithReader(ctx context.Context, cli client.
 		if mapping.GroupVersionKind == gvk {
 			continue
 		}
-		live, err = get(mapping.GroupVersionKind)
-		if !configurationVersionUnavailable(err) {
-			if apierrors.IsNotFound(err) {
-				return nil, nil
-			}
-			return live, err
+		live, err := readConfigurationTarget(ctx, reader, key, mapping.GroupVersionKind)
+		if err == nil || !configurationVersionUnavailable(err) {
+			return live, client.IgnoreNotFound(err)
 		}
 	}
 	return nil, fmt.Errorf("no reachable served version for recorded %s; retry discovery", gvk.GroupKind())
@@ -132,21 +127,21 @@ func configurationVersionUnavailable(err error) bool {
 // A legacy configuration can resolve to a name already recorded for another
 // source or another incarnation. Compare GroupKind across served API versions.
 func recordedConfigurationConflict(owner metav1.Object, live *unstructured.Unstructured, configurationName string) bool {
-	obj, ok := owner.(client.Object)
-	if !ok || owner.GetUID() == "" {
-		return false
-	}
-	entries, _ := configurationInventory(obj)
-	if entries == nil {
-		return false
-	}
+	entries, _ := configurationInventory(owner)
+	return entries != nil && owner.GetUID() != "" && inventoryConflict(*entries, owner, live, configurationName, true)
+}
+
+// A matching record wins over older entries at the same address. Only
+// published identities constrain legacy deletion. Detaching a GC reference
+// must also honor incomplete entries left by older releases.
+func inventoryConflict(entries []v1.RenderedConfigurationResource, owner metav1.Object, live *unstructured.Unstructured, configurationName string, publishedOnly bool) bool {
 	found := false
-	for _, entry := range *entries {
-		if !atRecordedAddress(entry, live) || !hasPublishedIdentity(entry) {
+	for _, entry := range entries {
+		if !atRecordedAddress(entry, live) || publishedOnly && !hasPublishedIdentity(entry) {
 			continue
 		}
 		found = true
-		if matchesRecordedConfiguration(entry, owner, live, configurationName) {
+		if entry.ConfigurationName == configurationName && matchesRecordedConfiguration(entry, owner, live) {
 			controller := metav1.GetControllerOf(live)
 			return controller != nil && controller.UID != owner.GetUID()
 		}
@@ -165,8 +160,7 @@ func atRecordedAddress(entry v1.RenderedConfigurationResource, live *unstructure
 		entry.Name == live.GetName() && entry.Namespace == live.GetNamespace()
 }
 
-func matchesRecordedConfiguration(entry v1.RenderedConfigurationResource, owner metav1.Object, live *unstructured.Unstructured, name string) bool {
-	return entry.ConfigurationName == name && entry.OwnerUID == owner.GetUID() &&
-		entry.ResourceUID != "" && entry.ResourceUID == live.GetUID() &&
-		hasConfigurationLifecycleMarkers(owner, live, name, entry.ConfigurationUID)
+func matchesRecordedConfiguration(entry v1.RenderedConfigurationResource, owner, live metav1.Object) bool {
+	return entry.OwnerUID == owner.GetUID() && entry.ResourceUID != "" && entry.ResourceUID == live.GetUID() &&
+		hasConfigurationLifecycleMarkers(owner, live, entry.ConfigurationName, entry.ConfigurationUID)
 }

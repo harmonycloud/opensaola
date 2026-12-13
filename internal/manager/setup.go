@@ -55,103 +55,58 @@ func WireRuntimeDependencies(cfg *rest.Config, mgr ctrl.Manager) error {
 
 // RegisterControllers registers all OpenSaola controllers with mgr.
 func RegisterControllers(mgr ctrl.Manager) error {
+	// Initialize one controller at a time so a setup failure stops registration
+	// before the next event recorder is created.
+	deps := func(source string) controller.Dependencies {
+		return controller.Dependencies{
+			Client:   mgr.GetClient(),
+			Scheme:   mgr.GetScheme(),
+			Recorder: mgr.GetEventRecorderFor(source),
+		}
+	}
 	controllers := []struct {
 		name  string
-		setup func(ctrl.Manager) error
+		setup func() error
 	}{
-		{
-			name: "MiddlewareOperatorBaseline",
-			setup: func(m ctrl.Manager) error {
-				return (&controller.MiddlewareOperatorBaselineReconciler{
-					Client:   m.GetClient(),
-					Scheme:   m.GetScheme(),
-					Recorder: m.GetEventRecorderFor("middlewareoperatorbaseline-controller"),
-				}).SetupWithManager(m)
-			},
-		},
-		{
-			name: "Middleware",
-			setup: func(m ctrl.Manager) error {
-				return (&controller.MiddlewareReconciler{
-					Client:   m.GetClient(),
-					Scheme:   m.GetScheme(),
-					Recorder: m.GetEventRecorderFor("middleware-controller"),
-				}).SetupWithManager(m)
-			},
-		},
-		{
-			name: "MiddlewareBaseline",
-			setup: func(m ctrl.Manager) error {
-				return (&controller.MiddlewareBaselineReconciler{
-					Client:   m.GetClient(),
-					Scheme:   m.GetScheme(),
-					Recorder: m.GetEventRecorderFor("middlewarebaseline-controller"),
-				}).SetupWithManager(m)
-			},
-		},
-		{
-			name: "MiddlewareOperator",
-			setup: func(m ctrl.Manager) error {
-				return (&controller.MiddlewareOperatorReconciler{
-					Client:   m.GetClient(),
-					Scheme:   m.GetScheme(),
-					Recorder: m.GetEventRecorderFor("middleware-operator-controller"),
-				}).SetupWithManager(m)
-			},
-		},
-		{
-			name: "MiddlewareOperatorRuntime",
-			setup: func(m ctrl.Manager) error {
-				return (&controller.MiddlewareOperatorRuntimeReconciler{
-					Client: m.GetClient(),
-					Scheme: m.GetScheme(),
-				}).SetupWithManager(m)
-			},
-		},
-		{
-			name: "MiddlewareConfiguration",
-			setup: func(m ctrl.Manager) error {
-				return (&controller.MiddlewareConfigurationReconciler{
-					Client:   m.GetClient(),
-					Scheme:   m.GetScheme(),
-					Recorder: m.GetEventRecorderFor("middlewareconfiguration-controller"),
-				}).SetupWithManager(m)
-			},
-		},
-		{
-			name: "MiddlewareActionBaseline",
-			setup: func(m ctrl.Manager) error {
-				return (&controller.MiddlewareActionBaselineReconciler{
-					Client:   m.GetClient(),
-					Scheme:   m.GetScheme(),
-					Recorder: m.GetEventRecorderFor("middlewareactionbaseline-controller"),
-				}).SetupWithManager(m)
-			},
-		},
-		{
-			name: "MiddlewareAction",
-			setup: func(m ctrl.Manager) error {
-				return (&controller.MiddlewareActionReconciler{
-					Client:   m.GetClient(),
-					Scheme:   m.GetScheme(),
-					Recorder: m.GetEventRecorderFor("middlewareaction-controller"),
-				}).SetupWithManager(m)
-			},
-		},
-		{
-			name: "MiddlewarePackage",
-			setup: func(m ctrl.Manager) error {
-				return (&controller.MiddlewarePackageReconciler{
-					Client:   m.GetClient(),
-					Scheme:   m.GetScheme(),
-					Recorder: m.GetEventRecorderFor("middlewarepackage-controller"),
-				}).SetupWithManager(m)
-			},
-		},
+		{"MiddlewareOperatorBaseline", func() error {
+			r := controller.MiddlewareOperatorBaselineReconciler(deps("middlewareoperatorbaseline-controller"))
+			return r.SetupWithManager(mgr)
+		}},
+		{"Middleware", func() error {
+			r := controller.MiddlewareReconciler(deps("middleware-controller"))
+			return r.SetupWithManager(mgr)
+		}},
+		{"MiddlewareBaseline", func() error {
+			r := controller.MiddlewareBaselineReconciler(deps("middlewarebaseline-controller"))
+			return r.SetupWithManager(mgr)
+		}},
+		{"MiddlewareOperator", func() error {
+			r := controller.MiddlewareOperatorReconciler(deps("middleware-operator-controller"))
+			return r.SetupWithManager(mgr)
+		}},
+		{"MiddlewareOperatorRuntime", func() error {
+			r := controller.MiddlewareOperatorRuntimeReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}
+			return r.SetupWithManager(mgr)
+		}},
+		{"MiddlewareConfiguration", func() error {
+			r := controller.MiddlewareConfigurationReconciler(deps("middlewareconfiguration-controller"))
+			return r.SetupWithManager(mgr)
+		}},
+		{"MiddlewareActionBaseline", func() error {
+			r := controller.MiddlewareActionBaselineReconciler(deps("middlewareactionbaseline-controller"))
+			return r.SetupWithManager(mgr)
+		}},
+		{"MiddlewareAction", func() error {
+			r := controller.MiddlewareActionReconciler(deps("middlewareaction-controller"))
+			return r.SetupWithManager(mgr)
+		}},
+		{"MiddlewarePackage", func() error {
+			r := controller.MiddlewarePackageReconciler(deps("middlewarepackage-controller"))
+			return r.SetupWithManager(mgr)
+		}},
 	}
-
 	for _, c := range controllers {
-		if err := c.setup(mgr); err != nil {
+		if err := c.setup(); err != nil {
 			return fmt.Errorf("unable to create controller %s: %w", c.name, err)
 		}
 	}

@@ -178,8 +178,7 @@ func NewDeclaredValidationPlan(converter managedfields.TypeConverter, desired *u
 	if converter == nil || desired == nil {
 		return nil, fmt.Errorf("field verification requires schema and declaration")
 	}
-	scoped := intentMergeScope(desired)
-	parsed, err := converter.ObjectToTyped(scoped)
+	declaration, err := parseScopedIntent(converter, desired)
 	if err != nil {
 		return nil, fmt.Errorf("declared resource schema validation failed")
 	}
@@ -191,9 +190,10 @@ func NewDeclaredValidationPlan(converter managedfields.TypeConverter, desired *u
 		}
 		named.Insert(path)
 	}
-	merger := intentDeclaredMerger{topology: parsed.Schema(), root: parsed.TypeRef(), nativeType: declaredNativeType(desired.GroupVersionKind()), forceNamedEmpty: named, retained: map[string]struct{}{}}
-	input := intentDeclaredValue{value: scoped.Object, present: true}
-	if _, err := merger.merge(intentDeclaredValue{}, intentDeclaredValue{}, input, input, intentDeclaredType{ref: parsed.TypeRef()}, nil, false); err != nil {
+	merger := declaration.merger()
+	merger.forceNamedEmpty, merger.retained = named, map[string]struct{}{}
+	input := intentDeclaredValue{value: declaration.scope.Object, present: true}
+	if _, err := merger.merge(intentDeclaredValue{}, intentDeclaredValue{}, input, input, intentDeclaredType{ref: merger.root}, nil, false); err != nil {
 		return nil, err
 	}
 	if len(namedPaths) != len(merger.namedEmptyLists) {
@@ -208,19 +208,18 @@ func (p *DeclaredIntentMergeResult) Validate(converter managedfields.TypeConvert
 	if err := p.DeletionConflictError(); err != nil {
 		return err
 	}
-	if converter == nil || actual == nil || p.Object == nil || actual.GroupVersionKind() != p.Object.GroupVersionKind() || actual.GetName() != p.Object.GetName() || actual.GetNamespace() != p.Object.GetNamespace() || p.Object.GetUID() != "" && actual.GetUID() != p.Object.GetUID() {
+	if converter == nil || actual == nil || p.Object == nil || !sameDeclaredObject(actual, p.Object) || p.Object.GetUID() != "" && actual.GetUID() != p.Object.GetUID() {
 		return fmt.Errorf("field verification requires matching resource identities")
 	}
-	scope := intentMergeScope(actual)
-	parsed, err := converter.ObjectToTyped(scope)
+	accepted, err := parseScopedIntent(converter, actual)
 	if err != nil {
 		return fmt.Errorf("accepted resource schema validation failed")
 	}
-	root := intentDeclaredType{ref: parsed.TypeRef()}
-	merger := intentDeclaredMerger{topology: parsed.Schema(), root: root.ref, nativeType: declaredNativeType(actual.GroupVersionKind())}
-	lookup := declaredDeletionLookup{merger: &merger, lists: map[string]map[string]intentDeclaredMember{}}
+	merger := accepted.merger()
+	root := intentDeclaredType{ref: merger.root}
+	lookup := declaredDeletionLookup{merger: &merger}
 	for _, a := range p.assertions {
-		v, _, err := lookup.find(scope.Object, root, a.path)
+		v, _, err := lookup.find(accepted.scope.Object, root, a.path)
 		if err != nil {
 			return err
 		}
@@ -251,15 +250,12 @@ func (p *DeclaredIntentMergeResult) Validate(converter managedfields.TypeConvert
 			}
 		}
 	}
-	return p.validateDeletions(&lookup, scope, root)
+	return p.validateDeletions(&lookup, accepted.scope, root)
 }
 
 func (a declaredFieldAssertion) satisfied(m *intentDeclaredMerger, v intentDeclaredValue) bool {
 	if !v.present {
-		if m.acceptedDefault(a.wanted, a.typ, a.path) {
-			return true
-		}
-		return m.nativeFieldOmittable(a.path, a.wanted)
+		return m.acceptedDefault(a.wanted, a.typ, a.path) || m.nativeFieldOmittable(a.path, a.wanted)
 	}
 	switch a.kind {
 	case assertObject:
@@ -360,16 +356,7 @@ func (m *intentDeclaredMerger) deletionProtected(path fieldpath.Path) bool {
 		if err != nil {
 			return true
 		}
-		switch {
-		case pe.FieldName != nil:
-			typ, err = declaredMapChildType(atom, opaque, *pe.FieldName)
-		case opaque:
-			typ = intentDeclaredType{opaque: true, ref: opaqueDeclaredRef()}
-		case atom.List != nil:
-			typ = intentDeclaredType{ref: atom.List.ElementType}
-		default:
-			return true
-		}
+		typ, err = declaredChildType(atom, opaque, pe)
 		if err != nil {
 			return true
 		}
@@ -384,7 +371,7 @@ func (m *intentDeclaredMerger) deletionProtected(path fieldpath.Path) bool {
 			if path[i+1].FieldName == nil && (isOpaque || next.List == nil || next.List.ElementRelationship == schema.Atomic) {
 				return true
 			}
-			if path[i+1].FieldName != nil && !isOpaque && (next.Map == nil || next.Map.ElementRelationship == schema.Atomic) {
+			if path[i+1].FieldName != nil && !granularMap(next, isOpaque) {
 				return true
 			}
 		}

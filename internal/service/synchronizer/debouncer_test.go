@@ -320,3 +320,32 @@ func TestDebouncer_StopPreventsTrailingRerun(t *testing.T) {
 		}
 	})
 }
+
+func TestDebouncer_TriggerNowResetsWindow(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		d := &Debouncer{window: 10 * time.Millisecond, maxDelay: time.Second, triggerFn: func() { calls.Add(1) }}
+		defer d.Stop()
+
+		d.Notify()
+		time.Sleep(6 * time.Millisecond)
+		d.TriggerNow()
+		synctest.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("immediate callback count = %d, want 1", got)
+		}
+
+		d.Notify()
+		time.Sleep(5 * time.Millisecond) // Past the original deadline, inside the new window.
+		synctest.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("original timer fired during the new window, calls = %d", got)
+		}
+		time.Sleep(5 * time.Millisecond)
+		synctest.Wait()
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("callback count after second window = %d, want 2", got)
+		}
+	})
+}

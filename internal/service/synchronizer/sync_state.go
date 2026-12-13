@@ -60,10 +60,7 @@ func newSyncCustomResourceSession(parent context.Context, gvk schema.GroupVersio
 }
 
 func (s *syncCustomResourceSession) matches(gvk schema.GroupVersionKind, crName string) bool {
-	if s == nil {
-		return false
-	}
-	return s.gvk == gvk && s.crName == crName
+	return s != nil && s.gvk == gvk && s.crName == crName
 }
 
 func (s *syncCustomResourceSession) stop() {
@@ -124,7 +121,7 @@ var SyncCustomResourceStopChanMap sync.Map
 // SyncCustomResourceSessionKey returns the Middleware-scoped registry key used
 // by SyncCustomResourceV2 so primary CR GVK or name changes replace the prior session.
 func SyncCustomResourceSessionKey(namespace, name string) string {
-	return fmt.Sprintf("%s/%s", namespace, name)
+	return registryKey(namespace, name)
 }
 
 func acquireSyncCustomResourceSession(ctx context.Context, key string, gvk schema.GroupVersionKind, crName string) (*syncCustomResourceSession, bool, error) {
@@ -135,28 +132,19 @@ func acquireSyncCustomResourceSession(ctx context.Context, key string, gvk schem
 			return candidate, true, nil
 		}
 
+		// Only the session installed by LoadOrStore owns its candidate context.
+		candidate.cancel()
 		existing, ok := actual.(*syncCustomResourceSession)
 		if !ok {
-			candidate.cancel()
 			return nil, false, fmt.Errorf("sync custom resource session %s has unexpected type %T", key, actual)
 		}
-		if existing.isStopped() {
-			candidate.cancel()
-			// StopSyncCustomResource removes the current session after signaling it.
-			// A concurrent SyncV2 must not treat that stopped entry as a live duplicate;
-			// delete only this identity and retry to install a replacement.
-			SyncCustomResourceStopChanMap.CompareAndDelete(key, existing)
-			continue
+		if !existing.isStopped() {
+			if existing.matches(gvk, crName) {
+				return existing, false, nil
+			}
+			existing.stop()
 		}
-		if existing.matches(gvk, crName) {
-			candidate.cancel()
-			return existing, false, nil
-		}
-
-		// Primary CR GVK or name changed for the same Middleware: stop and replace
-		// the superseded session while keeping the new candidate alive.
-		candidate.cancel()
-		existing.stop()
+		// A stopped or superseded session may already have been replaced.
 		SyncCustomResourceStopChanMap.CompareAndDelete(key, existing)
 	}
 }
@@ -164,38 +152,26 @@ func acquireSyncCustomResourceSession(ctx context.Context, key string, gvk schem
 // StopSyncCustomResource stops and removes the current session for key. Its
 // deferred cleanup remains identity-scoped, so it cannot remove a replacement.
 func StopSyncCustomResource(key string) {
-	value, ok := SyncCustomResourceStopChanMap.Load(key)
-	if !ok {
-		return
+	value, _ := SyncCustomResourceStopChanMap.Load(key)
+	stopSyncSession(key, value)
+}
+
+func stopSyncSession(key, value any) bool {
+	if session, ok := value.(*syncCustomResourceSession); ok {
+		session.stop()
+		SyncCustomResourceStopChanMap.CompareAndDelete(key, session)
 	}
-	session, ok := value.(*syncCustomResourceSession)
-	if !ok {
-		return
-	}
-	session.stop()
-	SyncCustomResourceStopChanMap.CompareAndDelete(key, session)
+	return true
 }
 
 // IsSyncCustomResourceActive reports whether a non-stopped SyncV2 session is
 // currently registered for the Middleware and target custom resource.
 func IsSyncCustomResourceActive(namespace, middlewareName string, gvk schema.GroupVersionKind, crName string) bool {
-	value, ok := SyncCustomResourceStopChanMap.Load(SyncCustomResourceSessionKey(namespace, middlewareName))
-	if !ok {
-		return false
-	}
-	session, ok := value.(*syncCustomResourceSession)
-	if !ok {
-		return false
-	}
+	value, _ := SyncCustomResourceStopChanMap.Load(SyncCustomResourceSessionKey(namespace, middlewareName))
+	session, _ := value.(*syncCustomResourceSession)
 	return !session.isStopped() && session.matches(gvk, crName)
 }
 
 func StopAllSyncCustomResources() {
-	SyncCustomResourceStopChanMap.Range(func(key, value any) bool {
-		if session, ok := value.(*syncCustomResourceSession); ok {
-			session.stop()
-			SyncCustomResourceStopChanMap.CompareAndDelete(key, session)
-		}
-		return true
-	})
+	SyncCustomResourceStopChanMap.Range(stopSyncSession)
 }

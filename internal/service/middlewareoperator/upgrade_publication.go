@@ -66,6 +66,14 @@ func patchUpgradeOwner(ctx context.Context, cli client.Client, mo *v1.Middleware
 	})
 }
 
+func annotationsWithoutUpgradeRequest(current map[string]string) map[string]string {
+	annotations := make(map[string]string, len(current))
+	maps.Copy(annotations, current)
+	delete(annotations, v1.LabelUpdate)
+	delete(annotations, v1.LabelBaseline)
+	return annotations
+}
+
 func startUpgradePublication(
 	ctx context.Context,
 	cli client.Client,
@@ -82,12 +90,7 @@ func startUpgradePublication(
 	return patchUpgradeOwner(ctx, cli, mo, func(live *v1.MiddlewareOperator) {
 		live.Spec = nextSpec
 		live.Labels = maps.Clone(nextLabels)
-		annotations := maps.Clone(live.Annotations)
-		if annotations == nil {
-			annotations = make(map[string]string)
-		}
-		delete(annotations, v1.LabelUpdate)
-		delete(annotations, v1.LabelBaseline)
+		annotations := annotationsWithoutUpgradeRequest(live.Annotations)
 		annotations[v1.AnnotationPendingUpgrade] = string(raw)
 		live.Annotations = annotations
 	})
@@ -108,9 +111,7 @@ func CompleteUpgradePublication(ctx context.Context, cli client.Client, mo *v1.M
 	}); err != nil {
 		return err
 	}
-	if _, refreshErr := k8s.GetMiddlewareOperator(ctx, cli, mo.Name, mo.Namespace); refreshErr != nil {
-		// Cache refresh is best-effort after live acknowledgement succeeds.
-		return nil
-	}
+	// Cache refresh is best-effort after live acknowledgement succeeds.
+	_, _ = k8s.GetMiddlewareOperator(ctx, cli, mo.Name, mo.Namespace)
 	return nil
 }

@@ -22,16 +22,12 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/service/status"
-	"github.com/harmonycloud/opensaola/pkg/tools"
 	"github.com/harmonycloud/opensaola/pkg/tools/ctxkeys"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	kjson "sigs.k8s.io/json"
@@ -99,67 +95,32 @@ func runBoundedCommand(cmd *exec.Cmd) ([]byte, error) {
 }
 
 // executeCmd executes a CMD step
-func executeCmd(ctx *context.Context, cli client.Client, step v1.Step, m *v1.MiddlewareAction) (err error) {
+func executeCmd(ctx *context.Context, cli client.Client, step v1.Step, m *v1.MiddlewareAction) error {
 	return executeCmdWithRunner(ctx, cli, step, m, runBoundedCommand)
 }
 
-func executeCmdWithRunner(ctx *context.Context, cli client.Client, step v1.Step, m *v1.MiddlewareAction, run func(*exec.Cmd) ([]byte, error)) (err error) {
-	conditionExecuteCmd := status.GetCondition(*ctx, &m.Status.Conditions, fmt.Sprintf("STEP-%s", step.Name))
-	var msg string
-	defer func() {
-		if r := recover(); r != nil {
-			buf := make([]byte, 4096)
-			n := runtime.Stack(buf, false)
-			log.FromContext(*ctx).Error(fmt.Errorf("panic: %v", r), "panic recovered in action execution", "stack", string(buf[:n]))
-			err = fmt.Errorf("panic: %v", r)
-		}
-		if err != nil {
-			conditionExecuteCmd.Failed(*ctx, safeActionDiagnosticMessage(err.Error()), m.Generation)
-		} else {
-			conditionExecuteCmd.SuccessWithMsg(*ctx, safeActionDiagnosticMessage(msg), m.Generation)
-		}
-	}()
-
-	var templateValues *tools.TemplateValues
-	templateValues, err = tools.GetTemplateValues(*ctx, m)
-	if err != nil {
-		return err
-	}
-
-	err = TemplateParseWithBaseline(*ctx, cli, &step, templateValues)
-	if err != nil {
-		return err
-	}
-
-	if conditionExecuteCmd.Status != metav1.ConditionTrue {
-		var cmd *exec.Cmd
+func executeCmdWithRunner(ctx *context.Context, cli client.Client, step v1.Step, m *v1.MiddlewareAction, run func(*exec.Cmd) ([]byte, error)) error {
+	return executeStep(ctx, cli, step, m, func(step v1.Step) (string, error) {
 		cmdCtx, cancel := context.WithTimeout(*ctx, cmdStepTimeout)
 		defer cancel()
 
 		if len(step.CMD.Command) == 0 {
-			return errors.New("command must not be empty")
-		} else {
-			// SECURITY NOTE: Commands are executed via sh -c with user-provided arguments from MiddlewareAction CRD spec.
-			// Access to create/modify MiddlewareAction resources MUST be restricted via Kubernetes RBAC
-			// to prevent command injection by unauthorized users.
-			cmd = exec.CommandContext(cmdCtx, "sh", "-c", strings.Join(step.CMD.Command, " "))
+			return "", errors.New("command must not be empty")
 		}
+		// This runs shell syntax. Only trusted callers may create or modify actions.
+		cmd := exec.CommandContext(cmdCtx, "sh", "-c", strings.Join(step.CMD.Command, " "))
 
 		log.FromContext(*ctx).V(1).Info("executing command step", "step", step.Name, "commandArgs", len(step.CMD.Command))
 
-		var output []byte
-		output, err = run(cmd)
+		output, err := run(cmd)
 		if err != nil {
 			if cmdCtx.Err() != nil {
 				err = fmt.Errorf("%w: %w", cmdCtx.Err(), err)
 			}
-			return commandStepError(err, output)
+			return "", commandStepError(err, output)
 		}
-		msg = commandStepSuccessMessage(output)
-
-		return exposeCommandOutput(ctx, step, output)
-	}
-	return nil
+		return commandStepSuccessMessage(output), exposeCommandOutput(ctx, step, output)
+	})
 }
 
 func exposeCommandOutput(ctx *context.Context, step v1.Step, output []byte) error {

@@ -18,71 +18,26 @@ package middlewareoperator
 
 import (
 	"context"
-	"fmt"
-	"strings"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/k8s"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func hardRequirementsMet(m *v1.MiddlewareOperator) (bool, []string) {
-	var missing []string
-	if m.Labels[v1.LabelPackageName] == "" {
-		missing = append(missing, "packageName")
-	}
-	if m.Spec.Baseline == "" {
-		missing = append(missing, "baseline")
-	}
-	return len(missing) == 0, missing
+func deleteFields(m *v1.MiddlewareOperator) k8s.DeleteFields {
+	return k8s.DeleteFields{Baseline: &m.Spec.Baseline}
 }
 
+// ShouldUseLegacyDeleteFallback reports whether the object lacks required deletion fields.
 func ShouldUseLegacyDeleteFallback(m *v1.MiddlewareOperator) (bool, string) {
-	ok, missing := hardRequirementsMet(m)
-	if ok {
-		return false, ""
-	}
-	return true, fmt.Sprintf("missing hard requirements: %s", strings.Join(missing, ", "))
+	return deleteFields(m).NeedsFallback(m.Labels[v1.LabelPackageName])
 }
 
+// ResolveDeleteContext returns a private copy and attempts cache recovery only if required.
 func ResolveDeleteContext(_ context.Context, _ client.Client, m *v1.MiddlewareOperator) (*v1.MiddlewareOperator, bool, string, error) {
 	cp := m.DeepCopy()
 	if IsNoOperatorResource(cp) {
 		return cp, false, "", nil
 	}
-	if met, _ := hardRequirementsMet(cp); met {
-		return cp, false, "all hard requirements already present", nil
-	}
-
-	needFallback, reason := ShouldUseLegacyDeleteFallback(cp)
-	if !needFallback {
-		return cp, false, "", nil
-	}
-
-	cacheKey := types.NamespacedName{Name: cp.Name, Namespace: cp.Namespace}.String()
-	cachedVal, hit := k8s.MiddlewareOperatorCache.Get(cacheKey)
-	if !hit {
-		return nil, true, reason, fmt.Errorf("delete context: cache miss for %s (%s)", cacheKey, reason)
-	}
-	cachedM := &cachedVal
-
-	if cp.Labels == nil {
-		cp.Labels = make(map[string]string)
-	}
-	if cp.Labels[v1.LabelPackageName] == "" && cachedM.Labels[v1.LabelPackageName] != "" {
-		cp.Labels[v1.LabelPackageName] = cachedM.Labels[v1.LabelPackageName]
-	}
-	if cp.Spec.Baseline == "" && cachedM.Spec.Baseline != "" {
-		cp.Spec.Baseline = cachedM.Spec.Baseline
-	}
-
-	if met, stillMissing := hardRequirementsMet(cp); !met {
-		return nil, true, reason, fmt.Errorf(
-			"delete context: hard requirements still unmet after cache fallback for %s: missing %s",
-			cacheKey, strings.Join(stillMissing, ", "),
-		)
-	}
-
-	return cp, true, reason, nil
+	return k8s.ResolveDeleteContext(cp, k8s.MiddlewareOperatorCache, deleteFields)
 }

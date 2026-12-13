@@ -211,3 +211,55 @@ func TestMiddlewareFinalizerRetriesPrimaryDeletion(t *testing.T) {
 	g.Expect(f.cli.Get(ctx, client.ObjectKeyFromObject(f.baseline), &v1.MiddlewareBaseline{})).To(Succeed())
 	g.Expect(f.cli.Get(ctx, client.ObjectKeyFromObject(f.primary), f.primary)).To(Succeed(), "neighbor using the same baseline")
 }
+
+// If cleanup loses an update race, its retry must leave a new object with
+// the same name alone, even when the replacement has the same finalizer.
+func TestFinalizerRetrySkipsReplacement(t *testing.T) {
+	for _, operator := range []bool{false, true} {
+		finalizer := v1.FinalizerMiddleware
+		if operator {
+			finalizer = v1.FinalizerMiddlewareOperator
+		}
+		t.Run(finalizer, func(t *testing.T) {
+			g := NewWithT(t)
+			now := metav1.Now()
+			meta := metav1.ObjectMeta{Name: "recreated", Namespace: "test", UID: "old",
+				Finalizers: []string{finalizer}, DeletionTimestamp: &now}
+			key := client.ObjectKey{Name: meta.Name, Namespace: meta.Namespace}
+			t.Cleanup(func() {
+				k8s.MiddlewareCache.Delete(key.String())
+				k8s.MiddlewareOperatorCache.Delete(key.String())
+			})
+			reads, writes := 0, 0
+			cli := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(_ context.Context, _ client.WithWatch, got client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+					g.Expect(got).To(Equal(key))
+					reads++
+					obj.SetFinalizers([]string{finalizer})
+					obj.SetUID(meta.UID)
+					if reads > 1 {
+						obj.SetUID("replacement")
+					}
+					return nil
+				},
+				Update: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
+					writes++
+					g.Expect(obj.GetUID()).To(Equal(meta.UID))
+					g.Expect(obj.GetFinalizers()).NotTo(ContainElement(finalizer))
+					return apierrors.NewConflict(v1.GroupVersion.WithResource("owners").GroupResource(), key.Name, errors.New("recreated"))
+				},
+			}).Build()
+			recorder := record.NewFakeRecorder(1)
+			if operator {
+				meta.Annotations = map[string]string{v1.LabelNoOperator: "true"}
+				r := &MiddlewareOperatorReconciler{Client: cli, Recorder: recorder}
+				g.Expect(r.deleteMiddlewareOperator(t.Context(), &v1.MiddlewareOperator{ObjectMeta: meta})).To(Succeed())
+			} else {
+				r := &MiddlewareReconciler{Client: cli, Recorder: recorder}
+				g.Expect(r.deleteMiddleware(t.Context(), &v1.Middleware{ObjectMeta: meta})).To(Succeed())
+			}
+			g.Expect(reads).To(Equal(2))
+			g.Expect(writes).To(Equal(1))
+		})
+	}
+}

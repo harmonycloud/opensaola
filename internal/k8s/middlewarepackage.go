@@ -29,18 +29,11 @@ import (
 )
 
 func MiddlewarePackageGroupVersionKind() schema.GroupVersionKind {
-	return schema.GroupVersionKind{
-		Group:   "middleware.cn",
-		Version: "v1",
-		Kind:    "MiddlewarePackage",
-	}
+	return v1.GroupVersion.WithKind("MiddlewarePackage")
 }
 
 func MiddlewarePackageGroupResource() schema.GroupResource {
-	return schema.GroupResource{
-		Group:    MiddlewarePackageGroupVersionKind().Group,
-		Resource: MiddlewarePackageGroupVersionKind().Kind,
-	}
+	return v1.GroupVersion.WithResource("MiddlewarePackage").GroupResource()
 }
 
 // CreateMiddlewarePackage creates a MiddlewarePackage.
@@ -76,10 +69,7 @@ func UpdateMiddlewarePackage(ctx context.Context, cli client.Client, m *v1.Middl
 func GetMiddlewarePackage(ctx context.Context, cli client.Client, name string) (*v1.MiddlewarePackage, error) {
 	m := new(v1.MiddlewarePackage)
 	return m, retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		err := cli.Get(ctx, client.ObjectKey{
-			Name: name,
-		}, m)
-		if err != nil {
+		if err := cli.Get(ctx, client.ObjectKey{Name: name}, m); err != nil {
 			return fmt.Errorf("get middleware package error: %w", err)
 		}
 		return nil
@@ -94,11 +84,7 @@ func ListMiddlewarePackages(ctx context.Context, cli client.Client, listOptions 
 		return nil, err
 	}
 
-	var results []v1.MiddlewarePackage
-	for _, item := range list.Items {
-		results = append(results, item)
-	}
-	return results, nil
+	return append([]v1.MiddlewarePackage(nil), list.Items...), nil
 }
 
 // UpdateMiddlewarePackageStatus updates the MiddlewarePackage status.
@@ -114,15 +100,12 @@ func UpdateMiddlewarePackageStatus(ctx context.Context, cli client.Client, m *v1
 			err error
 		)
 		if reader := getStatusAPIReader(); attempt > 0 && reader != nil {
-			now = new(v1.MiddlewarePackage)
-			if err = reader.Get(ctx, client.ObjectKey{Name: m.Name}, now); err != nil {
-				return fmt.Errorf("get middleware package error: %w", err)
-			}
+			now, err = getObject[v1.MiddlewarePackage](ctx, reader, client.ObjectKey{Name: m.Name})
 		} else {
 			now, err = GetMiddlewarePackage(ctx, cli, m.Name)
-			if err != nil {
-				return fmt.Errorf("get middleware package error: %w", err)
-			}
+		}
+		if err != nil {
+			return fmt.Errorf("get middleware package error: %w", err)
 		}
 		attempt++
 
@@ -130,8 +113,7 @@ func UpdateMiddlewarePackageStatus(ctx context.Context, cli client.Client, m *v1
 		now.Status = m.Status
 
 		// Retry updating the CR
-		err = cli.Status().Update(ctx, now)
-		if err != nil {
+		if err := cli.Status().Update(ctx, now); err != nil {
 			return fmt.Errorf("update middleware configuration status error: %w", err)
 		}
 		return nil

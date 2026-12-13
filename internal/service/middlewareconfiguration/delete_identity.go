@@ -30,7 +30,6 @@ import (
 	"io"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"text/template/parse"
@@ -208,11 +207,14 @@ func (p *identityProjection) bindings(field string, position parse.Pos) (string,
 	}
 	needed := map[string]bool{}
 	// Match actual $variable tokens, excluding Go string literals.
-	for _, tok := range identityVariables.FindAllString(field, -1) {
-		if tok[0] == '$' {
-			needed[tok] = true
+	markNeeded := func(text string) {
+		for _, tok := range identityVariables.FindAllString(text, -1) {
+			if tok[0] == '$' {
+				needed[tok] = true
+			}
 		}
 	}
+	markNeeded(field)
 	seen := map[string]int{}
 	for _, a := range p.locals {
 		if a.Position() > position {
@@ -223,8 +225,7 @@ func (p *identityProjection) bindings(field string, position parse.Pos) (string,
 		}
 	}
 	var prefix []string
-	for i := len(p.locals) - 1; i >= 0; i-- {
-		a := p.locals[i]
+	for _, a := range slices.Backward(p.locals) {
 		if len(a.Pipe.Decl) != 1 || a.Position() > position {
 			continue
 		}
@@ -234,11 +235,7 @@ func (p *identityProjection) bindings(field string, position parse.Pos) (string,
 		}
 		prefix = append(prefix, a.String())
 		for _, cmd := range a.Pipe.Cmds {
-			for _, tok := range identityVariables.FindAllString(cmd.String(), -1) {
-				if tok[0] == '$' {
-					needed[tok] = true
-				}
-			}
+			markNeeded(cmd.String())
 		}
 	}
 	for key := range needed {
@@ -252,70 +249,87 @@ func (p *identityProjection) bindings(field string, position parse.Pos) (string,
 
 var identityVariables = regexp.MustCompile(`"(?:\\.|[^"\\])*"|` + "`[^`]*`" + `|'(?:\\.|[^'\\])*'|\$[a-zA-Z_][a-zA-Z0-9_]*`)
 
+// The three control nodes embed the same pipeline and alternative bodies.
+func templateBranch(n parse.Node) *parse.BranchNode {
+	switch b := n.(type) {
+	case *parse.IfNode:
+		return &b.BranchNode
+	case *parse.WithNode:
+		return &b.BranchNode
+	case *parse.RangeNode:
+		return &b.BranchNode
+	}
+	return nil
+}
+
+func literalPrintf(pipe *parse.PipeNode) (string, bool) {
+	args := pipe.Cmds[0].Args
+	if len(pipe.Cmds) != 1 || len(args) != 2 || args[0].String() != "printf" {
+		return "", false
+	}
+	lit, ok := args[1].(*parse.StringNode)
+	if !ok || strings.Contains(lit.Text, "%") {
+		return "", false
+	}
+	return lit.Text, true
+}
+
+func (p *identityProjection) writeAction(expr string, pos parse.Pos, conditional bool) {
+	p.write(p.prefix+strconv.Itoa(len(p.actions))+"_", conditional)
+	p.actions = append(p.actions, identityAction{expr, pos})
+}
+
 func (p *identityProjection) project(list *parse.ListNode, conditional bool) {
 	if list == nil {
 		return
 	}
-	for _, n := range list.Nodes {
-		if _, ok := n.(*parse.IfNode); ok && noIdentityOutput(n) {
+	for _, node := range list.Nodes {
+		if branch := templateBranch(node); branch != nil {
+			if n, ok := node.(*parse.IfNode); ok {
+				if noIdentityOutput(n) || n.ElseList != nil && p.branchFields(n, conditional) {
+					continue
+				}
+				if expr := n.String(); !strings.Contains(expr, "\n") {
+					p.writeAction(expr, lastBranchPosition(n), conditional)
+					continue
+				}
+			}
+			p.project(branch.List, true)
+			p.project(branch.ElseList, true)
 			continue
 		}
-		switch n := n.(type) {
+		switch n := node.(type) {
 		case *parse.CommentNode:
 			continue
 		case *parse.TextNode:
 			p.write(string(n.Text), conditional)
 		case *parse.ActionNode:
-			if len(n.Pipe.Decl) > 0 || n.Pipe.Cmds[0].Args[0].String() == "fail" {
+			if noIdentityOutput(n) {
 				continue
 			}
-			if len(n.Pipe.Cmds) == 1 && len(n.Pipe.Cmds[0].Args) == 1 {
-				if lit, ok := n.Pipe.Cmds[0].Args[0].(*parse.StringNode); ok && strings.Contains(lit.Text, "\n") {
-					p.write(lit.Text, conditional)
-					continue
-				}
+			cmds := n.Pipe.Cmds
+			if lit, ok := cmds[0].Args[0].(*parse.StringNode); ok && len(cmds) == 1 && len(cmds[0].Args) == 1 && strings.Contains(lit.Text, "\n") {
+				p.write(lit.Text, conditional)
+				continue
 			}
-			if len(n.Pipe.Cmds) == 1 && len(n.Pipe.Cmds[0].Args) == 2 && n.Pipe.Cmds[0].Args[0].String() == "printf" {
-				if lit, ok := n.Pipe.Cmds[0].Args[1].(*parse.StringNode); ok && !strings.Contains(lit.Text, "%") {
-					p.write(lit.Text, conditional)
-					continue
-				}
+			if text, ok := literalPrintf(n.Pipe); ok {
+				p.write(text, conditional)
+				continue
 			}
-			last := n.Pipe.Cmds[len(n.Pipe.Cmds)-1]
-			if len(last.Args) >= 2 && (last.Args[0].String() == "nindent" || last.Args[0].String() == "indent") {
-				if size, err := strconv.Atoi(last.Args[1].String()); err == nil && size >= 0 && size < 256 {
-					line := ""
-					if last.Args[0].String() == "nindent" {
-						line = "\n"
+			args := cmds[len(cmds)-1].Args
+			if fn := args[0].String(); len(args) >= 2 && (fn == "nindent" || fn == "indent") {
+				if size, err := strconv.Atoi(args[1].String()); err == nil && size >= 0 && size < 256 {
+					if fn == "nindent" {
+						p.write("\n", conditional)
 					}
-					p.write(line+strings.Repeat(" ", size)+p.prefix+"block_: null", conditional)
+					p.write(strings.Repeat(" ", size)+p.prefix+"block_: null", conditional)
 					continue
 				}
 			}
-			p.write(p.prefix+strconv.Itoa(len(p.actions))+"_", conditional)
-			p.actions = append(p.actions, identityAction{n.String(), n.Position()})
+			p.writeAction(n.String(), n.Position(), conditional)
 		case *parse.TemplateNode:
-			p.write(p.prefix+strconv.Itoa(len(p.actions))+"_", conditional)
-			p.actions = append(p.actions, identityAction{n.String(), n.Position()})
-		case *parse.IfNode:
-			if n.ElseList != nil && p.branchFields(n, conditional) {
-				continue
-			}
-			if !strings.Contains(n.String(), "\n") {
-				p.write(p.prefix+strconv.Itoa(len(p.actions))+"_", conditional)
-				p.actions = append(p.actions, identityAction{n.String(), lastBranchPosition(n)})
-				continue
-			}
-			p.project(n.List, true)
-			p.project(n.ElseList, true)
-		case *parse.WithNode:
-			p.project(n.List, true)
-			p.project(n.ElseList, true)
-		case *parse.RangeNode:
-			p.project(n.List, true)
-			p.project(n.ElseList, true)
+			p.writeAction(n.String(), n.Position(), conditional)
 		default:
-			// A named template or a loop-control action may alter structure.
 			p.write(p.prefix+"unsupported_", true)
 		}
 	}
@@ -384,12 +398,12 @@ func (p *identityProjection) branchFields(n *parse.IfNode, conditional bool) boo
 			}
 		}
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	for _, key := range keys {
 		a, b := arms[0][key], arms[1][key]
 		column := max(a.column, b.column) - 1
-		p.write("\n"+strings.Repeat(" ", column)+key+": "+p.prefix+strconv.Itoa(len(p.actions))+"_", conditional)
-		p.actions = append(p.actions, identityAction{"{{if " + n.Pipe.String() + "}}" + a.text + "{{else}}" + b.text + "{{end}}", lastBranchPosition(n)})
+		p.write("\n"+strings.Repeat(" ", column)+key+": ", conditional)
+		p.writeAction("{{if "+n.Pipe.String()+"}}"+a.text+"{{else}}"+b.text+"{{end}}", lastBranchPosition(n), conditional)
 	}
 	return true
 }
@@ -421,23 +435,18 @@ func noIdentityOutput(node parse.Node) bool {
 	return false
 }
 
-func soleResourceGuard(list *parse.ListNode) *parse.IfNode {
-	var guard *parse.IfNode
+func soleOutput(list *parse.ListNode) parse.Node {
+	var output parse.Node
 	for _, n := range list.Nodes {
 		if noIdentityOutput(n) {
 			continue
 		}
-		switch n := n.(type) {
-		case *parse.IfNode:
-			if guard != nil || n.ElseList != nil {
-				return nil
-			}
-			guard = n
-		default:
+		if output != nil {
 			return nil
 		}
+		output = n
 	}
-	return guard
+	return output
 }
 
 func (p *identityProjection) fields(node *yaml.Node, wanted ...string) (map[string]*yaml.Node, error) {
@@ -450,21 +459,20 @@ func (p *identityProjection) fields(node *yaml.Node, wanted ...string) (map[stri
 	}
 	for i := 0; i < len(node.Content); i += 2 {
 		key, value := node.Content[i], node.Content[i+1]
-		if p.conditional[key.Line] && slices.Contains(wanted, key.Value) && (key.Value == "kind" || key.Value == "apiVersion" || key.Value == "metadata") {
+		selected := slices.Contains(wanted, key.Value)
+		if p.conditional[key.Line] && selected && (key.Value == "kind" || key.Value == "apiVersion" || key.Value == "metadata") {
 			return nil, errOpaqueDeleteIdentity
 		}
-		if key.Kind != yaml.ScalarNode || key.ShortTag() != "!!str" || strings.Contains(key.Value, p.prefix) || p.conditional[key.Line] && slices.Contains(wanted, key.Value) {
+		if key.Kind != yaml.ScalarNode || key.ShortTag() != "!!str" || strings.Contains(key.Value, p.prefix) || p.conditional[key.Line] && selected {
 			return nil, fmt.Errorf("identity mapping has a dynamic or ambiguous key on line %d", key.Line)
 		}
-		for _, name := range wanted {
-			if name != key.Value {
-				continue
-			}
-			if result[name] != nil || value.Kind != yaml.MappingNode && p.conditional[value.Line] {
-				return nil, fmt.Errorf("ambiguous identity field %s", name)
-			}
-			result[name] = value
+		if !selected {
+			continue
 		}
+		if result[key.Value] != nil || value.Kind != yaml.MappingNode && p.conditional[value.Line] {
+			return nil, fmt.Errorf("ambiguous identity field %s", key.Value)
+		}
+		result[key.Value] = value
 	}
 	return result, nil
 }
@@ -493,8 +501,8 @@ func parseIdentityFields(template string, withMetadata bool) (deleteIdentity, er
 				locals = append(locals, a)
 			}
 		}
-		guard := soleResourceGuard(root)
-		if guard == nil {
+		guard, ok := soleOutput(root).(*parse.IfNode)
+		if !ok || guard.ElseList != nil {
 			break
 		}
 		root = guard.List
@@ -627,23 +635,8 @@ func hintedDeleteIdentity(root *parse.ListNode) (deleteIdentity, bool, error) {
 // A literal tpl argument exposes a second template, not an executable source
 // expression. Keep its context for dynamic scalars and ignore its business body.
 func literalTplIdentity(root *parse.ListNode, outer *identityProjection) (deleteIdentity, bool, error) {
-	var action *parse.ActionNode
-	declarations := map[string]*parse.ActionNode{}
-	for _, n := range root.Nodes {
-		if a, ok := n.(*parse.ActionNode); ok && len(a.Pipe.Decl) == 1 {
-			declarations[a.Pipe.Decl[0].Ident[0]] = a
-			continue
-		}
-		if noIdentityOutput(n) {
-			continue
-		}
-		a, ok := n.(*parse.ActionNode)
-		if !ok || action != nil {
-			return deleteIdentity{}, false, nil
-		}
-		action = a
-	}
-	if action == nil || len(action.Pipe.Cmds) != 1 {
+	action, ok := soleOutput(root).(*parse.ActionNode)
+	if !ok || len(action.Pipe.Cmds) != 1 {
 		return deleteIdentity{}, false, nil
 	}
 	args := action.Pipe.Cmds[0].Args
@@ -661,7 +654,12 @@ func literalTplIdentity(root *parse.ListNode, outer *identityProjection) (delete
 	contextExpr := args[2].String()
 	var init string
 	if v, ok := args[2].(*parse.VariableNode); ok && len(v.Ident) == 1 {
-		a := declarations[v.Ident[0]]
+		var a *parse.ActionNode
+		for _, node := range root.Nodes {
+			if decl, ok := node.(*parse.ActionNode); ok && len(decl.Pipe.Decl) == 1 && decl.Pipe.Decl[0].Ident[0] == v.Ident[0] {
+				a = decl
+			}
+		}
 		if a == nil || a.Pipe.IsAssign || takesEffectAt(outer.assigned[v.Ident[0]], action.Position()) || takesEffectAt(outer.firstMutation, action.Position()-1) {
 			return deleteIdentity{}, true, errOpaqueDeleteIdentity
 		}
@@ -694,18 +692,12 @@ func (p *identityProjection) inspectBindings(list *parse.ListNode) {
 			}
 		case *parse.ActionNode:
 			pipe = n.Pipe
-		case *parse.IfNode:
-			pipe = n.Pipe
-			p.inspectBindings(n.List)
-			p.inspectBindings(n.ElseList)
-		case *parse.WithNode:
-			pipe = n.Pipe
-			p.inspectBindings(n.List)
-			p.inspectBindings(n.ElseList)
-		case *parse.RangeNode:
-			pipe = n.Pipe
-			p.inspectBindings(n.List)
-			p.inspectBindings(n.ElseList)
+		default:
+			if b := templateBranch(node); b != nil {
+				pipe = b.Pipe
+				p.inspectBindings(b.List)
+				p.inspectBindings(b.ElseList)
+			}
 		}
 		if pipe == nil {
 			continue
@@ -766,9 +758,7 @@ func (p *identityProjection) pipeMutatesInputs(pipe *parse.PipeNode) bool {
 					if !ok || p.helperMutates(name.Text) {
 						return true
 					}
-				case "tpl":
-					return true
-				case "set", "unset", "merge", "mergeOverwrite", "mustMerge", "mustMergeOverwrite":
+				case "tpl", "set", "unset", "merge", "mergeOverwrite", "mustMerge", "mustMergeOverwrite":
 					return true
 				}
 			case *parse.PipeNode:
@@ -804,11 +794,7 @@ func generatesResource(root *parse.ListNode) bool {
 				}
 			}
 		case *parse.ActionNode:
-			if len(n.Pipe.Cmds) != 1 || len(n.Pipe.Cmds[0].Args) != 2 || n.Pipe.Cmds[0].Args[0].String() != "printf" {
-				return false
-			}
-			t, ok := n.Pipe.Cmds[0].Args[1].(*parse.StringNode)
-			if !ok || !strings.HasPrefix(t.Text, "#") || strings.Contains(t.Text, "%") {
+			if text, ok := literalPrintf(n.Pipe); !ok || !strings.HasPrefix(text, "#") {
 				return false
 			}
 		default:

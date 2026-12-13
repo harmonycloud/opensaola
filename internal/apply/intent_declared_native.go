@@ -19,6 +19,7 @@ package apply
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"strings"
 	"sync"
@@ -98,10 +99,15 @@ func canonicalDeclaredNativeValue(original any, typ reflect.Type) (any, bool) {
 	return restoreUnknownDeclaredNative(original, canonical, typ), true
 }
 
-func restoreUnknownDeclaredNative(original, canonical any, typ reflect.Type) any {
-	for typ.Kind() == reflect.Pointer {
+func nativeUnderlyingType(typ reflect.Type) reflect.Type {
+	for typ != nil && typ.Kind() == reflect.Pointer {
 		typ = typ.Elem()
 	}
+	return typ
+}
+
+func restoreUnknownDeclaredNative(original, canonical any, typ reflect.Type) any {
+	typ = nativeUnderlyingType(typ)
 	switch typ.Kind() {
 	case reflect.Struct, reflect.Map:
 		originalMap, ok := original.(map[string]any)
@@ -118,21 +124,21 @@ func restoreUnknownDeclaredNative(original, canonical any, typ reflect.Type) any
 			if typ.Kind() == reflect.Map {
 				childType = typ.Elem()
 			}
-			if childType == nil {
-				if canonicalMap == nil {
-					canonicalMap = map[string]any{}
-				}
-				canonicalMap[key] = runtime.DeepCopyJSONValue(originalValue)
-				continue
-			}
 			previous, existed := canonicalMap[key]
-			restored := restoreUnknownDeclaredNative(originalValue, previous, childType)
-			if existed || restored != nil {
-				if canonicalMap == nil {
-					canonicalMap = map[string]any{}
+			var restored any
+			if childType == nil {
+				// Unknown fields, including explicit nulls, must survive.
+				restored = runtime.DeepCopyJSONValue(originalValue)
+			} else {
+				restored = restoreUnknownDeclaredNative(originalValue, previous, childType)
+				if !existed && restored == nil {
+					continue
 				}
-				canonicalMap[key] = restored
 			}
+			if canonicalMap == nil {
+				canonicalMap = map[string]any{}
+			}
+			canonicalMap[key] = restored
 		}
 		if canonicalMap != nil {
 			return canonicalMap
@@ -173,20 +179,13 @@ func declaredNativeFields(typ reflect.Type) map[string]declaredNativeField {
 		if field.PkgPath != "" {
 			continue
 		}
-		tag := strings.Split(field.Tag.Get("json"), ",")
-		if tag[0] == "-" {
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		if name == "-" {
 			continue
 		}
-		name := tag[0]
 		if name == "" && field.Anonymous {
-			child := field.Type
-			for child.Kind() == reflect.Pointer {
-				child = child.Elem()
-			}
-			if child.Kind() == reflect.Struct {
-				for key, nested := range declaredNativeFields(child) {
-					fields[key] = nested
-				}
+			if child := nativeUnderlyingType(field.Type); child.Kind() == reflect.Struct {
+				maps.Copy(fields, declaredNativeFields(child))
 				continue
 			}
 		}
@@ -212,9 +211,7 @@ func declaredNativePathType(root reflect.Type, path fieldpath.Path) reflect.Type
 		if typ == nil {
 			return nil
 		}
-		for typ.Kind() == reflect.Pointer {
-			typ = typ.Elem()
-		}
+		typ = nativeUnderlyingType(typ)
 		switch {
 		case element.FieldName != nil && typ.Kind() == reflect.Struct:
 			typ = declaredNativeFields(typ)[*element.FieldName].typ
@@ -237,10 +234,7 @@ func (m *intentDeclaredMerger) acceptsNullList(wanted, observed any, path fieldp
 	if observed != nil || !ok || len(items) != 0 || m.nativeType == nil || len(path) == 0 || path[len(path)-1].FieldName == nil {
 		return false
 	}
-	parent := declaredNativePathType(m.nativeType, path[:len(path)-1])
-	for parent != nil && parent.Kind() == reflect.Pointer {
-		parent = parent.Elem()
-	}
+	parent := nativeDefaultParent(m.nativeType, path)
 	if parent == nil || parent.Kind() != reflect.Struct {
 		return false
 	}

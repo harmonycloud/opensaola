@@ -25,9 +25,43 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/managedfields"
 	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
+	"sigs.k8s.io/structured-merge-diff/v6/schema"
 	"sigs.k8s.io/structured-merge-diff/v6/typed"
 	"sigs.k8s.io/structured-merge-diff/v6/value"
 )
+
+// A declaration is tied to one exact API version. Projecting older history
+// across versions is a separate operation with its own conversion checks.
+func sameDeclaredObject(a, b *unstructured.Unstructured) bool {
+	return a.GroupVersionKind() == b.GroupVersionKind() && a.GetName() == b.GetName() && a.GetNamespace() == b.GetNamespace()
+}
+
+// Pair a schema-checked object with the exact field scope used to parse it.
+type scopedIntent struct {
+	scope *unstructured.Unstructured
+	typed *typed.TypedValue
+}
+
+func parseScopedIntent(c managedfields.TypeConverter, obj *unstructured.Unstructured) (scopedIntent, error) {
+	scope := intentMergeScope(obj)
+	parsed, err := c.ObjectToTyped(scope)
+	return scopedIntent{scope, parsed}, err
+}
+
+func (s scopedIntent) merger() intentDeclaredMerger {
+	return intentDeclaredMerger{topology: s.typed.Schema(), root: s.typed.TypeRef(), nativeType: declaredNativeType(s.scope.GroupVersionKind())}
+}
+
+// Iterate cannot stop early. Preserve the first error and skip later visits.
+func walkIntentPaths(fields *fieldpath.Set, visit func(fieldpath.Path) error) error {
+	var err error
+	fields.Iterate(func(path fieldpath.Path) {
+		if err == nil {
+			err = visit(path)
+		}
+	})
+	return err
+}
 
 // CarryResourceIntentDefaults carries previously captured API defaults into the
 // next effective desired object. It never carries defaults across a removed
@@ -72,7 +106,7 @@ func CaptureResourceIntentDefaults(converter managedfields.TypeConverter, rawDes
 	parsed := objects[3]
 	root := intentDeclaredType{ref: parsed.TypeRef()}
 	merger := intentDeclaredMerger{topology: parsed.Schema(), root: root.ref, nativeType: declaredNativeType(accepted.GroupVersionKind())}
-	lookup := declaredDeletionLookup{merger: &merger, lists: map[string]map[string]intentDeclaredMember{}}
+	lookup := declaredDeletionLookup{merger: &merger}
 	known := fieldpath.NewSet()
 	change.Added.Leaves().Iterate(func(path fieldpath.Path) {
 		if len(path) < 2 || path[len(path)-1].FieldName == nil {
@@ -167,45 +201,39 @@ func intentConcreteParent(obj *typed.TypedValue, path fieldpath.Path) bool {
 			if !exists {
 				return false
 			}
-			var selected value.Value
+			current = nil
 			for i := 0; i < list.Length(); i++ {
-				item := list.At(i)
-				switch {
-				case element.Key != nil && item.IsMap() && itemType.Map != nil:
-					matches := true
-					for _, key := range *element.Key {
-						v, found := item.AsMap().Get(key.Name)
-						if !found {
-							if field, exists := itemType.Map.FindField(key.Name); exists && field.Default != nil {
-								v, found = value.NewValueInterface(field.Default), true
-							}
-						}
-						if !found || !value.Equals(v, key.Value) {
-							matches = false
-							break
-						}
-					}
-					if matches {
-						selected = item
-					}
-				case element.Value != nil && value.Equals(item, *element.Value):
-					selected = item
-				case element.Index != nil && i == *element.Index:
-					selected = item
-				}
-				if selected != nil {
+				if item := list.At(i); matchesIntentMember(item, itemType, element, i) {
+					current = item
 					break
 				}
 			}
-			if selected == nil {
-				return false
-			}
-			current, ref = selected, atom.List.ElementType
+			ref = atom.List.ElementType
 		default:
 			return false
 		}
 	}
 	return current != nil && !current.IsNull() && (current.IsMap() || current.IsList())
+}
+
+func matchesIntentMember(item value.Value, typ schema.Atom, element fieldpath.PathElement, index int) bool {
+	if element.Key == nil || !item.IsMap() || typ.Map == nil {
+		return element.Value != nil && value.Equals(item, *element.Value) || element.Index != nil && index == *element.Index
+	}
+	for _, key := range *element.Key {
+		v, found := item.AsMap().Get(key.Name)
+		if !found {
+			fallback := associativeKeyDefault(typ, key.Name)
+			if fallback == nil {
+				return false
+			}
+			v = value.NewValueInterface(fallback)
+		}
+		if !value.Equals(v, key.Value) {
+			return false
+		}
+	}
+	return true
 }
 
 func intentDefaultsObjects(converter managedfields.TypeConverter, objects ...*unstructured.Unstructured) ([]*typed.TypedValue, error) {
@@ -217,15 +245,15 @@ func intentDefaultsObjects(converter managedfields.TypeConverter, objects ...*un
 		if obj == nil || obj.GetAPIVersion() == "" || obj.GetKind() == "" {
 			return nil, fmt.Errorf("resource intent defaults requires objects with explicit apiVersion and kind")
 		}
-		if obj.GroupVersionKind() != objects[0].GroupVersionKind() || obj.GetName() != objects[0].GetName() || obj.GetNamespace() != objects[0].GetNamespace() {
+		if !sameDeclaredObject(obj, objects[0]) {
 			return nil, fmt.Errorf("resource intent defaults requires matching apiVersion, kind, name and namespace")
 		}
 		if previous := slices.Index(objects[:i], obj); previous >= 0 {
 			parsed[i] = parsed[previous]
 			continue
 		}
-		var err error
-		parsed[i], err = converter.ObjectToTyped(intentMergeScope(obj))
+		input, err := parseScopedIntent(converter, obj)
+		parsed[i] = input.typed
 		if err != nil {
 			return nil, fmt.Errorf("resource intent defaults schema validation failed for object %d", i)
 		}
@@ -233,38 +261,42 @@ func intentDefaultsObjects(converter managedfields.TypeConverter, objects ...*un
 	return parsed, nil
 }
 
-func intentPathsOverlap(set *fieldpath.Set, path fieldpath.Path) bool {
+// A field can be covered by an ancestor and also have descendants in the set.
+// Exact membership counts in both directions. An empty path has no ancestor.
+func intentPathCoverage(set *fieldpath.Set, path fieldpath.Path) (ancestor, atOrBelow bool) {
 	if set == nil {
-		return false
+		return false, false
 	}
-	for _, element := range path {
+	for i, element := range path {
 		if set.Members.Has(element) {
-			return true
+			if i == len(path)-1 {
+				return true, true
+			}
+			ancestor = true
 		}
-		child, exists := set.Children.Get(element)
-		if !exists {
-			return false
+		child, ok := set.Children.Get(element)
+		if !ok {
+			return ancestor, false
 		}
 		set = child
 	}
-	return !set.Empty()
+	return ancestor, !set.Empty()
+}
+
+func intentPathsOverlap(set *fieldpath.Set, path fieldpath.Path) bool {
+	above, below := intentPathCoverage(set, path)
+	return above || below
 }
 
 func intentContainsPath(set *fieldpath.Set, path fieldpath.Path) bool {
-	if set == nil {
-		return false
-	}
-	for i, element := range path {
-		if i == len(path)-1 && set.Members.Has(element) {
-			return true
-		}
-		child, exists := set.Children.Get(element)
-		if !exists {
-			return false
-		}
-		set = child
-	}
-	return !set.Empty()
+	_, below := intentPathCoverage(set, path)
+	return below
+}
+
+// Protected descendants do not protect their siblings from removal.
+func declaredProtectedAncestor(set *fieldpath.Set, path fieldpath.Path) bool {
+	above, _ := intentPathCoverage(set, path)
+	return above
 }
 
 // Set members and associative key values can contain credentials. They must

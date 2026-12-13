@@ -23,8 +23,6 @@ import (
 	"github.com/harmonycloud/opensaola/internal/concurrency"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/middlewareaction"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -33,11 +31,7 @@ import (
 )
 
 // MiddlewareActionReconciler reconciles a MiddlewareAction object
-type MiddlewareActionReconciler struct {
-	client.Client
-	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
-}
+type MiddlewareActionReconciler Dependencies
 
 //+kubebuilder:rbac:groups=middleware.cn,resources=middlewareactions,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=middleware.cn,resources=middlewareactions/status,verbs=get;update;patch

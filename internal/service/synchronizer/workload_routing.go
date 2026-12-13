@@ -66,12 +66,8 @@ func NotifyWorkloadReferenceChange(oldMID, newMID *v1.Middleware) {
 }
 
 func (m *NsInformerManager) recordRouteSources(ns, lease string, sources routeSources) {
-	raw, ok := m.entries.Load(ns)
-	if !ok {
-		return
-	}
-	entry, ok := raw.(*nsEntry)
-	if !ok {
+	entry := m.entry(ns)
+	if entry == nil {
 		return
 	}
 	entry.mu.Lock()
@@ -151,14 +147,6 @@ func newRouteView(ns string, factory informers.SharedInformerFactory, registrati
 	return v, len(registrations) > 0
 }
 
-type routeOutcome uint8
-
-const (
-	routeUnrelated routeOutcome = iota
-	routeMatched
-	routeUncertain
-)
-
 func newWorkloadEventHandler(ns string, snapshot func() (routeView, bool),
 	notify func(string, sets.Set[string]) bool, broadcast func(string)) cache.ResourceEventHandlerFuncs {
 	route := func(objects ...any) {
@@ -169,15 +157,12 @@ func newWorkloadEventHandler(ns string, snapshot func() (routeView, bool),
 		}
 		targets := sets.New[string]()
 		for _, obj := range objects {
-			if view.addEventTargets(obj, targets) == routeUncertain {
+			if !view.addEventTargets(obj, targets) {
 				broadcast(ns)
 				return
 			}
 		}
-		if targets.Len() == 0 {
-			return
-		}
-		if !notify(ns, targets) {
+		if targets.Len() > 0 && !notify(ns, targets) {
 			broadcast(ns)
 		}
 	}
@@ -188,13 +173,14 @@ func newWorkloadEventHandler(ns string, snapshot func() (routeView, bool),
 	}
 }
 
-func (v routeView) addEventTargets(obj any, targets sets.Set[string]) routeOutcome {
+// A false result discards all collected recipients and broadcasts to the namespace.
+func (v routeView) addEventTargets(obj any, targets sets.Set[string]) bool {
 	switch tomb := obj.(type) {
 	case cache.DeletedFinalStateUnknown:
 		obj = tomb.Obj
 	case *cache.DeletedFinalStateUnknown:
 		if tomb == nil {
-			return routeUncertain
+			return false
 		}
 		obj = tomb.Obj
 	}
@@ -202,77 +188,67 @@ func (v routeView) addEventTargets(obj any, targets sets.Set[string]) routeOutco
 	switch obj := obj.(type) {
 	case *corev1.Pod:
 		if obj == nil {
-			return routeUncertain
+			return false
 		}
 		return v.addWorkloadTargets(&obj.ObjectMeta, corev1.SchemeGroupVersion.WithKind("Pod"), targets)
 	case *appsv1.Deployment:
 		if obj == nil {
-			return routeUncertain
+			return false
 		}
 		return v.addWorkloadTargets(&obj.ObjectMeta, appsv1.SchemeGroupVersion.WithKind("Deployment"), targets)
 	case *appsv1.ReplicaSet:
 		if obj == nil {
-			return routeUncertain
+			return false
 		}
 		return v.addWorkloadTargets(&obj.ObjectMeta, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"), targets)
 	default:
-		return routeUncertain
+		return false
 	}
 }
 
-func (v routeView) addWorkloadTargets(obj *metav1.ObjectMeta, gvk schema.GroupVersionKind, targets sets.Set[string]) routeOutcome {
+func (v routeView) addWorkloadTargets(obj *metav1.ObjectMeta, gvk schema.GroupVersionKind, targets sets.Set[string]) bool {
 	if obj.Namespace != v.namespace {
-		return routeUncertain
+		return false
 	}
 	if gvk.Group == appsv1.GroupName {
 		if v.factory == nil {
-			return routeUncertain
+			return false
 		}
 		// A delete can arrive after eviction. Use the event's metadata unless
 		// the cache already contains a replacement with the same name.
 		current, err := v.cachedWorkload(gvk.Kind, obj.Name)
 		if err != nil && !apierrors.IsNotFound(err) {
-			return routeUncertain
+			return false
 		}
 		if err == nil && (current == nil || current.GetUID() != obj.UID) {
-			return routeUncertain
+			return false
 		}
 	}
-	// Resolve each side of an update independently before merging recipients.
-	local := sets.New[string]()
 	self := metav1.OwnerReference{APIVersion: gvk.GroupVersion().String(), Kind: gvk.Kind, Name: obj.Name, UID: obj.UID}
-	if _, valid := v.addRoots(self, local); !valid {
-		return routeUncertain
+	if _, valid := v.addRoots(self, targets); !valid {
+		return false
 	}
-	local.Insert(v.syncerRefs[gvk.Group+"/"+gvk.Version+"/"+gvk.Kind+"/"+obj.Name]...)
-	// SyncV2 collects ReplicaSets by their owning Deployment, not by RS labels.
-	if gvk.Kind != "ReplicaSet" {
-		v.addLabels(obj, local)
-	}
-	for _, ref := range obj.OwnerReferences {
-		if v.addOwner(ref, local, sets.New[types.UID]()) == routeUncertain {
-			return routeUncertain
-		}
-	}
-	if local.Len() == 0 {
-		return routeUnrelated
-	}
-	for name := range local {
-		targets.Insert(name)
-	}
-	return routeMatched
+	targets.Insert(v.syncerRefs[gvk.Group+"/"+gvk.Version+"/"+gvk.Kind+"/"+obj.Name]...)
+	return v.addParents(obj, gvk.Kind, targets, sets.New[types.UID]())
 }
 
-func (v routeView) addLabels(obj metav1.Object, names sets.Set[string]) bool {
-	matched := false
-	for _, key := range GeneralLabelKeys {
-		name := obj.GetLabels()[key]
-		if v.mids.Has(name) {
-			names.Insert(name)
-			matched = true
+// Root matches only affect how an unknown owner is handled. For traversable
+// objects, a complete walk is valid even when it finds no recipients.
+func (v routeView) addParents(obj metav1.Object, kind string, names sets.Set[string], path sets.Set[types.UID]) bool {
+	// SyncV2 collects ReplicaSets by owning Deployment, never by their labels.
+	if kind != "ReplicaSet" {
+		for _, key := range GeneralLabelKeys {
+			if name := obj.GetLabels()[key]; v.mids.Has(name) {
+				names.Insert(name)
+			}
 		}
 	}
-	return matched
+	for _, ref := range obj.GetOwnerReferences() {
+		if !v.addOwner(ref, names, path) {
+			return false
+		}
+	}
+	return true
 }
 
 func (v routeView) addRoots(ref metav1.OwnerReference, names sets.Set[string]) (matched, valid bool) {
@@ -288,52 +264,30 @@ func (v routeView) addRoots(ref metav1.OwnerReference, names sets.Set[string]) (
 	return len(owners) > 0, true
 }
 
-func (v routeView) addOwner(ref metav1.OwnerReference, names sets.Set[string], path sets.Set[types.UID]) routeOutcome {
+func (v routeView) addOwner(ref metav1.OwnerReference, names sets.Set[string], path sets.Set[types.UID]) bool {
 	root, valid := v.addRoots(ref, names)
 	if !valid || path.Has(ref.UID) {
-		return routeUncertain
+		return false
 	}
 	if ref.APIVersion != appsv1.SchemeGroupVersion.String() {
-		if root {
-			return routeMatched
-		}
-		return routeUncertain
+		return root
 	}
-	path.Insert(ref.UID)
-	defer path.Delete(ref.UID)
 	if v.factory == nil {
-		return routeUncertain
+		return false
 	}
 	parent, err := v.cachedWorkload(ref.Kind, ref.Name)
 	if err != nil {
-		return routeUncertain
+		return false
 	}
 	if parent == nil {
-		if root {
-			return routeMatched
-		}
-		return routeUncertain
+		return root
 	}
 	if parent.GetUID() != ref.UID {
-		return routeUncertain
+		return false
 	}
-	if ref.Kind != "ReplicaSet" && v.addLabels(parent, names) {
-		root = true
-	}
-	matched := root
-	parents := parent.GetOwnerReferences()
-	for _, ancestor := range parents {
-		switch v.addOwner(ancestor, names, path) {
-		case routeUncertain:
-			return routeUncertain
-		case routeMatched:
-			matched = true
-		}
-	}
-	if matched {
-		return routeMatched
-	}
-	return routeUnrelated
+	path.Insert(ref.UID)
+	defer path.Delete(ref.UID)
+	return v.addParents(parent, ref.Kind, names, path)
 }
 
 // cachedWorkload returns nil for kinds outside the namespace's apps informers.

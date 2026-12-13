@@ -17,6 +17,7 @@ limitations under the License.
 package middleware
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -29,7 +30,6 @@ import (
 	"github.com/harmonycloud/opensaola/internal/service/synchronizer"
 	"github.com/harmonycloud/opensaola/pkg/tools"
 	"github.com/harmonycloud/opensaola/pkg/tools/ctxkeys"
-	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
@@ -46,75 +46,42 @@ import (
 )
 
 func hydrateDeleteContext(ctx context.Context, cli client.Client, m *v1.Middleware) (*v1.MiddlewareBaseline, error) {
-	log.FromContext(ctx).Info("start hydrating Middleware delete context",
-		"name", m.Name,
-		"namespace", m.Namespace,
-		"packageName", m.Labels[v1.LabelPackageName],
-		"baseline", m.Spec.Baseline,
-		"configurationsCount", len(m.Spec.Configurations),
-		"operatorBaseline", m.Spec.OperatorBaseline.Name,
-		"gvkName", m.Spec.OperatorBaseline.GvkName,
-		"hasNecessary", len(m.Spec.Necessary.Raw) > 0,
-	)
+	logger := log.FromContext(ctx).WithValues("name", m.Name, "namespace", m.Namespace)
+	operator := m.Spec.OperatorBaseline
+	configs, labels, annotations := len(m.Spec.Configurations), len(m.Labels), len(m.Annotations)
+	logger.Info("start hydrating Middleware delete context",
+		"packageName", m.Labels[v1.LabelPackageName], "baseline", m.Spec.Baseline,
+		"configurationsCount", configs, "operatorBaseline", operator.Name,
+		"gvkName", operator.GvkName, "hasNecessary", len(m.Spec.Necessary.Raw) > 0)
 
 	baseline, err := middlewarebaseline.Get(ctx, cli, m.Spec.Baseline, m.Labels[v1.LabelPackageName])
 	if err != nil {
 		return nil, fmt.Errorf("get baseline error: %w", err)
 	}
 
-	configurationsBefore := len(m.Spec.Configurations)
-	labelsBefore := len(m.Labels)
-	annotationsBefore := len(m.Annotations)
-	operatorBaselineNameBefore := m.Spec.OperatorBaseline.Name
-	gvkNameBefore := m.Spec.OperatorBaseline.GvkName
-	necessaryHydrated := false
-
-	if err = tools.StructMerge(&baseline.Spec.Configurations, &m.Spec.Configurations, tools.StructMergeArrayType); err != nil {
-		return nil, fmt.Errorf("struct merge configurations error: %w", err)
+	if field, err := mergeBaselineReferences(&baseline, m); err != nil {
+		return nil, fmt.Errorf("struct merge %s error: %w", field, err)
 	}
-
-	if err = tools.StructMerge(&baseline.Labels, &m.Labels, tools.StructMergeMapType); err != nil {
-		return nil, fmt.Errorf("struct merge labels error: %w", err)
-	}
-
-	if err = tools.StructMerge(&baseline.Annotations, &m.Annotations, tools.StructMergeMapType); err != nil {
-		return nil, fmt.Errorf("struct merge annotations error: %w", err)
-	}
-
-	if m.Spec.OperatorBaseline.Name == "" {
-		m.Spec.OperatorBaseline.Name = baseline.Spec.OperatorBaseline.Name
-	}
-	if m.Spec.OperatorBaseline.GvkName == "" {
-		m.Spec.OperatorBaseline.GvkName = baseline.Spec.OperatorBaseline.GvkName
-	}
-	if len(m.Spec.Necessary.Raw) == 0 && len(baseline.Spec.Necessary.Raw) > 0 {
+	current := &m.Spec.OperatorBaseline
+	current.Name = cmp.Or(operator.Name, baseline.Spec.OperatorBaseline.Name)
+	current.GvkName = cmp.Or(operator.GvkName, baseline.Spec.OperatorBaseline.GvkName)
+	inheritNecessary := len(m.Spec.Necessary.Raw) == 0 && len(baseline.Spec.Necessary.Raw) > 0
+	if inheritNecessary {
 		m.Spec.Necessary = *baseline.Spec.Necessary.DeepCopy()
-		necessaryHydrated = true
 	}
 
-	log.FromContext(ctx).Info("finished hydrating Middleware delete context",
-		"name", m.Name,
-		"namespace", m.Namespace,
-		"packageName", m.Labels[v1.LabelPackageName],
-		"baseline", m.Spec.Baseline,
-		"configurationsBefore", configurationsBefore,
-		"configurationsAfter", len(m.Spec.Configurations),
-		"labelsBefore", labelsBefore,
-		"labelsAfter", len(m.Labels),
-		"annotationsBefore", annotationsBefore,
-		"annotationsAfter", len(m.Annotations),
-		"operatorBaselineBefore", operatorBaselineNameBefore,
-		"operatorBaselineAfter", m.Spec.OperatorBaseline.Name,
-		"gvkNameBefore", gvkNameBefore,
-		"gvkNameAfter", m.Spec.OperatorBaseline.GvkName,
-		"operatorBaselineHydrated", operatorBaselineNameBefore == "" && m.Spec.OperatorBaseline.Name != "",
-		"gvkNameHydrated", gvkNameBefore == "" && m.Spec.OperatorBaseline.GvkName != "",
-		"necessaryHydrated", necessaryHydrated,
-		"hasNecessaryAfterHydrate", len(m.Spec.Necessary.Raw) > 0,
-		"configurationsHydrated", len(m.Spec.Configurations) > configurationsBefore,
-		"labelsHydrated", len(m.Labels) > labelsBefore,
-		"annotationsHydrated", len(m.Annotations) > annotationsBefore,
-	)
+	logger.Info("finished hydrating Middleware delete context",
+		"packageName", m.Labels[v1.LabelPackageName], "baseline", m.Spec.Baseline,
+		"configurationsBefore", configs, "configurationsAfter", len(m.Spec.Configurations),
+		"labelsBefore", labels, "labelsAfter", len(m.Labels),
+		"annotationsBefore", annotations, "annotationsAfter", len(m.Annotations),
+		"operatorBaselineBefore", operator.Name, "operatorBaselineAfter", current.Name,
+		"gvkNameBefore", operator.GvkName, "gvkNameAfter", current.GvkName,
+		"operatorBaselineHydrated", operator.Name == "" && current.Name != "",
+		"gvkNameHydrated", operator.GvkName == "" && current.GvkName != "",
+		"necessaryHydrated", inheritNecessary, "hasNecessaryAfterHydrate", len(m.Spec.Necessary.Raw) > 0,
+		"configurationsHydrated", len(m.Spec.Configurations) > configs,
+		"labelsHydrated", len(m.Labels) > labels, "annotationsHydrated", len(m.Annotations) > annotations)
 
 	return &baseline, nil
 }
@@ -241,32 +208,9 @@ func renderPrimaryCustomResource(ctx context.Context, cli client.Client, m *v1.M
 	return cr, nil
 }
 
-// handleExtraResource handles extra resources
-func handleExtraResource(ctx context.Context, cli client.Client, act consts.HandleAction, m *v1.Middleware) (err error) {
-	conditionBuildExtraResource := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeBuildExtraResource)
-	defer func() {
-		if err != nil {
-			log.FromContext(ctx).Error(err, "extra resource error", "action", act)
-			conditionBuildExtraResource.Failed(ctx, err.Error(), m.Generation)
-		} else {
-			log.FromContext(ctx).Info("extra resource finished", "action", act)
-			conditionBuildExtraResource.Success(ctx, m.Generation)
-		}
-	}()
-
-	var mcs []*v1.MiddlewareConfiguration
-
-	switch act {
-	case consts.HandleActionPublish, consts.HandleActionUpdate:
-		mcs, err = middlewareconfiguration.GetTemplateParsedMiddlewareConfigurations(ctx, cli, act, m)
-		if err != nil {
-			return err
-		}
-		_, err = middlewareconfiguration.ReconcileRenderedConfigurationResources(ctx, cli, m, act, mcs)
-		return err
-	}
-
-	return nil
+func handleExtraResource(ctx context.Context, cli client.Client, act consts.HandleAction, m *v1.Middleware) error {
+	condition := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeBuildExtraResource)
+	return middlewareconfiguration.PublishExtraResources(ctx, cli, act, m, condition)
 }
 
 // seedInitialCustomResourcePhase persists Creating immediately after the first
@@ -296,131 +240,105 @@ func seedInitialCustomResourcePhase(ctx context.Context, cli client.Client, acti
 	return nil
 }
 
-// buildCustomResource builds the custom resource
+func deletePrimaryResource(ctx context.Context, cli client.Client, m *v1.Middleware) error {
+	gvk, err := customresource.HandleGvk(ctx, cli, m)
+	if err != nil {
+		return fmt.Errorf("handle gvk error: %w", err)
+	}
+	cr := new(unstructured.Unstructured)
+	cr.SetGroupVersionKind(*gvk)
+	cr.SetName(m.Name)
+	cr.SetNamespace(m.Namespace)
+
+	// Delete events can be filtered or missed. Retire the local observer even
+	// if the API already forgot this resource or the delete must be retried.
+	watcher.ReleaseCRWatcherForMiddleware(ctx, m.Namespace, m.Name, cr)
+	synchronizer.StopSyncCustomResource(synchronizer.SyncCustomResourceSessionKey(m.Namespace, m.Name))
+	if err := client.IgnoreNotFound(k8s.DeleteCustomResource(ctx, cli, cr)); err != nil {
+		log.FromContext(ctx).Error(err, "delete custom resource error")
+		return err
+	}
+	return nil
+}
+
 func buildCustomResource(ctx context.Context, cli client.Client, action consts.HandleAction, m *v1.Middleware) (err error) {
-	conditionApplyCluster := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeApplyCluster)
+	condition := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeApplyCluster)
+	if action == consts.HandleActionDelete {
+		return deletePrimaryResource(ctx, cli, m)
+	}
 	defer func() {
-		if action != consts.HandleActionDelete {
-			if err != nil {
-				conditionApplyCluster.Failed(ctx, err.Error(), m.Generation)
-			} else {
-				conditionApplyCluster.Success(ctx, m.Generation)
-			}
+		if err != nil {
+			condition.Failed(ctx, err.Error(), m.Generation)
+		} else {
+			condition.Success(ctx, m.Generation)
 		}
 	}()
 
-	var cr *unstructured.Unstructured
-	if action == consts.HandleActionDelete {
-		// Delete path only needs gvk + name + namespace, avoiding extra dependencies like parameters/baseline parsing
-		gvk, gvkErr := customresource.HandleGvk(ctx, cli, m)
-		if gvkErr != nil {
-			return fmt.Errorf("handle gvk error: %w", gvkErr)
-		}
-		cr = new(unstructured.Unstructured)
-		cr.SetGroupVersionKind(*gvk)
-		cr.SetName(m.Name)
-		cr.SetNamespace(m.Namespace)
-	} else {
-		// Get the CR that should be published
-		cr, err = customresource.GetNeedPublishCustomResource(ctx, cli, m)
-		if err != nil {
-			return fmt.Errorf("parse cr error: %w", err)
-		}
-		if err = ApplyReconcileOverrides(ctx, cli, m, cr); err != nil {
-			return fmt.Errorf("apply reconcile overrides: %w", err)
+	cr, err := customresource.GetNeedPublishCustomResource(ctx, cli, m)
+	if err != nil {
+		return fmt.Errorf("parse cr error: %w", err)
+	}
+	if err := ApplyReconcileOverrides(ctx, cli, m, cr); err != nil {
+		return fmt.Errorf("apply reconcile overrides: %w", err)
+	}
+	if action != consts.HandleActionPublish && action != consts.HandleActionUpdate {
+		return nil
+	}
+	if policy, ok := v1.ReconcileResumePolicyFor(m.GetAnnotations()); ok && policy == v1.ReconcileResumePolicyMerge && m.Status.ReconcilePause != nil {
+		if err := VerifyPausedPrimaryCustomResourceForApply(ctx, cli, m.Status.ReconcilePause, cr); err != nil {
+			return fmt.Errorf("verify paused primary custom resource before resume apply: %w", err)
 		}
 	}
-
-	switch action {
-	case consts.HandleActionPublish, consts.HandleActionUpdate:
-		if policy, ok := v1.ReconcileResumePolicyFor(m.GetAnnotations()); ok && policy == v1.ReconcileResumePolicyMerge && m.Status.ReconcilePause != nil {
-			if err = VerifyPausedPrimaryCustomResourceForApply(ctx, cli, m.Status.ReconcilePause, cr); err != nil {
-				return fmt.Errorf("verify paused primary custom resource before resume apply: %w", err)
-			}
-		}
-		scheme, schemeErr := ctxkeys.SchemeFrom(ctx)
-		if schemeErr != nil {
-			return fmt.Errorf("get scheme from context: %w", schemeErr)
-		}
-		err = ctrl.SetControllerReference(m, cr, scheme)
-		if err != nil {
-			err = status.WrapDiagnostic(err, status.Diagnostic{
-				Phase:              status.PhaseRuntimeReconcile,
-				Controller:         "middleware",
-				Resource:           middlewareObjectRef(m),
-				FailedObject:       status.ObjectRefFromObject(cr, cr.GroupVersionKind()),
-				Owner:              middlewareObjectRef(m),
-				Generation:         m.Generation,
-				ObservedGeneration: m.Status.ObservedGeneration,
-				Next:               "check the rendered custom resource metadata.ownerReferences and Middleware controller scheme registration",
-			})
-			log.FromContext(ctx).Error(err, "CustomResource set controller reference error", status.DiagnosticLogValues(err)...)
-			return err
-		}
-		err = apply.NewManagedResourceWriter(cli).Reconcile(ctx, m, cr, "")
-		if err != nil {
-			// Stop watching
-			err = status.WrapDiagnostic(err, status.Diagnostic{
-				Phase:              status.PhaseRuntimeReconcile,
-				Controller:         "middleware",
-				Resource:           middlewareObjectRef(m),
-				FailedObject:       status.ObjectRefFromObject(cr, cr.GroupVersionKind()),
-				Owner:              middlewareObjectRef(m),
-				Generation:         m.Generation,
-				ObservedGeneration: m.Status.ObservedGeneration,
-				Next: fmt.Sprintf(
-					"run kubectl describe %s %s -n %s and kubectl get events -n %s --field-selector involvedObject.name=%s",
-					strings.ToLower(cr.GetKind()),
-					cr.GetName(),
-					cr.GetNamespace(),
-					cr.GetNamespace(),
-					cr.GetName(),
-				),
-			})
-			log.FromContext(ctx).Error(err, "create or patch custom resource error", status.DiagnosticLogValues(err)...)
-			// Do not release a shared watcher here: this reconcile may be a retry
-			// after the CR was already published and registered. Membership is
-			// released only by the explicit Middleware delete path.
-			return err
-		}
-		if err = seedInitialCustomResourcePhase(ctx, cli, action, m); err != nil {
-			return err
-		}
-
-		// Start or join the shared namespace/GVK watcher. Membership is tracked by
-		// CR name, avoiding component-wide counter resets that could stop another
-		// Middleware's watcher.
-		if _, _, watcherErr := watcher.EnsureCRWatcher(ctx, cli, cr, m.Name, m.Namespace); watcherErr != nil {
-			return status.WrapDiagnostic(watcherErr, status.Diagnostic{
-				Phase:              status.PhaseRuntimeReconcile,
-				Controller:         "middleware",
-				Resource:           middlewareObjectRef(m),
-				FailedObject:       status.ObjectRefFromObject(cr, cr.GroupVersionKind()),
-				Generation:         m.Generation,
-				ObservedGeneration: m.Status.ObservedGeneration,
-				Next:               "check the dynamic custom-resource watcher registration and informer logs",
-			})
-		}
-
-		go func() {
-			if syncErr := synchronizer.SyncCustomResourceV2(ctx, cli, cr, m); syncErr != nil {
-				log.FromContext(ctx).Error(syncErr, "custom resource sync exited with error", "gvk", cr.GroupVersionKind(), "namespace", cr.GetNamespace(), "name", cr.GetName())
-			}
-		}()
-	case consts.HandleActionDelete:
-		// Stop watching/syncing: after middleware deletion, CR delete events may not be received (or may be filtered by label).
-		// This is a fallback to close the in-process watcher & sync goroutines.
-		// Note: this is in-process state (Map + chan); each operator replica must execute this independently.
-		watcher.ReleaseCRWatcherForMiddleware(ctx, m.Namespace, m.Name, cr)
-		synchronizer.StopSyncCustomResource(synchronizer.SyncCustomResourceSessionKey(m.Namespace, m.Name))
-
-		// Delete CR
-		err = k8s.DeleteCustomResource(ctx, cli, cr)
-		if err != nil && !apiErrors.IsNotFound(err) {
-			log.FromContext(ctx).Error(err, "delete custom resource error")
-			return err
-		}
+	scheme, schemeErr := ctxkeys.SchemeFrom(ctx)
+	if schemeErr != nil {
+		return fmt.Errorf("get scheme from context: %w", schemeErr)
+	}
+	diagnostic := func(cause error, next string, owner status.ObjectRef) error {
+		return status.WrapDiagnostic(cause, status.Diagnostic{
+			Phase:              status.PhaseRuntimeReconcile,
+			Controller:         "middleware",
+			Resource:           middlewareObjectRef(m),
+			Owner:              owner,
+			FailedObject:       status.ObjectRefFromObject(cr, cr.GroupVersionKind()),
+			Generation:         m.Generation,
+			ObservedGeneration: m.Status.ObservedGeneration,
+			Next:               next,
+		})
+	}
+	publicationError := func(cause error, message, next string) error {
+		wrapped := diagnostic(cause, next, middlewareObjectRef(m))
+		log.FromContext(ctx).Error(wrapped, message, status.DiagnosticLogValues(wrapped)...)
+		return wrapped
+	}
+	if err = ctrl.SetControllerReference(m, cr, scheme); err != nil {
+		return publicationError(err, "CustomResource set controller reference error",
+			"check the rendered custom resource metadata.ownerReferences and Middleware controller scheme registration")
+	}
+	if err = apply.NewManagedResourceWriter(cli).Reconcile(ctx, m, cr, ""); err != nil {
+		// Do not release a shared watcher here: this reconcile may be a retry
+		// after the CR was already published and registered. Membership is
+		// released only by the explicit Middleware delete path.
+		return publicationError(err, "create or patch custom resource error", fmt.Sprintf(
+			"run kubectl describe %s %s -n %s and kubectl get events -n %s --field-selector involvedObject.name=%s",
+			strings.ToLower(cr.GetKind()), cr.GetName(), cr.GetNamespace(), cr.GetNamespace(), cr.GetName()))
+	}
+	if err = seedInitialCustomResourcePhase(ctx, cli, action, m); err != nil {
+		return err
 	}
 
+	// Start or join the shared namespace/GVK watcher. Membership is tracked by
+	// CR name, avoiding component-wide counter resets that could stop another
+	// Middleware's watcher.
+	if _, _, watcherErr := watcher.EnsureCRWatcher(ctx, cli, cr, m.Name, m.Namespace); watcherErr != nil {
+		return diagnostic(watcherErr, "check the dynamic custom-resource watcher registration and informer logs", status.ObjectRef{})
+	}
+
+	go syncPrimaryStatus(ctx, cli, cr, m, "custom resource sync exited with error")
 	return nil
+}
+
+func syncPrimaryStatus(ctx context.Context, cli client.Client, cr *unstructured.Unstructured, m *v1.Middleware, message string) {
+	if err := synchronizer.SyncCustomResourceV2(ctx, cli, cr, m); err != nil {
+		log.FromContext(ctx).Error(err, message, "gvk", cr.GroupVersionKind(), "namespace", cr.GetNamespace(), "name", cr.GetName())
+	}
 }

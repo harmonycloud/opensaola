@@ -32,35 +32,13 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 )
 
-// defaultDebounceWindowMs is the default debounce window in milliseconds.
-const defaultDebounceWindowMs = 200
-
-// defaultDebounceMaxDelayMs is the default maximum delay before a forced fire, in milliseconds.
-const defaultDebounceMaxDelayMs = 5000
-
-// debounceWindow returns the configured debounce window duration.
-// Falls back to defaultDebounceWindowMs if not set or non-positive.
-func debounceWindow() time.Duration {
-	ms := viper.GetInt("debounce_window_ms")
+func debounceDuration(key string, fallbackMS int) time.Duration {
+	ms := viper.GetInt(key)
 	if ms <= 0 {
-		ms = defaultDebounceWindowMs
+		ms = fallbackMS
 	}
 	return time.Duration(ms) * time.Millisecond
 }
-
-// debounceMaxDelay returns the configured maximum delay duration.
-// Falls back to defaultDebounceMaxDelayMs if not set or non-positive.
-func debounceMaxDelay() time.Duration {
-	ms := viper.GetInt("debounce_max_delay_ms")
-	if ms <= 0 {
-		ms = defaultDebounceMaxDelayMs
-	}
-	return time.Duration(ms) * time.Millisecond
-}
-
-// ---------------------------------------------------------------------------
-// Debouncer
-// ---------------------------------------------------------------------------
 
 // Debouncer coalesces high-frequency informer events for a single Middleware into
 // at most one triggerFn call per debounce window.
@@ -75,7 +53,6 @@ type Debouncer struct {
 	timer     *time.Timer
 	window    time.Duration
 	maxDelay  time.Duration
-	pending   bool
 	running   bool
 	dirty     bool
 	stopped   bool
@@ -88,19 +65,26 @@ type Debouncer struct {
 // window and maxDelay are read from viper configuration at creation time.
 func NewDebouncer(triggerFn func()) *Debouncer {
 	return &Debouncer{
-		window:    debounceWindow(),
-		maxDelay:  debounceMaxDelay(),
+		window:    debounceDuration("debounce_window_ms", 200),
+		maxDelay:  debounceDuration("debounce_max_delay_ms", 5000),
 		triggerFn: triggerFn,
 	}
 }
 
-// Notify signals that a relevant informer event has occurred.
-// It coalesces bursts via window/maxDelay while ensuring at most one triggerFn
-// execution runs at a time per Middleware.
+// Notify coalesces events until the current timer fires.
 func (d *Debouncer) Notify() {
+	d.notify(false)
+}
+
+// TriggerNow bypasses the debounce window. A running callback still gets
+// at most one trailing run, just as it does for an ordinary notification.
+func (d *Debouncer) TriggerNow() {
+	d.notify(true)
+}
+
+func (d *Debouncer) notify(immediate bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-
 	if d.stopped {
 		return
 	}
@@ -108,65 +92,34 @@ func (d *Debouncer) Notify() {
 		d.dirty = true
 		return
 	}
-
-	// If the last fire was too long ago (or never), fire immediately to avoid stale status.
-	if !d.lastFire.IsZero() && time.Since(d.lastFire) >= d.maxDelay {
-		if d.timer != nil {
-			d.timer.Stop()
-			d.timer = nil
-		}
-		d.pending = false
-		d.gen++
+	if immediate || (!d.lastFire.IsZero() && time.Since(d.lastFire) >= d.maxDelay) {
+		d.cancelTimerLocked()
 		d.startRunLocked()
-		return
-	}
-
-	// A timer is already armed; silently drop this event.
-	if d.pending {
-		return
-	}
-
-	// Arm a new timer for the debounce window.
-	d.pending = true
-	gen := d.gen
-	d.timer = time.AfterFunc(d.window, func() {
-		d.mu.Lock()
-		if d.stopped || d.gen != gen {
-			d.mu.Unlock()
-			return
-		}
-		d.pending = false
-		d.timer = nil
-		if d.running {
-			d.dirty = true
-			d.mu.Unlock()
-			return
-		}
-		d.startRunLocked()
-		d.mu.Unlock()
-	})
-}
-
-// TriggerNow cancels any pending debounce timer and runs triggerFn immediately,
-// or marks dirty so the in-flight execution performs one trailing re-run.
-func (d *Debouncer) TriggerNow() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	if d.stopped {
 		return
 	}
 	if d.timer != nil {
+		return
+	}
+	gen := d.gen
+	d.timer = time.AfterFunc(d.window, func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.stopped || d.gen != gen {
+			return
+		}
+		d.timer = nil
+		d.startRunLocked()
+	})
+}
+
+// Stop can lose a race with a callback already waiting for the mutex.
+// Invalidate that callback before starting a run or arming a new timer.
+func (d *Debouncer) cancelTimerLocked() {
+	if d.timer != nil {
+		d.gen++
 		d.timer.Stop()
 		d.timer = nil
 	}
-	d.pending = false
-	d.gen++
-	if d.running {
-		d.dirty = true
-		return
-	}
-	d.startRunLocked()
 }
 
 func (d *Debouncer) startRunLocked() {
@@ -177,18 +130,12 @@ func (d *Debouncer) startRunLocked() {
 }
 
 func (d *Debouncer) runLoop() {
-	if d.triggerFn == nil {
-		d.mu.Lock()
-		d.running = false
-		d.dirty = false
-		d.mu.Unlock()
-		return
-	}
 	for {
-		d.triggerFn()
-
+		if d.triggerFn != nil {
+			d.triggerFn()
+		}
 		d.mu.Lock()
-		if !d.dirty || d.stopped {
+		if !d.dirty || d.stopped || d.triggerFn == nil {
 			d.running = false
 			d.dirty = false
 			d.mu.Unlock()
@@ -207,12 +154,7 @@ func (d *Debouncer) Stop() {
 	defer d.mu.Unlock()
 
 	d.stopped = true
-	d.gen++
-	if d.timer != nil {
-		d.timer.Stop()
-		d.timer = nil
-	}
-	d.pending = false
+	d.cancelTimerLocked()
 	d.dirty = false
 }
 
@@ -245,41 +187,30 @@ func (r *NsDebounceRegistry) Register(ns, midName string, triggerFn func()) *Deb
 	if existing, ok := r.debouncers[key]; ok {
 		existing.Stop()
 		ctrl.Log.WithName("synchronizer").V(1).Info("debouncer replaced", "key", key)
-		// Replaced existing Debouncer
 	}
 	r.debouncers[key] = debouncer
 	ctrl.Log.WithName("synchronizer").V(1).Info("debouncer registered", "key", key)
-	// Registered Debouncer for %s
 	return debouncer
 }
 
 // Unregister stops and removes the Debouncer for the given ns/midName.
 // It is a no-op if no such Debouncer exists.
 func (r *NsDebounceRegistry) Unregister(ns, midName string) {
-	key := registryKey(ns, midName)
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if d, ok := r.debouncers[key]; ok {
-		d.Stop()
-		delete(r.debouncers, key)
-		ctrl.Log.WithName("synchronizer").V(1).Info("debouncer unregistered", "key", key)
-		// Unregistered Debouncer for %s
-	}
+	r.unregister(registryKey(ns, midName), nil)
 }
 
 // UnregisterIfCurrent stops and removes a Debouncer only when it is still the
 // instance registered by the caller. This prevents an old SyncV2 cleanup from
 // removing a replacement registered during leader re-entry.
 func (r *NsDebounceRegistry) UnregisterIfCurrent(ns, midName string, want *Debouncer) bool {
-	key := registryKey(ns, midName)
+	return want != nil && r.unregister(registryKey(ns, midName), want)
+}
 
+func (r *NsDebounceRegistry) unregister(key string, want *Debouncer) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
-	current, ok := r.debouncers[key]
-	if !ok || current != want {
+	current := r.debouncers[key]
+	if current == nil || (want != nil && current != want) {
 		return false
 	}
 	current.Stop()
@@ -307,17 +238,13 @@ func (r *NsDebounceRegistry) NotifyNamespace(ns string) {
 // NotifyMiddleware notifies the Debouncer registered for a single Middleware.
 // It returns false when no Debouncer is registered for the target.
 func (r *NsDebounceRegistry) NotifyMiddleware(ns, midName string) bool {
-	key := registryKey(ns, midName)
-
 	r.mu.RLock()
-	d, ok := r.debouncers[key]
-	if !ok {
-		r.mu.RUnlock()
-		return false
+	defer r.mu.RUnlock()
+	d := r.debouncers[registryKey(ns, midName)]
+	if d != nil {
+		d.Notify()
 	}
-	d.Notify()
-	r.mu.RUnlock()
-	return true
+	return d != nil
 }
 
 // StopAll stops every registered Debouncer and clears the registry.
@@ -330,7 +257,6 @@ func (r *NsDebounceRegistry) StopAll() {
 		d.Stop()
 		delete(r.debouncers, key)
 		ctrl.Log.WithName("synchronizer").V(1).Info("debouncer stopped", "key", key)
-		// Stopped Debouncer for %s
 	}
 }
 
@@ -349,11 +275,6 @@ func RegisterDebouncer(ns, midName string, triggerFn func()) *Debouncer {
 	return globalDebounceRegistry.Register(ns, midName, triggerFn)
 }
 
-// UnregisterDebouncer removes the Debouncer for the given ns/midName from the global registry.
-func UnregisterDebouncer(ns, midName string) {
-	globalDebounceRegistry.Unregister(ns, midName)
-}
-
 // UnregisterDebouncerIfCurrent removes only the Debouncer owned by the caller.
 func UnregisterDebouncerIfCurrent(ns, midName string, want *Debouncer) bool {
 	return globalDebounceRegistry.UnregisterIfCurrent(ns, midName, want)
@@ -368,9 +289,4 @@ func NotifyNamespace(ns string) {
 // It returns false when no Debouncer is registered for the target.
 func NotifyMiddleware(ns, midName string) bool {
 	return globalDebounceRegistry.NotifyMiddleware(ns, midName)
-}
-
-// StopAllDebouncers stops every Debouncer in the global registry.
-func StopAllDebouncers() {
-	globalDebounceRegistry.StopAll()
 }

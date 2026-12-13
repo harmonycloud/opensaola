@@ -679,3 +679,23 @@ func TestCaptureContainerPullPolicyForDeclaredImage(t *testing.T) {
 		})
 	}
 }
+
+func TestIntentProtectionSeparatesAncestorsAndDescendants(t *testing.T) {
+	parent := fieldpath.MakePathOrDie("spec", "data")
+	owned := fieldpath.MakePathOrDie("spec", "data", "owned")
+	sibling := fieldpath.MakePathOrDie("spec", "data", "sibling")
+	protected := fieldpath.NewSet(owned)
+	if !intentPathsOverlap(protected, parent) || !intentContainsPath(protected, parent) || declaredProtectedAncestor(protected, parent) {
+		t.Fatal("a protected child must not grant protection to the whole map")
+	}
+	if intentPathsOverlap(protected, sibling) {
+		t.Fatal("a protected child must not protect a sibling")
+	}
+	protected.Insert(parent)
+	if !declaredProtectedAncestor(protected, sibling) || intentContainsPath(protected, sibling) {
+		t.Fatal("parent protection does not imply the sibling was declared")
+	}
+	if !declaredProtectedAncestor(protected, owned) || !intentContainsPath(protected, owned) {
+		t.Fatal("exact membership must match both directions")
+	}
+}

@@ -363,37 +363,29 @@ func (g *intentSchemaGroup) resolve(ctx context.Context, r *LiveIntentSchemaReso
 		return nil, "", fmt.Errorf("read intent schema for %s: %w", gvk, err)
 	}
 	if statusCode == http.StatusNotModified && current != nil {
-		if respETag != "" && respETag != current.etag {
-			updated := &intentSchemaCacheEntry{
-				version:   current.version,
-				etag:      respETag,
-				converter: current.converter,
-				topology:  current.topology,
-				roots:     current.roots,
-				models:    make(map[schema.GroupVersionKind]*resolvedIntentModel),
-			}
-			g.entry.Store(updated)
-			return updated.lookup(gvk)
-		}
-		return current.lookup(gvk)
-	}
-	if version == "" {
-		version = fmt.Sprintf("sha256:%x", sha256.Sum256(raw))
-		if current != nil && current.version == version {
-			if respETag != current.etag {
-				updated := &intentSchemaCacheEntry{
-					version:   current.version,
-					etag:      respETag,
-					converter: current.converter,
-					topology:  current.topology,
-					roots:     current.roots,
-					models:    make(map[schema.GroupVersionKind]*resolvedIntentModel),
-				}
-				g.entry.Store(updated)
-				return updated.lookup(gvk)
-			}
+		// A 304 without a replacement ETag keeps the previous validator.
+		if respETag == "" {
 			return current.lookup(gvk)
 		}
+		version = current.version
+	} else if version == "" {
+		version = topologyDigest(raw)
+	}
+	if current != nil && current.version == version {
+		if current.etag == respETag {
+			return current.lookup(gvk)
+		}
+		// Immutable schema data can be shared, but the model cache has its own lock.
+		updated := &intentSchemaCacheEntry{
+			version:   current.version,
+			etag:      respETag,
+			converter: current.converter,
+			topology:  current.topology,
+			roots:     current.roots,
+			models:    make(map[schema.GroupVersionKind]*resolvedIntentModel),
+		}
+		g.entry.Store(updated)
+		return updated.lookup(gvk)
 	}
 	entry, err := parseIntentSchema(raw, version, v2)
 	if err != nil {
@@ -547,42 +539,39 @@ func topologyDigest(raw []byte) string {
 
 func intentMergeTopology(topology *smdschema.Schema, root string) ([]byte, error) {
 	closure := make(map[string]smdschema.TypeDef)
-	var visitNamed func(string) error
-	var visitAtom func(smdschema.Atom) error
-	visitRef := func(ref smdschema.TypeRef) error {
+	// Record a named definition before descending so recursive schemas
+	// terminate. Inline references are already represented in their parent.
+	var visit func(smdschema.TypeRef) error
+	visit = func(ref smdschema.TypeRef) error {
+		atom := ref.Inlined
 		if ref.NamedType != nil {
-			return visitNamed(*ref.NamedType)
+			name := *ref.NamedType
+			if _, seen := closure[name]; seen {
+				return nil
+			}
+			def, ok := topology.FindNamedType(name)
+			if !ok {
+				return fmt.Errorf("intent merge topology references missing type %s", name)
+			}
+			closure[name] = def
+			atom = def.Atom
 		}
-		return visitAtom(ref.Inlined)
-	}
-	visitAtom = func(atom smdschema.Atom) error {
 		if atom.Map != nil {
 			for _, field := range atom.Map.Fields {
-				if err := visitRef(field.Type); err != nil {
+				if err := visit(field.Type); err != nil {
 					return err
 				}
 			}
-			if err := visitRef(atom.Map.ElementType); err != nil {
+			if err := visit(atom.Map.ElementType); err != nil {
 				return err
 			}
 		}
 		if atom.List != nil {
-			return visitRef(atom.List.ElementType)
+			return visit(atom.List.ElementType)
 		}
 		return nil
 	}
-	visitNamed = func(name string) error {
-		if _, ok := closure[name]; ok {
-			return nil
-		}
-		definition, ok := topology.FindNamedType(name)
-		if !ok {
-			return fmt.Errorf("intent merge topology references missing type %s", name)
-		}
-		closure[name] = definition
-		return visitAtom(definition.Atom)
-	}
-	if err := visitNamed(root); err != nil {
+	if err := visit(smdschema.TypeRef{NamedType: &root}); err != nil {
 		return nil, err
 	}
 	// SMD's model has YAML inline tags and anonymous Map/List members whose

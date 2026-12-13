@@ -25,6 +25,7 @@ import (
 	"github.com/harmonycloud/opensaola/internal/k8s/kubeclient"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
@@ -55,37 +56,25 @@ func GetClientFor(apiVersion, kind string) (dynamic.NamespaceableResourceInterfa
 
 func newLookupFunction(ctx context.Context) lookupFunc {
 	return func(apiversion string, kind string, namespace string, name string) (map[string]interface{}, error) {
-		var client dynamic.ResourceInterface
 		c, namespaced, err := GetClientFor(apiversion, kind)
 		if err != nil {
 			return map[string]interface{}{}, err
 		}
+		var resource dynamic.ResourceInterface = c
 		if namespaced && namespace != "" {
-			client = c.Namespace(namespace)
-		} else {
-			client = c
+			resource = c.Namespace(namespace)
 		}
+		var obj runtime.Unstructured
 		if name != "" {
-			// this will return a single object
-			obj, err := client.Get(ctx, name, metav1.GetOptions{})
-			if err != nil {
-				if apierrors.IsNotFound(err) {
-					// Just return an empty interface when the object was not found.
-					// That way, users can use `if not (lookup ...)` in their templates.
-					return map[string]interface{}{}, nil
-				}
-				return map[string]interface{}{}, err
-			}
-			return obj.UnstructuredContent(), nil
+			obj, err = resource.Get(ctx, name, metav1.GetOptions{})
+		} else {
+			obj, err = resource.List(ctx, metav1.ListOptions{})
 		}
-		// this will return a list
-		obj, err := client.List(ctx, metav1.ListOptions{})
+		// Templates use "if not (lookup ...)" for both missing objects and lists.
+		if apierrors.IsNotFound(err) {
+			return map[string]interface{}{}, nil
+		}
 		if err != nil {
-			if apierrors.IsNotFound(err) {
-				// Just return an empty interface when the object was not found.
-				// That way, users can use `if not (lookup ...)` in their templates.
-				return map[string]interface{}{}, nil
-			}
 			return map[string]interface{}{}, err
 		}
 		return obj.UnstructuredContent(), nil

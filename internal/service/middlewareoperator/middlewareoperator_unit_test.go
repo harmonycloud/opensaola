@@ -921,3 +921,66 @@ func TestHandleRBACAndDeployment(t *testing.T) {
 		}
 	})
 }
+
+func TestReplacePackagePatchFailurePreservesRequest(t *testing.T) {
+	setupIsolatedOperatorPackageGlobals(t, "data")
+	const pkgName = "operator-patch-failure"
+	t.Cleanup(func() { packages.InvalidatePackageCache(pkgName); k8s.MiddlewareOperatorCache.Delete("ns/failure") })
+	archive := buildCompressedPackageData(t, pkgName, map[string]string{
+		"metadata.yaml":           "name: redis\nversion: 2.0.0\n",
+		"baselines/operator.yaml": "apiVersion: middleware.cn/v1\nkind: MiddlewareOperatorBaseline\nmetadata:\n  name: next\n",
+	})
+	labels := map[string]string{v1.LabelProject: consts.ProjectOpenSaola, v1.LabelComponent: "redis", v1.LabelPackageVersion: "2.0.0", v1.LabelEnabled: "true"}
+	mp := &v1.MiddlewarePackage{ObjectMeta: metav1.ObjectMeta{Name: pkgName, Labels: labels}}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: pkgName, Namespace: "data", Labels: labels}, Data: map[string][]byte{packages.Release: archive}}
+	mo := &v1.MiddlewareOperator{
+		ObjectMeta: metav1.ObjectMeta{Name: "failure", Namespace: "ns",
+			Labels:      map[string]string{v1.LabelComponent: "redis", v1.LabelPackageName: "previous"},
+			Annotations: map[string]string{v1.LabelUpdate: "2.0.0", v1.LabelBaseline: "next"}},
+		Spec:   v1.MiddlewareOperatorSpec{Baseline: "original"},
+		Status: v1.MiddlewareOperatorStatus{Conditions: []metav1.Condition{{Type: v1.CondTypeChecked, Status: metav1.ConditionTrue}}},
+	}
+	denied := errors.New("upgrade patch rejected")
+	cli := fake.NewClientBuilder().WithScheme(newOperatorTestScheme(t)).WithObjects(mp, secret, mo.DeepCopy()).WithStatusSubresource(mo).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(_ context.Context, _ client.WithWatch, _ client.Object, _ client.Patch, _ ...client.PatchOption) error {
+				return denied
+			},
+		}).Build()
+	if err := ReplacePackage(t.Context(), cli, mo); !errors.Is(err, denied) {
+		t.Fatalf("upgrade error = %v", err)
+	}
+	live := new(v1.MiddlewareOperator)
+	if err := cli.Get(t.Context(), client.ObjectKeyFromObject(mo), live); err != nil {
+		t.Fatal(err)
+	}
+	for _, obj := range []*v1.MiddlewareOperator{mo, live} {
+		if obj.Spec.Baseline != "original" || obj.Labels[v1.LabelPackageName] != "previous" || obj.Labels[v1.LabelPackageVersion] != "" ||
+			obj.Annotations[v1.LabelUpdate] != "2.0.0" || obj.Annotations[v1.LabelBaseline] != "next" || obj.Annotations[v1.AnnotationPendingUpgrade] != "" {
+			t.Fatalf("failed switch changed selection or request: %v %v %q", obj.Labels, obj.Annotations, obj.Spec.Baseline)
+		}
+	}
+}
+
+func TestRenderOperatorBaselinePreActions(t *testing.T) {
+	middlewareoperatorbaseline.OperatorBaselineCache.Clear()
+	t.Cleanup(middlewareoperatorbaseline.OperatorBaselineCache.Clear)
+	labels := map[string]string{v1.LabelPackageName: "preactions"}
+	base := &v1.MiddlewareOperatorBaseline{ObjectMeta: metav1.ObjectMeta{Name: "base", Labels: labels}}
+	base.Spec.PreActions = []v1.PreAction{
+		{Name: "prepare", Fixed: true},
+		{Name: "configure", Parameters: runtime.RawExtension{Raw: []byte(`{"name":"{{ .Globe.Name }}"}`)}},
+	}
+	mo := &v1.MiddlewareOperator{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "test", Labels: labels}}
+	mo.Spec.Baseline = base.Name
+	mo.Spec.PreActions = []v1.PreAction{{Name: "extra"}, {Name: "configure", Exposed: true, Parameters: runtime.RawExtension{Raw: []byte(`{}`)}}}
+	cli := fake.NewClientBuilder().WithScheme(newOperatorTestScheme(t)).WithObjects(base).Build()
+	if err := renderOperatorWithBaseline(t.Context(), cli, mo); err != nil {
+		t.Fatal(err)
+	}
+	got := mo.Spec.PreActions
+	if len(got) != 3 || got[0].Name != "prepare" || !got[0].Fixed || got[1].Name != "configure" ||
+		!got[1].Exposed || string(got[1].Parameters.Raw) != `{"name":"demo"}` || got[2].Name != "extra" {
+		t.Fatalf("expected merged baseline followed by the operator's extra action, got %+v", got)
+	}
+}

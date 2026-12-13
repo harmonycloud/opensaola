@@ -22,6 +22,7 @@ import (
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/cache"
+	"github.com/harmonycloud/opensaola/pkg/tools"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -95,4 +96,16 @@ func FindByName[T any, PT packageResource[T]](ctx context.Context, cli client.Cl
 		}
 	}
 	return nil, nil
+}
+
+// MergeBaselineMetadata inherits baseline labels and annotations, retaining
+// explicit owner values. Return the field name for deletion diagnostics.
+func MergeBaselineMetadata(base, owner *metav1.ObjectMeta) (string, error) {
+	if err := tools.StructMerge(&base.Labels, &owner.Labels, tools.StructMergeMapType); err != nil {
+		return "labels", err
+	}
+	if err := tools.StructMerge(&base.Annotations, &owner.Annotations, tools.StructMergeMapType); err != nil {
+		return "annotations", err
+	}
+	return "", nil
 }

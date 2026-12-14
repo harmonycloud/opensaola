@@ -100,23 +100,6 @@ func targetUpgradeBaseline(m *v1.MiddlewareOperator) string {
 	return cmp.Or(m.Annotations[v1.LabelBaseline], m.Spec.Baseline)
 }
 
-func clearUpgradeAnnotation(ctx context.Context, cli client.Client, live, current *v1.MiddlewareOperator) {
-	clearRequest := func(target *v1.MiddlewareOperator) {
-		delete(target.Annotations, v1.LabelUpdate)
-		delete(target.Annotations, v1.LabelBaseline)
-		delete(target.Annotations, v1.AnnotationPendingUpgrade)
-	}
-	if live != nil && live.Annotations != nil {
-		if err := patchUpgradeOwner(ctx, cli, live, clearRequest); err != nil {
-			log.FromContext(ctx).Info("failed to clear upgrade annotation on MiddlewareOperator", "warning", true, "namespace", live.Namespace, "name", live.Name, "err", err)
-		}
-	}
-	if current != nil {
-		clearRequest(current)
-	}
-
-}
-
 func packageUnavailableMessage(targetVersion, reason string) string {
 	return fmt.Sprintf("waiting for upgrade target package to be ready: version=%s, reason=%s", targetVersion, reason)
 }
@@ -126,12 +109,12 @@ func markPackageUnavailable(ctx context.Context, conditionUpdating *status.Condi
 		return consts.ErrPackageNotReady
 	}
 	message := packageUnavailableMessage(targetVersion, reason)
-	if conditionUpdating.Status != metav1.ConditionUnknown || !strings.Contains(conditionUpdating.Message, fmt.Sprintf("version=%s", targetVersion)) {
+	if conditionUpdating.Status != metav1.ConditionUnknown || !strings.Contains(conditionUpdating.Message, fmt.Sprintf("version=%s,", targetVersion)) {
 		conditionUpdating.Status = metav1.ConditionUnknown
 		conditionUpdating.LastTransitionTime = metav1.Now()
 	}
 	conditionUpdating.ObservedGeneration = og
-	conditionUpdating.Reason = v1.CondReasonIniting
+	conditionUpdating.Reason = "PackageNotReady"
 	conditionUpdating.Message = message
 	if time.Since(conditionUpdating.LastTransitionTime.Time) < defaultUpgradePackageUnavailableTimeout {
 		log.FromContext(ctx).Info("upgrade target package temporarily unavailable", "warning", true, "message", message)
@@ -157,35 +140,44 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.MiddlewareOper
 	}
 	conditionChecked := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeChecked)
 	conditionUpdating := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeUpdating)
+	targetVersion := m.Annotations[v1.LabelUpdate]
+	// Preserve the waiting window across reconciles, including older controllers' messages.
+	if conditionUpdating.Status != metav1.ConditionUnknown || !strings.Contains(conditionUpdating.Message, fmt.Sprintf("version=%s,", targetVersion)) {
+		status.BeginUpgrade(m, &m.Status.Conditions, m.Status.State)
+	}
 	m.Status.State = v1.StateUpdating
 	if err := k8s.UpdateMiddlewareOperatorStatus(ctx, cli, m); err != nil {
 		return err
 	}
 	defer func() {
-		if retErr != nil && !errors.Is(retErr, consts.ErrPackageNotReady) {
+		switch {
+		case errors.Is(retErr, consts.ErrPackageNotReady):
+			status.SetUpdating(m, &m.Status.Conditions, "PackageNotReady", conditionUpdating.Message)
+		case retErr != nil:
 			log.FromContext(ctx).Error(retErr, "failed to upgrade MiddlewareOperator")
-			conditionUpdating.Failed(ctx, retErr.Error(), m.Generation)
-		} else if retErr == nil {
-			log.FromContext(ctx).Info("MiddlewareOperator upgrade succeeded")
-			conditionUpdating.Success(ctx, m.Generation)
+			status.FailUpgrade(m, &m.Status.Conditions, retErr)
 		}
 		if updateErr := k8s.UpdateMiddlewareOperatorStatus(ctx, cli, m); updateErr != nil {
 			log.FromContext(ctx).Error(updateErr, "failed to update MiddlewareOperator status during upgrade")
-			retErr = cmp.Or(retErr, updateErr)
+			retErr = updateErr
+			return
+		}
+		if errors.Is(retErr, consts.ErrPackageInstallFailed) || errors.Is(retErr, consts.ErrPackageUnavailableExceeded) {
+			if err := patchUpgradeOwner(ctx, cli, m, func(live *v1.MiddlewareOperator) {
+				live.Annotations = annotationsWithoutUpgradeRequest(live.Annotations)
+				delete(live.Annotations, v1.AnnotationPendingUpgrade)
+			}); err != nil {
+				retErr = err
+			}
 		}
 	}()
 
 	log.FromContext(ctx).Info("upgrading MiddlewareOperator", "name", m.Name, "namespace", m.Namespace)
 	if conditionChecked.Status != metav1.ConditionTrue {
-		return nil
+		return fmt.Errorf("operator validation failed: %s", conditionChecked.Message)
 	}
-	targetVersion := m.Annotations[v1.LabelUpdate]
 	unavailable := func(reason string) error {
-		err := markPackageUnavailable(ctx, conditionUpdating, targetVersion, reason, m.Generation)
-		if errors.Is(err, consts.ErrPackageUnavailableExceeded) {
-			clearUpgradeAnnotation(ctx, cli, mo, m)
-		}
-		return err
+		return markPackageUnavailable(ctx, conditionUpdating, targetVersion, reason, m.Generation)
 	}
 
 	mp, err := packages.ListCompatibleMiddlewarePackages(ctx, cli, client.MatchingLabels{
@@ -206,7 +198,6 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.MiddlewareOper
 	}
 	if !enabled {
 		if installErr != "" {
-			clearUpgradeAnnotation(ctx, cli, mo, m)
 			return fmt.Errorf("%w: %s", consts.ErrPackageInstallFailed, installErr)
 		}
 		return unavailable(fmt.Sprintf("target package not ready: enabled=%t", enabled))
@@ -240,10 +231,14 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.MiddlewareOper
 	maps.Copy(nextLabels, m.Labels)
 	nextLabels[v1.LabelPackageVersion] = targetVersion
 	nextLabels[v1.LabelPackageName] = packageName
-	publication := upgradePublication{Target: upgradeTarget{Package: packageName, Version: targetVersion, Baseline: targetBaseline}}
+	publication := status.UpgradePublication{
+		SourceVersion: m.Labels[v1.LabelPackageVersion],
+		Target:        status.UpgradeTarget{Package: packageName, Version: targetVersion, Baseline: targetBaseline},
+	}
 	if err := startUpgradePublication(ctx, cli, m, nextSpec, nextLabels, publication); err != nil {
 		return err
 	}
+	status.SetUpdating(m, &m.Status.Conditions, "PublishingResources", "publishing resources")
 	if _, refreshErr := k8s.GetMiddlewareOperator(ctx, cli, m.Name, m.Namespace); refreshErr != nil {
 		log.FromContext(ctx).Info("failed to refresh MiddlewareOperator cache", "warning", true, "namespace", m.Namespace, "name", m.Name, "err", refreshErr)
 	}

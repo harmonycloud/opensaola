@@ -27,7 +27,7 @@ Use the mounted `data_namespace` for `<data-namespace>` below. When Helm's `conf
   - [Middleware stuck in "Unavailable" state](#middleware-stuck-in-unavailable-state)
   - ["no matching MiddlewareOperator found"](#no-matching-middlewareoperator-found)
   - ["package not ready" / "package install failed"](#package-not-ready--package-install-failed)
-  - [Middleware stuck in "Updating" state](#middleware-stuck-in-updating-state)
+  - [Troubleshoot MID and MO upgrades](#troubleshoot-mid-and-mo-upgrades)
   - [Finalizer preventing deletion](#finalizer-preventing-deletion)
   - [Pod stuck in CrashLoopBackOff](#pod-stuck-in-crashloopbackoff)
   - [CustomResource automatically recreated after deletion](#customresource-automatically-recreated-after-deletion)
@@ -125,20 +125,33 @@ kubectl get mb,mob,mcf,mab -l middleware.cn/packagename=<package-name>
 
 ---
 
-### Middleware stuck in "Updating" state
+### Troubleshoot MID and MO upgrades
+
+These commands read status only. Set `ns` and `name` for your instance. Use `kind=mo` and the Operator instance name to check an MO.
 
 ```bash
-kubectl get mid <name> -n <namespace> -o json | jq '{
-  component:.metadata.labels["middleware.cn/component"],package:.metadata.labels["middleware.cn/packagename"],
-  version:.metadata.labels["middleware.cn/packageversion"],target:.metadata.annotations["middleware.cn/update"],
-  baseline:.spec.baseline,targetBaseline:.metadata.annotations["middleware.cn/baseline"],
-  updating:[.status.conditions[]? | select(.type=="Updating")]}'
-kubectl get mp -l 'middleware.cn/component=<component>,middleware.cn/packageversion=<target-version>'
+kind=mid
+ns=my-ns
+name=my-redis
+kubectl get "$kind" "$name" -n "$ns" -o json | jq '{
+  uid: .metadata.uid, state: .status.state,
+  generation: .metadata.generation, observed: .status.observedGeneration,
+  component: .metadata.labels["middleware.cn/component"],
+  version: .metadata.labels["middleware.cn/packageversion"], baseline: .spec.baseline,
+  requested: .metadata.annotations["middleware.cn/update"],
+  requestedBaseline: .metadata.annotations["middleware.cn/baseline"],
+  publishing: (.metadata.annotations["middleware.cn/pending-upgrade"] != null),
+  updating: [.status.conditions[]? | select(.type == "Updating")]}'
 ```
 
-While the target package is not enabled, the MID keeps its current version and upgrade request. The `Updating` condition is `Unknown` with reason `PackageNotReady`. Check for exactly one matching component/version, inspect the target Secret for installation errors and verify the baseline in that package. `Updating=True` records a successful package switch. Confirm the instance's actual package labels, baseline, workload rollout and application response.
+| Observation | Next step |
+|---|---|
+| `requested` still has a value | The request is outstanding. For `PackageNotReady`, check for exactly one matching component and version, an enabled target Secret and the requested baseline. MO has its own 50-second window for target package unavailability. |
+| Request cleared, `publishing=false`, old version still `Available` | If `UpdatingFailed` refers to your target, the upgrade failed. Read `middleware.cn/installError` on the target package Secret. Correct the installation problem and confirm activation before resubmitting. |
+| `publishing=true` and the version changed | Publication is pending. A current-generation `Updating=False` reports a failed attempt. Inspect `message` and the failing step's condition. Fix the cause and let the controller resume. Keep the `pending-upgrade` annotation intact. |
+| `UpdatingSuccess` but the application is unavailable | Match the result to your target. Check the MO's `ready`, `runtime` and primary Deployment, or the MID's `customResources.phase`, pods, ready endpoints and application reads. |
 
-Before cancelling an outstanding request, record both packages, the applied spec and current conditions. Removing the upgrade annotations cannot undo a completed switch or revert fields that were already written.
+Parameter edits can leave an earlier result visible. Older controllers may omit the condition. Clearing annotations cannot undo writes. See [Upgrade results](upgrade-guide.md#upgrade-results).
 
 ---
 
@@ -301,7 +314,7 @@ kubectl get mid <name> -n <namespace> -o json | jq '.status.conditions[]? | sele
 | `ApplyRBAC` / `ApplyOperator` | Application of MO permissions and primary Deployment. |
 | `ApplyCluster` | Publication, update or recovery of the MID primary resource. |
 | `STEP-<step-name>` / `ExecuteAction` | Standalone Action step receipts. Check the `ExecuteAction` reason when the execution outcome is uncertain. |
-| `Updating` | Package upgrade progress. Compare the requested and actual package versions. |
+| `Updating` | Latest package upgrade progress or outcome for MID or MO. Use the version, request and publication markers to distinguish a rejection from a retry. |
 | `ReconcilePaused` / `ReconcileAdoption` | Suspension of writes and the outcome of adopting MID primary-CR changes. Verify the snapshot Secret for a MID. |
 
 ### Condition status values

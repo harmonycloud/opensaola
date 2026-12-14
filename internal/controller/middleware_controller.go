@@ -48,21 +48,12 @@ type MiddlewareReconciler Dependencies
 
 func currentFalseCondition(conditions []metav1.Condition, generation int64) (metav1.Condition, bool) {
 	for _, condition := range conditions {
-		if condition.Status == metav1.ConditionFalse && condition.ObservedGeneration >= generation {
+		// Updating records the last upgrade, even when the current installation is healthy.
+		if condition.Type != v1.CondTypeUpdating && condition.Status == metav1.ConditionFalse && condition.ObservedGeneration >= generation {
 			return condition, true
 		}
 	}
 	return metav1.Condition{}, false
-}
-
-// Keep an upgrade failure visible until all other conditions have recovered.
-func clearCompletedUpgradeCondition(conditions *[]metav1.Condition) {
-	for _, c := range *conditions {
-		if c.Type != v1.CondTypeUpdating && c.Status != metav1.ConditionTrue {
-			return
-		}
-	}
-	removeCondition(conditions, v1.CondTypeUpdating)
 }
 
 // publicationState keeps a pending upgrade visible until selection and publication finish.
@@ -70,12 +61,11 @@ func publicationState(owner client.Object, conditions *[]metav1.Condition, recon
 	annotations := owner.GetAnnotations()
 	_, requested := annotations[v1.LabelUpdate]
 	upgrading := requested || annotations[v1.AnnotationPendingUpgrade] != ""
-	if !upgrading {
-		clearCompletedUpgradeCondition(conditions)
-	}
-	// Only a Middleware upgrade prioritizes the failing stage of this attempt
-	// over an earlier failure condition in the same generation.
-	if _, mid := owner.(*v1.Middleware); mid && upgrading && reconcileErr != nil {
+	if upgrading && reconcileErr != nil {
+		if errors.Is(reconcileErr, consts.ErrPackageNotReady) {
+			return v1.StateUpdating, ""
+		}
+		status.FailUpgrade(owner, conditions, reconcileErr)
 		return v1.StateUnavailable, reconcileErr.Error()
 	}
 	if condition, ok := currentFalseCondition(*conditions, owner.GetGeneration()); ok {

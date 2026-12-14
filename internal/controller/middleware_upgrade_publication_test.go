@@ -94,6 +94,71 @@ func assertUpgradedPrimary(t *testing.T, f *rebuildFixture, calls string) {
 	}
 }
 
+func checkUpdating(t *testing.T, conditions []metav1.Condition, generation int64, want metav1.ConditionStatus, reason string, parts ...string) metav1.Condition {
+	t.Helper()
+	c := meta.FindStatusCondition(conditions, v1.CondTypeUpdating)
+	if c == nil || c.Status != want || c.Reason != reason || c.ObservedGeneration != generation || c.LastTransitionTime.IsZero() {
+		t.Fatalf("want Updating=%s (%s), generation %d, got %+v", want, reason, generation, c)
+	}
+	for _, part := range parts {
+		if !strings.Contains(c.Message, part) {
+			t.Fatalf("Updating message %q missing %q", c.Message, part)
+		}
+	}
+	return *c
+}
+
+func TestMiddlewareRejectedUpgradeRemainsVisibleOnHealthySource(t *testing.T) {
+	f := newRebuildFixture(t)
+	if meta.FindStatusCondition(f.current(t).Status.Conditions, v1.CondTypeUpdating) != nil {
+		t.Fatal("unexpected upgrade before request")
+	}
+	mid := f.current(t)
+	mid.Labels[v1.LabelComponent] = "Redis"
+	mid.Labels[v1.LabelPackageVersion] = "1"
+	mid.Annotations = map[string]string{v1.LabelUpdate: "2"}
+	if err := f.cli.Update(f.ctx, mid); err != nil {
+		t.Fatal(err)
+	}
+	secret := lookupPackageSecret(t, "rejected-target")
+	secret.Labels = map[string]string{v1.LabelEnabled: "false"}
+	secret.Annotations = map[string]string{v1.AnnotationInstallError: "invalid package definition"}
+	mp := &v1.MiddlewarePackage{ObjectMeta: metav1.ObjectMeta{Name: secret.Name, Labels: map[string]string{
+		v1.LabelProject: consts.ProjectOpenSaola, v1.LabelComponent: "Redis", v1.LabelPackageVersion: "2"}}}
+	if err := f.cli.Create(f.ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.cli.Create(f.ctx, mp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	mid = f.current(t)
+	if mid.Status.State != v1.StateAvailable || mid.Labels[v1.LabelPackageVersion] != "1" || mid.Annotations[v1.LabelUpdate] != "" {
+		t.Fatalf("expected healthy source and consumed request: %+v", mid)
+	}
+	failed := checkUpdating(t, mid.Status.Conditions, mid.Generation, metav1.ConditionFalse, v1.CondReasonUpdatingFailed, "from 1 to 2", "invalid package definition")
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	mid = f.current(t)
+	if c := meta.FindStatusCondition(mid.Status.Conditions, v1.CondTypeUpdating); mid.Status.State != v1.StateAvailable || c == nil || *c != failed {
+		t.Fatalf("ordinary reconcile changed upgrade failure or health: %+v", mid.Status)
+	}
+
+	// A metadata-only retry selects a different target without changing generation.
+	mid.Annotations = map[string]string{v1.LabelUpdate: "3"}
+	if err := f.cli.Update(f.ctx, mid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.reconcile(t); err == nil {
+		t.Fatal("expected missing version")
+	}
+	mid = f.current(t)
+	checkUpdating(t, mid.Status.Conditions, mid.Generation, metav1.ConditionFalse, v1.CondReasonUpdatingFailed, "from 1 to 3", "expected 1 package")
+}
+
 func TestSameBaselineUpgradeResumesPrimaryAfterRestart(t *testing.T) {
 	f := newRebuildFixture(t)
 	calls := requestSameBaselineUpgrade(t, f)
@@ -102,6 +167,7 @@ func TestSameBaselineUpgradeResumesPrimaryAfterRestart(t *testing.T) {
 		t.Fatalf("first reconcile: %v", err)
 	}
 	mid := f.current(t)
+	checkUpdating(t, mid.Status.Conditions, mid.Generation, metav1.ConditionFalse, v1.CondReasonUpdatingFailed, "from 1 to 2", "injected primary write failure")
 	apply := meta.FindStatusCondition(mid.Status.Conditions, v1.CondTypeApplyCluster)
 	if mid.Status.State != v1.StateUnavailable || mid.Generation != 7 || mid.Generation != mid.Status.ObservedGeneration ||
 		mid.Labels[v1.LabelPackageVersion] != "2" || mid.Annotations[v1.AnnotationPendingUpgrade] == "" ||
@@ -129,6 +195,7 @@ func TestSameBaselineUpgradeResumesPrimaryAfterRestart(t *testing.T) {
 	if strings.Contains(string(mid.Spec.Parameters.Raw), "actionValue") {
 		t.Fatal("rendered parameters leaked into MID spec")
 	}
+	success := checkUpdating(t, mid.Status.Conditions, mid.Generation, metav1.ConditionTrue, v1.CondReasonUpdatingSuccess, "from 1 to 2")
 	stable := f.patches
 	for i := 0; i < 2; i++ {
 		result, err := f.reconcile(t)
@@ -137,6 +204,25 @@ func TestSameBaselineUpgradeResumesPrimaryAfterRestart(t *testing.T) {
 		}
 	}
 	assertUpgradedPrimary(t, f, calls)
+	mid = f.current(t)
+	if c := meta.FindStatusCondition(mid.Status.Conditions, v1.CondTypeUpdating); c == nil || *c != success {
+		t.Fatalf("lost successful upgrade during steady reconcile: %+v", c)
+	}
+	// A later same-generation primary failure must not look like an interrupted legacy switch.
+	meta.SetStatusCondition(&mid.Status.Conditions, metav1.Condition{
+		Type: v1.CondTypeApplyCluster, Status: metav1.ConditionFalse, Reason: v1.CondReasonApplyClusterFailed,
+		Message: "unrelated rebuild failure", ObservedGeneration: mid.Generation,
+	})
+	if err := f.cli.Status().Update(f.ctx, mid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	mid = f.current(t)
+	if c := meta.FindStatusCondition(mid.Status.Conditions, v1.CondTypeUpdating); c == nil || *c != success || mid.Annotations[v1.AnnotationPendingUpgrade] != "" || f.patches != stable {
+		t.Fatalf("historical success triggered another upgrade: %+v", mid.Status)
+	}
 	t.Logf("generation=7/7; primary UID=%s; target edition and original command output applied; command executions=1; steady writes=0", obj.GetUID())
 }
 
@@ -261,6 +347,7 @@ func TestLegacyFailedUpgradeResumesWithoutReexecutingCommand(t *testing.T) {
 			}
 			_, err := f.reconcile(t)
 			if tc.reason != "" {
+				checkUpdating(t, f.current(t).Status.Conditions, mid.Generation, metav1.ConditionFalse, v1.CondReasonUpdatingFailed, tc.reason)
 				if err == nil || !strings.Contains(err.Error(), tc.reason) || !strings.Contains(f.current(t).Status.Reason, tc.reason) {
 					t.Fatalf("expected %q: %v", tc.reason, err)
 				}

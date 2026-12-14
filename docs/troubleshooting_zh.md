@@ -27,7 +27,7 @@ kubectl get cm "$CM" -n "$CTRL_NS" -o json | jq -r '.data["config.yaml"]'
   - [Middleware 卡在 "Unavailable" 状态](#middleware-卡在-unavailable-状态)
   - ["no matching MiddlewareOperator found"](#no-matching-middlewareoperator-found)
   - ["package not ready" / "package install failed"](#package-not-ready--package-install-failed)
-  - [Middleware 卡在 "Updating" 状态](#middleware-卡在-updating-状态)
+  - [MID 和 MO 升级排障](#mid-和-mo-升级排障)
   - [Finalizer 阻止删除](#finalizer-阻止删除)
   - [Pod 卡在 CrashLoopBackOff](#pod-卡在-crashloopbackoff)
   - [CustomResource 删除后自动重建](#customresource-删除后自动重建)
@@ -125,20 +125,33 @@ kubectl get mb,mob,mcf,mab -l middleware.cn/packagename=<package-name>
 
 ---
 
-### Middleware 卡在 "Updating" 状态
+### MID 和 MO 升级排障
+
+以下命令只读取状态。按实际环境设置 `ns` 和 `name`，检查 MO 时将 `kind` 改为 `mo`。
 
 ```bash
-kubectl get mid <name> -n <namespace> -o json | jq '{
-  component:.metadata.labels["middleware.cn/component"],package:.metadata.labels["middleware.cn/packagename"],
-  version:.metadata.labels["middleware.cn/packageversion"],target:.metadata.annotations["middleware.cn/update"],
-  baseline:.spec.baseline,targetBaseline:.metadata.annotations["middleware.cn/baseline"],
-  updating:[.status.conditions[]? | select(.type=="Updating")]}'
-kubectl get mp -l 'middleware.cn/component=<component>,middleware.cn/packageversion=<target-version>'
+kind=mid
+ns=my-ns
+name=my-redis
+kubectl get "$kind" "$name" -n "$ns" -o json | jq '{
+  uid: .metadata.uid, state: .status.state,
+  generation: .metadata.generation, observed: .status.observedGeneration,
+  component: .metadata.labels["middleware.cn/component"],
+  version: .metadata.labels["middleware.cn/packageversion"], baseline: .spec.baseline,
+  requested: .metadata.annotations["middleware.cn/update"],
+  requestedBaseline: .metadata.annotations["middleware.cn/baseline"],
+  publishing: (.metadata.annotations["middleware.cn/pending-upgrade"] != null),
+  updating: [.status.conditions[]? | select(.type == "Updating")]}'
 ```
 
-MID 在目标包尚未启用时会保留当前包版本和升级请求，`Updating` Condition 为 `Unknown`、reason 为 `PackageNotReady`。检查上述组件和版本是否唯一匹配、目标 Secret 的安装错误及目标包中的基线。`Updating=True` 表示包切换成功；继续核对实例的实际包标签、基线、工作负载滚动和业务探测。
+| 现场 | 下一步 |
+|---|---|
+| `requested` 仍有值 | 请求尚未处理完。`PackageNotReady` 时检查目标组件与版本是否唯一匹配、目标 Secret 是否启用、目标基线是否存在。MO 对目标包不可用有独立的 50 秒等待窗口。 |
+| 请求已清除，`publishing=false`，旧版仍为 `Available` | 若 `UpdatingFailed` 指向本次目标，升级失败。查目标包的 `middleware.cn/installError`。修正安装问题，确认目标包已启用后再提交。 |
+| `publishing=true`，版本已变 | 正在发布。当前代 `Updating=False` 表示上次尝试失败，检查 `message` 和对应步骤的条件。修复后等控制器继续，保留 `pending-upgrade` 注解。 |
+| `UpdatingSuccess`，业务仍不可用 | 先核对是否为本次目标，再看 MO 的 `ready`、`runtime` 和主 Deployment，或 MID 的 `customResources.phase`、Pod、就绪端点与业务读回。 |
 
-取消尚未处理的升级请求前，先记录源/目标包、已写入的规格和当前 Conditions。移除升级注解不会回滚已完成的切换或已经落地的字段。
+参数修改后仍可能看到历史结果，旧控制器也可能没有这条条件。只移除注解不会撤销已完成的写入。详见[升级结果](upgrade-guide_zh.md#升级结果)。
 
 ---
 
@@ -301,7 +314,7 @@ kubectl get mid <name> -n <namespace> -o json | jq '.status.conditions[]? | sele
 | `ApplyRBAC` / `ApplyOperator` | MO 的权限对象和主 Deployment 的应用结果。 |
 | `ApplyCluster` | MID 主 CR 的发布、更新或重建结果。 |
 | `STEP-<步骤名>` / `ExecuteAction` | 独立 Action 的步骤回执；执行结果不确定时查 `ExecuteAction` 的 reason。 |
-| `Updating` | 包升级进度，结合目标注解和实际包版本判断。 |
+| `Updating` | MID 或 MO 最近一次包升级的进度或结果。结合版本、请求和发布记录区分失败与重试。 |
 | `ReconcilePaused` / `ReconcileAdoption` | 下层写入暂停，以及 MID 主 CR 变更采纳结果；MID 还须确认快照 Secret。 |
 
 ### Condition 状态值

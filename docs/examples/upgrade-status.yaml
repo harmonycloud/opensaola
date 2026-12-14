@@ -1,0 +1,249 @@
+# Read-only status examples from an isolated cluster. Do not apply.
+# 仅供查看的独立集群状态样例，请勿应用到集群。
+---
+# Middleware lifecycle/db-mysql · 1.15.3-1.0.1 → 1.16.2-1.0.0 · full status
+status:
+  conditions:
+  - lastTransitionTime: '2026-12-14T10:31:38Z'
+    message: Succeeded
+    observedGeneration: 2
+    reason: CheckedSuccess
+    status: 'True'
+    type: Checked
+  - lastTransitionTime: '2026-12-14T10:32:29Z'
+    message: Succeeded
+    observedGeneration: 2
+    reason: TemplateParseWithBaselineSuccess
+    status: 'True'
+    type: TemplateParseWithBaseline
+  - lastTransitionTime: '2026-12-14T10:32:29Z'
+    message: Succeeded
+    observedGeneration: 2
+    reason: BuildExtraResourceSuccess
+    status: 'True'
+    type: BuildExtraResource
+  - lastTransitionTime: '2026-12-14T10:32:29Z'
+    message: Succeeded
+    observedGeneration: 2
+    reason: ApplyClusterSuccess
+    status: 'True'
+    type: ApplyCluster
+  - lastTransitionTime: '2026-12-14T10:32:29Z'
+    message: Successfully upgraded package from 1.15.3-1.0.1 to 1.16.2-1.0.0
+    observedGeneration: 2
+    reason: UpdatingSuccess
+    status: 'True'
+    type: Updating
+  customResources:
+    creationTimestamp: '2026-12-14T10:30:54Z'
+    disaster: {}
+    include:
+      pods:
+      - name: db-mysql-0
+        type: SyncSlave
+      - name: db-mysql-1
+        type: Master
+      pvcs:
+      - name: mysql-data-db-mysql-0
+      - name: mysql-data-db-mysql-1
+      services:
+      - name: db-mysql
+      - name: db-mysql-headless
+      - name: db-mysql-mysqld-exporter
+      - name: db-mysql-readonly
+      statefulsets:
+      - name: db-mysql
+    phase: Running
+    resources: {}
+  observedGeneration: 2
+  renderedConfigurationResources:
+  - configurationName: mysql-config
+    configurationUID: dc847a03-3253-4bf5-91f8-9eebc7983bf3
+    controllerReferenceRequired: true
+    disablePolicy: delete
+    kind: ConfigMap
+    name: db-mysql-config
+    namespace: lifecycle
+    namespaced: true
+    ownerUID: 35fe3f1f-0cb0-4c57-85a8-28ab85fa33c3
+    resourceUID: 77f2fadd-ae57-48e4-8133-33333cda6b63
+    version: v1
+  - configurationName: mysql-proxy-cm
+    configurationUID: 18864011-acac-4ec8-b288-49ac0cb5e1c9
+    controllerReferenceRequired: true
+    disablePolicy: delete
+    kind: ConfigMap
+    name: db-mysql-proxy-cm
+    namespace: lifecycle
+    namespaced: true
+    ownerUID: 35fe3f1f-0cb0-4c57-85a8-28ab85fa33c3
+    resourceUID: 32f36caf-69b6-45ab-8122-e704eb6c6bb5
+    version: v1
+  - configurationName: mysql-connection-credential
+    configurationUID: 5f4d7e57-4ee7-4745-a863-bc8efa88ce61
+    controllerReferenceRequired: true
+    disablePolicy: delete
+    kind: Secret
+    name: db-mysql-credential
+    namespace: lifecycle
+    namespaced: true
+    ownerUID: 35fe3f1f-0cb0-4c57-85a8-28ab85fa33c3
+    resourceUID: b09976a7-689c-494a-80c3-1d0d7796a17b
+    version: v1
+  - configurationName: mysql-exporter
+    configurationUID: 0e279061-5db3-4c5c-b3c0-9c7ba7acefcd
+    controllerReferenceRequired: true
+    disablePolicy: delete
+    kind: Service
+    name: db-mysql-mysqld-exporter
+    namespace: lifecycle
+    namespaced: true
+    ownerUID: 35fe3f1f-0cb0-4c57-85a8-28ab85fa33c3
+    resourceUID: b58ca2c3-348e-4f90-a286-bbd45f5a5ed4
+    version: v1
+  renderedConfigurationResourcesGeneration: 2
+  state: Available
+---
+# MiddlewareOperator lifecycle/mysql-operator · 1.15.3-1.0.1 → 1.16.2-1.0.0 · full status
+status:
+  conditions:
+  - lastTransitionTime: '2026-12-14T10:32:25Z'
+    message: Succeeded
+    observedGeneration: 3
+    reason: CheckedSuccess
+    status: 'True'
+    type: Checked
+  - lastTransitionTime: '2026-12-14T10:32:25Z'
+    message: Succeeded
+    observedGeneration: 3
+    reason: BuildExtraResourceSuccess
+    status: 'True'
+    type: BuildExtraResource
+  - lastTransitionTime: '2026-12-14T10:32:25Z'
+    message: Succeeded
+    observedGeneration: 3
+    reason: ApplyRBACSuccess
+    status: 'True'
+    type: ApplyRBAC
+  - lastTransitionTime: '2026-12-14T10:32:25Z'
+    message: Succeeded
+    observedGeneration: 3
+    reason: ApplyOperatorSuccess
+    status: 'True'
+    type: ApplyOperator
+  - lastTransitionTime: '2026-12-14T10:32:25Z'
+    message: Successfully upgraded package from 1.15.3-1.0.1 to 1.16.2-1.0.0
+    observedGeneration: 3
+    reason: UpdatingSuccess
+    status: 'True'
+    type: Updating
+  observedGeneration: 3
+  operatorAvailable: 1/1
+  operators:
+    mysql-operator:
+      availableReplicas: 1
+      conditions:
+      - lastTransitionTime: '2026-12-14T10:30:52Z'
+        lastUpdateTime: '2026-12-14T10:30:52Z'
+        message: Deployment has minimum availability.
+        reason: MinimumReplicasAvailable
+        status: 'True'
+        type: Available
+      - lastTransitionTime: '2026-12-14T10:30:50Z'
+        lastUpdateTime: '2026-12-14T10:32:27Z'
+        message: ReplicaSet "mysql-operator-748bf74d7d" has successfully progressed.
+        reason: NewReplicaSetAvailable
+        status: 'True'
+        type: Progressing
+      observedGeneration: 3
+      readyReplicas: 1
+      replicas: 1
+      updatedReplicas: 1
+  ready: true
+  renderedConfigurationResources:
+  - configurationName: mysql-operator-dashboard
+    configurationUID: 0736e538-7fd4-4c0c-92ec-4aaa9cab9bb8
+    controllerReferenceRequired: true
+    disablePolicy: delete
+    kind: ConfigMap
+    name: mysql-operator-dashboard
+    namespace: lifecycle
+    namespaced: true
+    ownerUID: 60f85590-6dcb-417b-8018-4e0f9981dd0e
+    resourceUID: 20b04d05-fa7e-426b-89bd-4194caded5dd
+    version: v1
+  - configurationName: mysql-operator-configmap
+    configurationUID: c6c584d8-0f97-4b7a-9d1a-d8c882aaaee3
+    controllerReferenceRequired: true
+    disablePolicy: delete
+    kind: ConfigMap
+    name: mysql-operator-mysql-operator-resource
+    namespace: lifecycle
+    namespaced: true
+    ownerUID: 60f85590-6dcb-417b-8018-4e0f9981dd0e
+    resourceUID: af453c3a-28b7-4973-92aa-21dd22a6a2ef
+    version: v1
+  - configurationName: mysql-operator-service
+    configurationUID: 2f02af62-53b3-48ea-a439-ddaab9c27f40
+    controllerReferenceRequired: true
+    disablePolicy: delete
+    kind: Service
+    name: mysql-operator
+    namespace: lifecycle
+    namespaced: true
+    ownerUID: 60f85590-6dcb-417b-8018-4e0f9981dd0e
+    resourceUID: 27b00742-2f63-4de5-b62b-d95ded212a2c
+    version: v1
+  - configurationName: crd-mysqlbackup
+    configurationUID: 2986dc3e-eb79-420d-a831-0db1622d6ec2
+    controllerReferenceRequired: false
+    disablePolicy: orphan
+    group: apiextensions.k8s.io
+    kind: CustomResourceDefinition
+    name: mysqlbackups.mysql.middleware.harmonycloud.cn
+    ownerUID: 60f85590-6dcb-417b-8018-4e0f9981dd0e
+    resourceUID: af378642-a5cb-4dcf-a16f-df632cdc6d2d
+    version: v1
+  - configurationName: crd-mysqlbackupschedules
+    configurationUID: 61ba0d88-dae0-4334-8b5d-7ee1ed053e9a
+    controllerReferenceRequired: false
+    disablePolicy: orphan
+    group: apiextensions.k8s.io
+    kind: CustomResourceDefinition
+    name: mysqlbackupschedules.mysql.middleware.harmonycloud.cn
+    ownerUID: 60f85590-6dcb-417b-8018-4e0f9981dd0e
+    resourceUID: d4e00b9f-6fb6-4936-8ff8-c555803844d0
+    version: v1
+  - configurationName: crd-mysqlcluster
+    configurationUID: 0bf4a4f0-d2cf-4a2f-9119-12e92a819d0c
+    controllerReferenceRequired: false
+    disablePolicy: orphan
+    group: apiextensions.k8s.io
+    kind: CustomResourceDefinition
+    name: mysqlclusters.mysql.middleware.harmonycloud.cn
+    ownerUID: 60f85590-6dcb-417b-8018-4e0f9981dd0e
+    resourceUID: 778b089c-5475-4231-a570-69411cabc1ce
+    version: v1
+  - configurationName: crd-mysqlreplicates
+    configurationUID: 3b361ce1-3ef9-4f31-b966-65790a579a7f
+    controllerReferenceRequired: false
+    disablePolicy: orphan
+    group: apiextensions.k8s.io
+    kind: CustomResourceDefinition
+    name: mysqlreplicates.mysql.middleware.harmonycloud.cn
+    ownerUID: 60f85590-6dcb-417b-8018-4e0f9981dd0e
+    resourceUID: 80f9a3a1-1d8d-4bad-a444-48f1862894f7
+    version: v1
+  - configurationName: crd-mysqlreplicationpolicies
+    configurationUID: 4b733706-81b3-45e9-ac62-655657863d84
+    controllerReferenceRequired: false
+    disablePolicy: orphan
+    group: apiextensions.k8s.io
+    kind: CustomResourceDefinition
+    name: mysqlreplicationpolicies.mysql.middleware.harmonycloud.cn
+    ownerUID: 60f85590-6dcb-417b-8018-4e0f9981dd0e
+    resourceUID: 6516b933-b849-44da-9a43-24ab19c6d3ac
+    version: v1
+  renderedConfigurationResourcesGeneration: 3
+  runtime: Ready
+  state: Available

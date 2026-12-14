@@ -165,6 +165,16 @@ kubectl apply -f my-redis-instance.yaml
 kubectl get mid my-redis -w
 ```
 
+### 怎么看实例升级结果
+
+本分支在 Middleware（MID）和 MiddlewareOperator（MO）的 `status.conditions` 中保留一条 `Updating`。按类型查找，核对 `message` 中的目标包版本。以下示例查看 MID，查看 MO 时将 `mid my-redis` 换成 `mo my-redis-op`。
+
+```bash
+kubectl get mid my-redis -n my-ns -o jsonpath='{range .status.conditions[?(@.type=="Updating")]}{.status}{"  "}{.reason}{"  "}{.message}{"\n"}{end}'
+```
+
+`True` 表示目标资源已发布，`False` 表示本次尝试失败，`Unknown` 表示处理中。没有输出时没有可读的升级记录。**旧版本仍为 `Available` 时，目标版本也可能升级失败。** [升级指南](docs/upgrade-guide_zh.md#升级结果)说明如何区分失败和重试，以及如何验证业务就绪。
+
 ## 配置
 
 OpenSaola 通过 Helm Values 配置，主要参数：

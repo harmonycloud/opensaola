@@ -395,8 +395,8 @@ func TestReplacePackageCharacterization(t *testing.T) {
 			t.Fatalf("expected %s to be removed, got %v", v1.LabelUpdate, got.Annotations)
 		}
 		cond := meta.FindStatusCondition(got.Status.Conditions, v1.CondTypeUpdating)
-		if cond == nil || cond.Status != metav1.ConditionTrue {
-			t.Fatalf("expected Updating=True, got %#v", cond)
+		if cond == nil || cond.Status != metav1.ConditionUnknown || cond.Reason != "PublishingResources" {
+			t.Fatalf("package selection must wait for Deployment publication, got %#v", cond)
 		}
 	})
 

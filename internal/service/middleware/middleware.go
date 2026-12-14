@@ -38,7 +38,6 @@ import (
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/status"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -144,13 +143,7 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.Middleware) (r
 		return errors.New("no upgrade annotation found, skipping")
 	}
 	conditionChecked := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeChecked)
-	conditionUpdating := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeUpdating)
-	if conditionUpdating.Status == metav1.ConditionTrue {
-		meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
-			Type: v1.CondTypeUpdating, Status: metav1.ConditionUnknown, Reason: v1.CondReasonIniting,
-			Message: "Checking target package", ObservedGeneration: m.Generation,
-		})
-	}
+	status.BeginUpgrade(m, &m.Status.Conditions, m.Status.State)
 	m.Status.State = v1.StateUpdating
 	if err := k8s.UpdateMiddlewareStatus(apply.WithMiddlewareUpgrade(ctx, m), cli, m); err != nil {
 		return err
@@ -158,24 +151,30 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.Middleware) (r
 	defer func() {
 		switch {
 		case errors.Is(retErr, consts.ErrPackageNotReady):
-			meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
-				Type: v1.CondTypeUpdating, Status: metav1.ConditionUnknown, Reason: "PackageNotReady",
-				Message:            fmt.Sprintf("Waiting for target package version %q to be ready", m.Annotations[v1.LabelUpdate]),
-				ObservedGeneration: m.Generation,
-			})
+			status.SetUpdating(m, &m.Status.Conditions, "PackageNotReady", "waiting for target package")
 		case retErr != nil:
 			log.FromContext(ctx).Error(retErr, "failed to upgrade Middleware")
-			conditionUpdating.Failed(ctx, retErr.Error(), m.Generation)
+			status.FailUpgrade(m, &m.Status.Conditions, retErr)
 		}
 		if updateErr := k8s.UpdateMiddlewareStatus(apply.WithMiddlewareUpgrade(ctx, m), cli, m); updateErr != nil {
 			log.FromContext(ctx).Error(updateErr, "failed to update Middleware status during upgrade")
-			retErr = cmp.Or(retErr, updateErr)
+			retErr = updateErr
+			return
+		}
+		// Consume a rejected request only after its failure is durable.
+		if errors.Is(retErr, consts.ErrPackageInstallFailed) {
+			if err := patchUpgradeOwner(ctx, cli, m, func(live *v1.Middleware) {
+				delete(live.Annotations, v1.LabelUpdate)
+				delete(live.Annotations, v1.LabelBaseline)
+			}); err != nil {
+				retErr = err
+			}
 		}
 	}()
 
 	log.FromContext(ctx).Info("upgrading Middleware", "name", m.Name, "namespace", m.Namespace)
 	if conditionChecked.Status != metav1.ConditionTrue {
-		return nil
+		return fmt.Errorf("middleware validation failed: %s", conditionChecked.Message)
 	}
 
 	mp, err := packages.ListCompatibleMiddlewarePackages(ctx, cli, client.MatchingLabels{
@@ -200,13 +199,6 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.Middleware) (r
 		return consts.ErrPackageNotReady
 	}
 	if !enabled {
-		// Terminal install failure consumes the request instead of requeuing.
-		if err := patchUpgradeOwner(ctx, cli, m, func(live *v1.Middleware) {
-			delete(live.Annotations, v1.LabelUpdate)
-			delete(live.Annotations, v1.LabelBaseline)
-		}); err != nil {
-			return err
-		}
 		return fmt.Errorf("%w: %s", consts.ErrPackageInstallFailed, installErr)
 	}
 	baseline, err := packages.GetMiddlewareBaseline(ctx, cli, targetBaseline, packageName)
@@ -219,14 +211,11 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.Middleware) (r
 	if pkgErr != nil || pkg == nil || !pkg.Enabled {
 		return consts.ErrPackageNotReady
 	}
-	target := upgradeTarget{Package: packageName, Version: m.Annotations[v1.LabelUpdate], Baseline: baseline.Name}
-	if err := startUpgradePublication(ctx, cli, m, upgradePublication{Target: target}); err != nil {
+	target := status.UpgradeTarget{Package: packageName, Version: m.Annotations[v1.LabelUpdate], Baseline: baseline.Name}
+	if err := startUpgradePublication(ctx, cli, m, status.UpgradePublication{SourceVersion: m.Labels[v1.LabelPackageVersion], Target: target}); err != nil {
 		return err
 	}
-	meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
-		Type: v1.CondTypeUpdating, Status: metav1.ConditionUnknown, Reason: "PublishingResources",
-		Message: "Target package selected; publishing resources", ObservedGeneration: m.Generation,
-	})
+	status.SetUpdating(m, &m.Status.Conditions, "PublishingResources", "publishing resources")
 	log.FromContext(ctx).Info("Middleware package switched", "package", packageName)
 	return nil
 }

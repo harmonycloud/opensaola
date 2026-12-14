@@ -25,23 +25,13 @@ import (
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
+	"github.com/harmonycloud/opensaola/internal/service/status"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
-
-type upgradePublication struct {
-	ID     string        `json:"id"`
-	Target upgradeTarget `json:"target"`
-}
-
-type upgradeTarget struct {
-	Package  string `json:"package"`
-	Version  string `json:"version,omitempty"`
-	Baseline string `json:"baseline"`
-}
 
 func patchUpgradeOwner(ctx context.Context, cli client.Client, mo *v1.MiddlewareOperator, change func(*v1.MiddlewareOperator)) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -54,6 +44,11 @@ func patchUpgradeOwner(ctx context.Context, cli client.Client, mo *v1.Middleware
 		}
 		if !live.DeletionTimestamp.IsZero() {
 			return fmt.Errorf("MiddlewareOperator %s/%s is terminating during upgrade publication", mo.Namespace, mo.Name)
+		}
+		if mo.Generation != live.Generation || mo.Annotations[v1.LabelUpdate] != live.Annotations[v1.LabelUpdate] ||
+			mo.Annotations[v1.LabelBaseline] != live.Annotations[v1.LabelBaseline] ||
+			mo.Annotations[v1.AnnotationPendingUpgrade] != live.Annotations[v1.AnnotationPendingUpgrade] {
+			return fmt.Errorf("MiddlewareOperator %s/%s changed during upgrade publication", mo.Namespace, mo.Name)
 		}
 		before := live.DeepCopy()
 		change(live)
@@ -80,7 +75,7 @@ func startUpgradePublication(
 	mo *v1.MiddlewareOperator,
 	nextSpec v1.MiddlewareOperatorSpec,
 	nextLabels map[string]string,
-	publication upgradePublication,
+	publication status.UpgradePublication,
 ) error {
 	publication.ID = string(uuid.NewUUID())
 	raw, err := json.Marshal(publication)
@@ -103,8 +98,13 @@ func CompleteUpgradePublication(ctx context.Context, cli client.Client, mo *v1.M
 		return nil
 	}
 	applied := meta.FindStatusCondition(mo.Status.Conditions, v1.CondTypeApplyOperator)
-	if applied != nil && applied.ObservedGeneration == mo.Generation && applied.Status != metav1.ConditionTrue {
+	if !IsNoOperatorResource(mo) && (applied == nil || applied.ObservedGeneration != mo.Generation || applied.Status != metav1.ConditionTrue) {
 		return fmt.Errorf("operator deployment has not been confirmed for MiddlewareOperator generation %d", mo.Generation)
+	}
+	// Persist the result before dropping the only record of the source version.
+	status.SetUpdating(mo, &mo.Status.Conditions, v1.CondReasonUpdatingSuccess, "")
+	if err := k8s.UpdateMiddlewareOperatorStatus(ctx, cli, mo); err != nil {
+		return err
 	}
 	if err := patchUpgradeOwner(ctx, cli, mo, func(live *v1.MiddlewareOperator) {
 		delete(live.Annotations, v1.AnnotationPendingUpgrade)

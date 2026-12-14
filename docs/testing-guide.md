@@ -141,23 +141,22 @@ make benchstat BENCH_OLD=/tmp/old.txt BENCH_NEW=/tmp/new.txt
 
 ## Using saola-cli for E2E Validation
 
-The [saola-cli](https://gitee.com/opensaola/saola-cli) project provides a CLI tool that can be used to validate operator behavior end-to-end.
+Use `make test-e2e` from the matching [saola-cli](https://github.com/harmonycloud/saola-cli) development branch. It installs a package and creates instances on the current cluster. Use a disposable cluster.
 
 ### Prerequisites
-- saola-cli binary built: `cd ../saola-cli && make build`
-- A middleware package directory (e.g., `../dataservice-baseline/clickhouse`)
+- Deploy the OpenSaola build under test. Prepare Bash, kubectl, jq, Go, Make and a ClickHouse package directory.
+- The default samples need the `standard` storage class, a ZooKeeper service at `zookeeper.zoo1ns` and ClickHouse and Operator images accessible to the nodes.
 
 ### Running saola-cli E2E
-After deploying the operator (see "Build and Deploy for Testing" above), use the saola-cli E2E script:
+The script builds the CLI and uses the running controller. Set `OPENSAOLA_DIR` only when you want to build and deploy the controller again.
 
 ```bash
 cd ../saola-cli
-PKG_DIR=../dataservice-baseline/clickhouse ./scripts/e2e-test.sh
+kubectl config current-context
+PKG_DIR=../dataservice-baseline/clickhouse make test-e2e
 ```
 
-This script covers: package install → baseline queries → operator deployment → middleware deployment → output format verification.
-
-Sample YAML files for ClickHouse are available at `saola-cli/docs/e2e-samples/`.
+The default ClickHouse samples live in `saola-cli/docs/e2e-samples/`. Check the log for skipped instance steps. The script checks the package, baselines, instances, temporary table reads and writes, and **same-version republication** of the MO and MID. Cleanup deletes the MID, waits for its ClickHouseInstallation to disappear, then removes the MO and uninstalls the test package. Namespaces, CRDs and external dependencies remain.
 
 ## Lifecycle Test Scenarios
 
@@ -172,10 +171,11 @@ These manual test scenarios verify the operator's behavior across the full resou
 6. Verify child CRs removed: `kubectl get chi -n <ns>` (ClickHouseInstallation should be gone)
 
 ### Upgrade Lifecycle
-1. Create Middleware with version 24.8
-2. Annotate to trigger upgrade: `kubectl annotate mid <name> -n <ns> middleware.cn/update=<target-version> middleware.cn/baseline=<target-baseline>`
-3. Verify state transitions: Available → Updating → Available
-4. Verify pods updated with new configuration
+
+1. Use two compatible package versions. Record instance and PVC UIDs and write a value for later verification. Pass the package version to `--to-version`. ClickHouse `24.8` is the application version.
+2. Follow the [upgrade guide](upgrade-guide.md#upgrading-middleware-packages). Publish the target, upgrade the matching MO, verify its Deployment rollout, then upgrade the original MID. Skip the MO for direct-GVK instances.
+3. For each object, verify the target package and baseline, cleared request and publication markers, and current-generation `Updating=True / UpdatingSuccess`. Inspect the actual resources and workload and read back the original value. Observing `Available` alone is insufficient.
+4. Test failures separately. A rejected target installation should record `UpdatingFailed` even when the old version stays `Available`. For a transient write failure after switching, verify that `middleware.cn/pending-upgrade` remains and publication resumes after fixing the cause.
 
 ### Error Recovery
 1. Create Middleware with non-existent baseline: `spec.baseline: "nonexistent-baseline"`

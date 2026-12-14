@@ -235,6 +235,16 @@ spec:
     return pkg_dir
 
 
+def _check_updating(mid, expected_status, expected_reason):
+    conditions = [c for c in mid["status"]["conditions"] if c["type"] == "Updating"]
+    check(len(conditions) == 1, f"Expected a single Updating condition, got {conditions}")
+    current = conditions[0]
+    check(current["status"] == expected_status and current["reason"] == expected_reason
+          and current["observedGeneration"] == mid["metadata"]["generation"]
+          and "from 1.0.0 to 2.0.0" in current["message"], f"Unexpected upgrade result: {current}")
+    return current
+
+
 def run_pending_upgrade(ctx: PeriodicContext):
     ensure_local_images([ctx.candidate_image, KUBECTL_IMAGE, "redis:7.2.7-alpine"])
     load_kind_images(ctx, [ctx.candidate_image, KUBECTL_IMAGE, "redis:7.2.7-alpine"])
@@ -342,6 +352,8 @@ def run_pending_upgrade(ctx: PeriodicContext):
         receipt = json.loads(mid_interrupted["metadata"]["annotations"]["middleware.cn/pending-upgrade"])
         check(bool(receipt.get("id")) and receipt.get("primaryGeneration") == mid_gen, f"Unexpected pending-upgrade receipt: {receipt}")
 
+        failure = _check_updating(mid_interrupted, "False", "UpdatingFailed")
+        check("injected transient Deployment write failure" in failure["message"], f"Lost failure cause: {failure}")
         counter_cm = kubectl_json(ns, "cm", "upgrade-preaction-counter")
         check((counter_cm.get("data") or {}).get("count") == "1", f"Expected preAction count 1, got {counter_cm}")
         extra_cm = kubectl_json(ns, "cm", "upgrade-extra")
@@ -364,6 +376,8 @@ def run_pending_upgrade(ctx: PeriodicContext):
         # Wait briefly while blocker still active so restarted manager hits at least one blocked retry.
         time.sleep(5)
         mid_after_mgr_restart = kubectl_json(ns, "mid", "upgrade-app")
+        check(_check_updating(mid_after_mgr_restart, "False", "UpdatingFailed")["lastTransitionTime"] == failure["lastTransitionTime"],
+              "Blocked retries should not reset the failure transition time")
         check(bool((mid_after_mgr_restart.get("metadata") or {}).get("annotations", {}).get("middleware.cn/pending-upgrade")),
               f"pending-upgrade lost across manager restart: {mid_after_mgr_restart}")
     finally:
@@ -384,6 +398,7 @@ def run_pending_upgrade(ctx: PeriodicContext):
     kubectl(ns, "rollout", "status", "deploy/upgrade-app", "--timeout=120s", timeout=135)
 
     mid_final = kubectl_json(ns, "mid", "upgrade-app")
+    success = _check_updating(mid_final, "True", "UpdatingSuccess")
     dep_final = kubectl_json(ns, "deploy", "upgrade-app")
     check(mid_final["metadata"]["generation"] == mid_gen, f"MID generation changed after resume: {mid_final['metadata']['generation']} != {mid_gen}")
     check(dep_final["metadata"]["uid"] == dep_uid, f"Deployment UID changed: {dep_final['metadata']['uid']} != {dep_uid}")
@@ -401,6 +416,8 @@ def run_pending_upgrade(ctx: PeriodicContext):
 
     steady_rv = dep_final["metadata"]["resourceVersion"]
     time.sleep(10)
+    check(_check_updating(kubectl_json(ns, "mid", "upgrade-app"), "True", "UpdatingSuccess") == success,
+          "Steady reconciliation changed the upgrade result")
     dep_steady = kubectl_json(ns, "deploy", "upgrade-app")
     check(dep_steady["metadata"]["resourceVersion"] == steady_rv, f"Unexpected Deployment write during steady state: {dep_steady['metadata']['resourceVersion']} != {steady_rv}")
 
@@ -409,6 +426,8 @@ def run_pending_upgrade(ctx: PeriodicContext):
     saola_cmd(ctx, "uninstall", "demo-2.0.0", "--wait", "3m", timeout=210)
     return {
         "midGeneration": mid_gen,
+        "updatingFailed": failure,
+        "updatingSuccess": success,
         "deploymentUID": dep_uid,
         "minReadySecondsAfter": dep_final["spec"]["minReadySeconds"],
         "preActionExecutions": 1,

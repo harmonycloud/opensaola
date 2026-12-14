@@ -194,6 +194,9 @@ func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Cont
 		}
 	}
 	if middlewareoperator.IsNoOperatorResource(mo) {
+		if err := middlewareoperator.CompleteUpgradePublication(ctx, r.Client, mo); err != nil {
+			return err
+		}
 		return consts.NoOperator
 	}
 	ctx = apply.WithResourceIntentEvents(ctx, r.Recorder)

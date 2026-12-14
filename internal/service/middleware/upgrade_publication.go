@@ -34,23 +34,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// The selected package labels, baseline, and publication ID are switched by a
-// single API patch. Only the receipt and its phase are controller metadata.
-type upgradePublication struct {
-	ID                string        `json:"id"`
-	Target            upgradeTarget `json:"target"`
-	PrimaryGeneration *int64        `json:"primaryGeneration,omitempty"`
-	LegacyGeneration  *int64        `json:"legacyGeneration,omitempty"`
-}
-
-type upgradeTarget struct {
-	Package  string `json:"package"`
-	Version  string `json:"version,omitempty"`
-	Baseline string `json:"baseline"`
-}
-
-func selectedUpgradeTarget(mid *v1.Middleware) upgradeTarget {
-	return upgradeTarget{Package: mid.Labels[v1.LabelPackageName], Version: mid.Labels[v1.LabelPackageVersion], Baseline: mid.Spec.Baseline}
+func selectedUpgradeTarget(mid *v1.Middleware) status.UpgradeTarget {
+	return status.UpgradeTarget{Package: mid.Labels[v1.LabelPackageName], Version: mid.Labels[v1.LabelPackageVersion], Baseline: mid.Spec.Baseline}
 }
 
 func patchUpgradeOwner(ctx context.Context, cli client.Client, mid *v1.Middleware, change func(*v1.Middleware)) error {
@@ -74,7 +59,7 @@ func patchUpgradeOwner(ctx context.Context, cli client.Client, mid *v1.Middlewar
 	})
 }
 
-func startUpgradePublication(ctx context.Context, cli client.Client, mid *v1.Middleware, publication upgradePublication) error {
+func startUpgradePublication(ctx context.Context, cli client.Client, mid *v1.Middleware, publication status.UpgradePublication) error {
 	publication.ID = string(uuid.NewUUID())
 	raw, err := json.Marshal(publication)
 	if err != nil {
@@ -110,11 +95,15 @@ func RecoverLegacyUpgrade(ctx context.Context, cli client.Client, mid *v1.Middle
 	applied := meta.FindStatusCondition(mid.Status.Conditions, v1.CondTypeApplyCluster)
 	switched := meta.FindStatusCondition(mid.Status.Conditions, v1.CondTypeUpdating)
 	failed := applied != nil && applied.ObservedGeneration == mid.Generation && applied.Status == metav1.ConditionFalse && applied.Reason == v1.CondReasonApplyClusterFailed
-	legacy := switched != nil && switched.Status == metav1.ConditionTrue && switched.Reason == v1.CondReasonUpdatingSuccess && switched.ObservedGeneration == mid.Generation
-	if mid.Status.State != v1.StateUpdating && !(legacy && failed) {
+	// Legacy successes used the generic message. A retained, versioned success
+	// can coexist with a later, unrelated apply failure in the same generation.
+	legacy := switched != nil && switched.Status == metav1.ConditionTrue && switched.Reason == v1.CondReasonUpdatingSuccess &&
+		switched.ObservedGeneration == mid.Generation && (switched.Message == "Succeeded" || switched.Message == "")
+	interrupted := mid.Status.State == v1.StateUpdating && (switched == nil || switched.Status == metav1.ConditionUnknown || legacy)
+	if !interrupted && !(legacy && failed) {
 		return nil
 	}
-	publication := upgradePublication{Target: selectedUpgradeTarget(mid), LegacyGeneration: &mid.Generation}
+	publication := status.UpgradePublication{Target: selectedUpgradeTarget(mid), LegacyGeneration: &mid.Generation}
 	if failed {
 		publication.PrimaryGeneration = &mid.Generation
 	}
@@ -122,7 +111,7 @@ func RecoverLegacyUpgrade(ctx context.Context, cli client.Client, mid *v1.Middle
 }
 
 func publishUpgrade(ctx context.Context, cli client.Client, action consts.HandleAction, mid *v1.Middleware) error {
-	var publication upgradePublication
+	var publication status.UpgradePublication
 	if err := json.Unmarshal([]byte(mid.Annotations[v1.AnnotationPendingUpgrade]), &publication); err != nil || publication.ID == "" {
 		return fmt.Errorf("invalid Middleware upgrade publication receipt")
 	}
@@ -141,7 +130,6 @@ func publishUpgrade(ctx context.Context, cli client.Client, action consts.Handle
 	primaryPending := publication.Target == target && publication.PrimaryGeneration != nil && *publication.PrimaryGeneration == mid.Generation
 	legacy := publication.Target == target && publication.LegacyGeneration != nil && *publication.LegacyGeneration == mid.Generation
 	if err := middlewareaction.HandleUpgradePreActions(ctx, cli, rendered, publication.ID, primaryPending, legacy); err != nil {
-		status.GetCondition(ctx, &rendered.Status.Conditions, v1.CondTypeUpdating).Failed(ctx, err.Error(), mid.Generation)
 		return fmt.Errorf("handle upgrade preActions: %w", err)
 	}
 	if !primaryPending || mid.Status.PendingConfigurationWrite != nil {
@@ -180,7 +168,7 @@ func CompleteUpgradePublication(ctx context.Context, cli client.Client, mid *v1.
 	ctx = apply.WithMiddlewareUpgrade(ctx, mid)
 	// A restart between the status write and acknowledgement still sees the
 	// pending receipt; the managed writer confirms the same desired object.
-	status.GetCondition(ctx, &mid.Status.Conditions, v1.CondTypeUpdating).Success(ctx, mid.Generation)
+	status.SetUpdating(mid, &mid.Status.Conditions, v1.CondReasonUpdatingSuccess, "")
 	mid.Status.ObservedGeneration = mid.Generation
 	mid.Status.State = v1.StateAvailable
 	mid.Status.Reason = ""

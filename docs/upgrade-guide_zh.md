@@ -4,7 +4,7 @@
 
 本指南介绍如何升级 OpenSaola operator 和中间件软件包。有关详细的架构信息，请参阅[技术文档](opensaola-technical.md)。
 
-> **只查最近一次实例升级？** 直接看[升级结果](#升级结果)。下文中保留 `Updating` 结果的行为适用于当前开发分支，旧版本的判断方法见同一节。
+> **只查最近一次实例升级？** 直接看[升级结果](#升级结果)。OpenSaola 从 v1.7.0 起保留 `Updating` 结果，旧版本的判断方法见同一节。
 
 ## 目录
 
@@ -141,7 +141,7 @@ saola install "$target_dir" --pkg-namespace "$pkg_ns" --wait 5m
 
 省略 `--name` 时，CLI 使用小写的 `<name>-<version>` 作为目标 Secret 名。让控制器发布目标定义、启用目标包并停用源包。保留源归档，仍引用源包的实例需要它。若目标包已启用且内容符合预期，直接进入步骤 2。
 
-需要重试发布时先运行 `saola version`。开发版 `saola upgrade <目录>` 可复用同名同内容的包，遇到同名异内容时拒绝覆盖。v1.1.0 会删除并重建已存在的目标 Secret。跨版本发布时，为每个版本使用独立的 Secret 名。
+需要重试发布时先运行 `saola version`。Saola CLI v1.2.0 的 `saola upgrade <目录>` 可复用同名同内容的包，遇到同名异内容时拒绝覆盖。v1.1.0 会删除并重建已存在的目标 Secret。跨版本发布时，为每个版本使用独立的 Secret 名。
 
 ### 步骤 2：验证新软件包已发布
 
@@ -215,7 +215,7 @@ status:
 - `middleware.cn/update` 仍在时，新请求待处理，条件可能仍属于上一次升级。目标包安装被拒后，控制器先记录失败，再清除请求。若已无待处理记录，修复包问题后重新提交。
 - 已切包且 `middleware.cn/pending-upgrade` 仍在时，目标版本标签已经写入，资源发布仍待确认。若当前代为 `Updating=False`，先修复 `message` 指出的原因。控制器可接续发布，成功后改为 `True`。保留该注解供控制器恢复。
 
-**混合版本。** OpenSaola v1.6.0 可能不保留升级条件。saola-cli v1.1.0 的 `upgrade --wait` 在目标安装被拒、旧版本仍可用时，MID 和 MO 都可能返回 0。依赖退出码的自动化应优先更新 CLI。使用旧 CLI 时还要核对原对象 UID、目标版本、基线、请求和发布标记，以及 `status.observedGeneration` 与 `metadata.generation` 是否一致。
+**混合版本。** OpenSaola v1.6.0 可能不保留升级条件。saola-cli v1.1.0 的 `upgrade --wait` 在目标安装被拒、旧版本仍可用时，MID 和 MO 都可能返回 0。OpenSaola v1.7.0 镜像已内置 Saola CLI v1.2.0。依赖退出码的外部脚本也应将所用 CLI 升级至 v1.2.0。使用旧 CLI 时还要核对原对象 UID、目标版本、基线、请求和发布标记，以及 `status.observedGeneration` 与 `metadata.generation` 是否一致。
 
 **恢复范围。** v1.5.2 的 MID 在同名基线切包后主资源写入失败时，解除故障后仍可能无法继续。v1.6.0 引入的发布记录可让 MID 和 MO 在同一代接续未完成的发布，包括控制器重启后。
 

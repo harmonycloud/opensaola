@@ -4,7 +4,7 @@
 
 This guide covers upgrading the OpenSaola operator and middleware packages. For detailed architecture information, see the [Technical Documentation](opensaola-technical_en.md).
 
-> **Checking the last instance upgrade?** Jump to [Upgrade results](#upgrade-results). The current development branch retains `Updating` results. That section also covers earlier releases.
+> **Checking the last instance upgrade?** Jump to [Upgrade results](#upgrade-results). OpenSaola retains `Updating` results starting with v1.7.0. That section also covers earlier releases.
 
 ## Table of Contents
 
@@ -141,7 +141,7 @@ saola install "$target_dir" --pkg-namespace "$pkg_ns" --wait 5m
 
 Without `--name` the CLI uses the lowercase form of `<name>-<version>` for the target Secret. Let the controller publish the target definitions, enable the target and disable the source. Keep the source archive for existing instances. If the target is already enabled with the expected contents, go to step 2.
 
-Check `saola version` before retrying publication. The development CLI can reuse the same name and contents with `saola upgrade <directory>` and rejects different contents under the same name. v1.1.0 deletes and recreates an existing target Secret. Use a separate name for each package version.
+Check `saola version` before retrying publication. Saola CLI v1.2.0 can reuse the same name and contents with `saola upgrade <directory>` and rejects different contents under the same name. v1.1.0 deletes and recreates an existing target Secret. Use a separate name for each package version.
 
 ### Step 2: Verify the new package is published
 
@@ -215,7 +215,7 @@ status:
 - While `middleware.cn/update` is present, the new request is outstanding and the condition can still describe an earlier attempt. On rejection of a target installation, the controller records the failure before clearing the request. If no work remains pending, correct the package problem and submit the upgrade again.
 - After the switch, `middleware.cn/pending-upgrade` means the labels already select the target but publication still awaits confirmation. If `Updating=False` for the current generation, fix the cause in `message`. The controller can resume publication and replace the failure with `True`. Leave the annotation in place for recovery.
 
-**Mixed versions.** OpenSaola v1.6.0 may drop the condition. With saola-cli v1.1.0, `upgrade --wait` can exit 0 for both MID and MO when target installation fails and the old version remains available. Update the CLI first if automation depends on its exit code. With the older CLI, also verify the original UID, target version and baseline, cleared request and publication markers, and equality of `status.observedGeneration` and `metadata.generation`.
+**Mixed versions.** OpenSaola v1.7.0 includes Saola CLI v1.2.0 in its image. Upgrade any external CLI used by automation to v1.2.0 as well. OpenSaola v1.6.0 may drop the condition. With saola-cli v1.1.0, `upgrade --wait` can exit 0 for both MID and MO when target installation fails and the old version remains available. With the older CLI, also verify the original UID, target version and baseline, cleared request and publication markers, and equality of `status.observedGeneration` and `metadata.generation`.
 
 **Recovery across versions.** On v1.5.2, a failed primary write after a same-baseline MID switch can remain stuck after the cause is fixed. Publication records introduced in v1.6.0 let MID and MO resume unfinished work in the same generation, including after a controller restart.
 

@@ -481,3 +481,50 @@ func TestSyncCustomResourceV2_RetriesTransientErrorWithBoundedBackoff(t *testing
 		}
 	})
 }
+
+func TestSyncRetainsConditionsAndSkipsUnchangedStatus(t *testing.T) {
+	ctx := t.Context()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{v1.AddToScheme, appsv1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mgr, cr, dep, gossip := setupDisasterTestFixtures(t, "ns", "ns/mid#repeat")
+	mid := &v1.Middleware{ObjectMeta: metav1.ObjectMeta{Name: "mid", Namespace: "ns", Annotations: map[string]string{
+		v1.AnnotationDisasterSyncer: "disaster.cn/v1alpha1/GossipSyncer/gossip-obj",
+		v1.AnnotationDataSyncer:     "disaster.cn/v1alpha1/DataSyncer/peer",
+	}}}
+	mid.Status.Conditions = []metav1.Condition{{Type: v1.CondTypeChecked, Status: metav1.ConditionTrue, Message: "preserve me"}}
+	data := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "disaster.cn/v1alpha1", "kind": "DataSyncer",
+		"metadata": map[string]any{"name": "peer", "namespace": "ns"},
+		"spec": map[string]any{
+			"config":     map[string]any{"source": map[string]any{"address": "original", "clusterName": "peer"}},
+			"helmvalues": map[string]any{"config": map[string]any{"source": map[string]any{"address": ""}}},
+		},
+	}}
+	writes := 0
+	cli := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(mid, dep, gossip, data).WithStatusSubresource(mid).WithInterceptorFuncs(interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			writes++
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	}).Build()
+	for range 2 {
+		if err := recomputeAndUpdateStatus(ctx, cli, cr, mid, mgr, "ns/mid#repeat"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got v1.Middleware
+	if err := cli.Get(ctx, clientKey("ns", "mid"), &got); err != nil {
+		t.Fatal(err)
+	}
+	if writes != 1 || len(got.Status.Conditions) != 1 || got.Status.Conditions[0].Message != "preserve me" {
+		t.Fatalf("writes=%d, conditions=%v", writes, got.Status.Conditions)
+	}
+	d := got.Status.CustomResources.Disaster
+	if d == nil || d.Data == nil || d.Data.OppositeAddress != "" || d.Data.OppositeClusterName != "peer" {
+		t.Fatalf("unexpected replication settings %+v", d)
+	}
+}

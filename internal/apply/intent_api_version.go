@@ -101,7 +101,7 @@ func (w *ManagedResourceWriter) verifyVersionFields(ctx context.Context, owner c
 	if !ok || now.gvk != to {
 		return managedWriteBlocked("missing discovery field topology for %s", to)
 	}
-	if record.Effective != nil && (record.Effective.GroupVersionKind() != from || client.ObjectKeyFromObject(record.Effective) != client.ObjectKeyFromObject(record.Desired)) {
+	if record.Effective != nil && !sameDeclaredObject(record.Effective, record.Desired) {
 		return managedWriteBlocked("effective declaration target differs from its history")
 	}
 	old, err := w.historicalModel(ctx, w.archiveNamespace(owner), record, crd)
@@ -204,12 +204,9 @@ func (w *ManagedResourceWriter) verifyForeignVersion(ctx context.Context, owner 
 		return managedWriteBlocked("no field topology for external Apply fields in %s", version)
 	}
 	left, right := topologyRoot(old), topologyRoot(now)
-	fields.Iterate(func(path fieldpath.Path) {
-		if err == nil {
-			err = compareTopologyPath(left, right, path)
-		}
-	})
-	if err != nil {
+	if err := walkIntentPaths(fields, func(path fieldpath.Path) error {
+		return compareTopologyPath(left, right, path)
+	}); err != nil {
 		return fmt.Errorf("external Apply fields %s -> %s: %w", version, live.GetAPIVersion(), err)
 	}
 	return nil

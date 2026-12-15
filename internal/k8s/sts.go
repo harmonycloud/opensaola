@@ -17,25 +17,10 @@ limitations under the License.
 package k8s
 
 import (
-	"context"
-
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 
 	appsv1 "k8s.io/api/apps/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
-
-func GetStatefulSets(ctx context.Context, kubeClient client.Client, namespace string, lables client.MatchingLabels) (*appsv1.StatefulSetList, error) {
-	statefulSets := &appsv1.StatefulSetList{}
-	err := kubeClient.List(ctx, statefulSets, client.InNamespace(namespace), lables)
-	return statefulSets, err
-}
-
-func GetStatefulSet(ctx context.Context, kubeClient client.Client, name, namespace string) (*appsv1.StatefulSet, error) {
-	statefulSet := &appsv1.StatefulSet{}
-	err := kubeClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, statefulSet)
-	return statefulSet, err
-}
 
 // DeriveStatefulSetPhase derives OpenSaola's lifecycle phase from the complete
 // StatefulSet object. Incomplete replica counters are rollout progress, not a

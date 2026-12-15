@@ -141,23 +141,22 @@ make benchstat BENCH_OLD=/tmp/old.txt BENCH_NEW=/tmp/new.txt
 
 ## 使用 saola-cli 进行 E2E 验证
 
-[saola-cli](https://gitee.com/opensaola/saola-cli) 项目提供了一个 CLI 工具，可用于端到端验证 operator 的行为。
+使用 [Saola CLI v1.2.0](https://github.com/harmonycloud/saola-cli/tree/v1.2.0) 源码中的 `make test-e2e`。它会在当前集群安装包并创建实例，使用可丢弃的独立集群。
 
 ### 前置条件
-- 已构建 saola-cli 二进制文件：`cd ../saola-cli && make build`
-- 一个中间件包目录（例如 `../dataservice-baseline/clickhouse`）
+- 部署本次测试的 OpenSaola，并准备 Bash、kubectl、jq、Go、Make 和 ClickHouse 包目录。
+- 默认示例需要 `standard` 存储类、`zookeeper.zoo1ns` 服务，以及节点可获取的 ClickHouse 与 Operator 镜像。
 
 ### 运行 saola-cli E2E
-部署 operator 之后（参见上方"构建和部署进行手动测试"），使用 saola-cli 的 E2E 脚本：
+默认使用现有控制器并构建 CLI。仅在需要重新构建并部署控制器时才传入 `OPENSAOLA_DIR`。
 
 ```bash
 cd ../saola-cli
-PKG_DIR=../dataservice-baseline/clickhouse ./scripts/e2e-test.sh
+kubectl config current-context
+PKG_DIR=../dataservice-baseline/clickhouse make test-e2e
 ```
 
-此脚本覆盖：包安装 → Baseline 查询 → Operator 部署 → Middleware 部署 → 输出格式验证。
-
-ClickHouse 的示例 YAML 文件位于 `saola-cli/docs/e2e-samples/`。
+默认的 `saola-cli/docs/e2e-samples/` 提供 ClickHouse 示例。检查日志中是否跳过实例步骤。脚本验证包、基线、实例、临时表 SQL 读写和 MO、MID 的**同版本重新发布**。清理时先删除 MID，等待对应的 ClickHouseInstallation 消失，再删除 MO 和卸载本次包。命名空间、CRD 和外部依赖保留。
 
 ## 生命周期测试场景
 
@@ -172,10 +171,11 @@ ClickHouse 的示例 YAML 文件位于 `saola-cli/docs/e2e-samples/`。
 6. 验证子 CR 被清除：`kubectl get chi -n <ns>`（ClickHouseInstallation 应已删除）
 
 ### 升级生命周期
-1. 创建版本为 24.8 的 Middleware
-2. 添加注解触发升级：`kubectl annotate mid <name> -n <ns> middleware.cn/update=<target-version> middleware.cn/baseline=<target-baseline>`
-3. 验证状态流转：Available → Updating → Available
-4. 验证 Pod 已使用新配置更新
+
+1. 准备兼容的两个包版本，记录原实例和 PVC 的 UID，并写入一条可读回的数据。`--to-version` 使用包版本，ClickHouse 的 `24.8` 是应用版本。
+2. 按[升级指南](upgrade-guide_zh.md#升级中间件软件包)发布目标包，先升级匹配的 MO 并验证 Deployment 就绪，再升级原 MID。直接 GVK 模式跳过 MO。
+3. 对每个对象核对目标包、基线、请求和发布标记已清除、当前代 `Updating=True / UpdatingSuccess`。检查下层资源和工作负载，读回原数据。仅观察到 `Available` 不足以通过。
+4. 单独验证失败路径。目标安装被拒时，旧版可以是 `Available`，应记录 `UpdatingFailed`。切包后临时写入失败时，检查 `middleware.cn/pending-upgrade` 仍在。解除故障后应能接续并成功。
 
 ### 错误恢复
 1. 创建引用不存在 Baseline 的 Middleware：`spec.baseline: "nonexistent-baseline"`

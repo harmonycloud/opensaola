@@ -209,7 +209,7 @@ func CauseCategory(err error) string {
 	// prefix so wrapped and joined errors retain the same classification.
 	case strings.Contains(msg, "resource intent deletion blocked:"):
 		return "Conflict"
-	case strings.Contains(msg, "resource did not fulfill intended deletions at ") || strings.Contains(msg, "resource did not converge to its declared fields"):
+	case strings.Contains(msg, "resource did not fulfill intended deletions at ") || strings.Contains(msg, "resource did not converge to its declared fields") || strings.Contains(msg, "rendered intent does not match the resource schema"):
 		return "Validation"
 	case strings.Contains(msg, "x509") || strings.Contains(msg, "certificate signed by unknown authority") || strings.Contains(msg, "tls"):
 		return "RegistryTLS"

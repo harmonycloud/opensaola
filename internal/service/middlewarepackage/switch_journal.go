@@ -21,7 +21,6 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -137,7 +136,7 @@ func readSwitchPart(ctx context.Context, reader client.Reader, record *corev1.Se
 }
 
 func readSwitchJournal(ctx context.Context, cli client.Client, component string) (*corev1.Secret, *switchJournal, error) {
-	reader := apply.NewManagedResourceWriter(cli).Reader
+	reader := apply.ManagedResourceReader(cli)
 	record := new(corev1.Secret)
 	err := reader.Get(ctx, client.ObjectKey{Namespace: packages.DataNamespace, Name: switchRecordName(component)}, record)
 	if err != nil {
@@ -160,8 +159,7 @@ func readSwitchJournal(ctx context.Context, cli client.Client, component string)
 			}
 			data = parts.Bytes()
 		}
-		sum := sha256.Sum256(data)
-		if hex.EncodeToString(sum[:]) != h.SnapshotDigest {
+		if digestHex(data) != h.SnapshotDigest {
 			return nil, nil, fmt.Errorf("package switch %s snapshot checksum mismatch", record.Name)
 		}
 		zr, err := gzip.NewReader(bytes.NewReader(data))
@@ -192,8 +190,7 @@ func stageSwitchSnapshot(ctx context.Context, cli client.Client, record *corev1.
 	if err := zw.Close(); err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(buf.Bytes())
-	h.SnapshotDigest = hex.EncodeToString(sum[:])
+	h.SnapshotDigest = digestHex(buf.Bytes())
 	if buf.Len() <= switchPartSize {
 		return buf.Bytes(), nil
 	}
@@ -211,7 +208,7 @@ func stageSwitchSnapshot(ctx context.Context, cli client.Client, record *corev1.
 			if !apierrors.IsAlreadyExists(err) {
 				return nil, err
 			}
-			existing, err := readSwitchPart(ctx, apply.NewManagedResourceWriter(cli).Reader, record, name)
+			existing, err := readSwitchPart(ctx, apply.ManagedResourceReader(cli), record, name)
 			if err != nil {
 				return nil, err
 			}

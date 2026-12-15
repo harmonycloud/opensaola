@@ -44,6 +44,37 @@ import (
 // Kubernetes writes. Pause snapshot capture does not render PreActions.
 var ErrPreActionNotRenderSafe = errors.New("pre-action is not render-safe")
 
+// MergePreActions matches the first override for each non-fixed default.
+// Middleware follows baseline order. Operators keep their already merged
+// spec order, including actions contributed only by the operator.
+func MergePreActions(owner tools.Quoter, defaults []v1.PreAction) error {
+	overrides := owner.GetPreActions()
+	mid, isMiddleware := owner.(*v1.Middleware)
+	for i, base := range defaults {
+		if base.Fixed {
+			continue
+		}
+		for j, action := range overrides {
+			if action.Name != base.Name {
+				continue
+			}
+			if err := tools.StructMerge(&base, &action, tools.StructMergeMapType); err != nil {
+				return fmt.Errorf("struct merge error: %w", err)
+			}
+			if isMiddleware {
+				defaults[i] = action
+			} else {
+				overrides[j] = action
+			}
+			break
+		}
+	}
+	if isMiddleware {
+		mid.Spec.PreActions = defaults
+	}
+	return nil
+}
+
 func HandlePreActions(ctx context.Context, cli client.Client, m tools.Quoter) (err error) {
 	return handlePreActions(ctx, cli, m, false, nil)
 }
@@ -56,35 +87,26 @@ func RenderPreActions(ctx context.Context, cli client.Client, m tools.Quoter) er
 	return handlePreActions(ctx, cli, m, true, nil)
 }
 
-func handlePreActions(ctx context.Context, cli client.Client, m tools.Quoter, renderOnly bool, journal *upgradeActionJournal) (err error) {
-	if renderOnly {
-		// Validate the entire chain before applying any patch. This prevents a
-		// later unsafe action from leaving earlier CUE patches on the render input.
-		resolved := make([]resolvedPreAction, 0, len(m.GetPreActions()))
-		for _, preAction := range m.GetPreActions() {
-			mad, err := getPreActionBaseline(ctx, cli, preAction, m)
-			if err != nil {
-				return err
-			}
-			if err := validatePreActionRenderSafe(&mad); err != nil {
-				return err
-			}
-			resolved = append(resolved, resolvedPreAction{reference: preAction, baseline: mad})
-		}
-		for _, preAction := range resolved {
-			if err := applyPreAction(ctx, cli, m, preAction.reference, &preAction.baseline, true, nil, 0); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	for index, preAction := range m.GetPreActions() {
-		mad, err := getPreActionBaseline(ctx, cli, preAction, m)
+func handlePreActions(ctx context.Context, cli client.Client, m tools.Quoter, renderOnly bool, journal *upgradeActionJournal) error {
+	// Normal execution may change the owner before resolving the next action.
+	// Render-only execution must validate the entire chain before the first patch.
+	var resolved []resolvedPreAction
+	for index, ref := range m.GetPreActions() {
+		mad, err := getPreActionBaseline(ctx, cli, ref, m)
 		if err != nil {
 			return err
 		}
-		if err := applyPreAction(ctx, cli, m, preAction, &mad, false, journal, index); err != nil {
+		if renderOnly {
+			if err := validatePreActionRenderSafe(&mad); err != nil {
+				return err
+			}
+			resolved = append(resolved, resolvedPreAction{reference: ref, baseline: mad})
+		} else if err := applyPreAction(ctx, cli, m, ref, &mad, false, journal, index); err != nil {
+			return err
+		}
+	}
+	for _, action := range resolved {
+		if err := applyPreAction(ctx, cli, m, action.reference, &action.baseline, true, nil, 0); err != nil {
 			return err
 		}
 	}
@@ -108,7 +130,7 @@ func getPreActionBaseline(ctx context.Context, cli client.Client, preAction v1.P
 	return mad, nil
 }
 
-func applyPreAction(ctx context.Context, cli client.Client, m tools.Quoter, preAction v1.PreAction, mad *v1.MiddlewareActionBaseline, renderOnly bool, journal *upgradeActionJournal, actionIndex int) (err error) {
+func applyPreAction(ctx context.Context, cli client.Client, m tools.Quoter, preAction v1.PreAction, mad *v1.MiddlewareActionBaseline, renderOnly bool, journal *upgradeActionJournal, actionIndex int) error {
 	mBytes, err := json.Marshal(m)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "marshal middleware error")
@@ -156,59 +178,39 @@ func ExecutePreAction(ctx context.Context, cli client.Client, obj *unstructured.
 	return executePreAction(ctx, cli, obj, mad, m, false, nil, 0)
 }
 
-func executePreAction(ctx context.Context, cli client.Client, obj *unstructured.Unstructured, mad *v1.MiddlewareActionBaseline, m *v1.MiddlewareAction, renderOnly bool, journal *upgradeActionJournal, actionIndex int) (err error) {
-	var (
-		quoter   tools.Quoter
-		objBytes []byte
-	)
-
-	objBytes, err = obj.MarshalJSON()
+func executePreAction(ctx context.Context, cli client.Client, obj *unstructured.Unstructured, mad *v1.MiddlewareActionBaseline, m *v1.MiddlewareAction, renderOnly bool, journal *upgradeActionJournal, actionIndex int) error {
+	raw, err := obj.MarshalJSON()
 	if err != nil {
 		return err
 	}
-
-	var parameters map[string]any
-
+	var owner tools.Quoter
 	switch obj.GetKind() {
 	case "Middleware":
-		var middleware = new(v1.Middleware)
-		err = json.Unmarshal(objBytes, middleware)
-		if err != nil {
-			return err
-		}
-		quoter = middleware
-		parameters = make(map[string]any)
-		err = kjson.UnmarshalCaseSensitivePreserveInts(middleware.Spec.Parameters.Raw, &parameters)
-		if err != nil {
-			return err
-		}
+		owner = new(v1.Middleware)
 	case "MiddlewareOperator":
-		var middlewareOperator = new(v1.MiddlewareOperator)
-		err = json.Unmarshal(objBytes, middlewareOperator)
-		if err != nil {
-			return err
-		}
-		quoter = middlewareOperator
+		owner = new(v1.MiddlewareOperator)
 	default:
 		return fmt.Errorf("unsupported pre-action resource kind %q", obj.GetKind())
 	}
-
-	var templateValues *tools.TemplateValues
-	templateValues, err = tools.GetTemplateValues(ctx, quoter)
-	if err != nil {
+	if err := json.Unmarshal(raw, owner); err != nil {
 		return err
 	}
-
-	if m.Spec.Necessary.Raw != nil {
-		err = kjson.UnmarshalCaseSensitivePreserveInts(m.Spec.Necessary.Raw, &templateValues.Necessary)
-		if err != nil {
+	var parameters map[string]any
+	if mid, ok := owner.(*v1.Middleware); ok {
+		if err := kjson.UnmarshalCaseSensitivePreserveInts(mid.Spec.Parameters.Raw, &parameters); err != nil {
 			return err
 		}
 	}
-
-	if parameters != nil {
-		templateValues.Parameters = parameters
+	templateValues, err := tools.GetTemplateValues(ctx, owner)
+	if err != nil {
+		return err
 	}
+	if m.Spec.Necessary.Raw != nil {
+		if err := kjson.UnmarshalCaseSensitivePreserveInts(m.Spec.Necessary.Raw, &templateValues.Necessary); err != nil {
+			return err
+		}
+	}
+	templateValues.Parameters = parameters
 
 	// Share command outputs with subsequent step templates within this PreAction.
 	if journal != nil {
@@ -292,50 +294,22 @@ func executePreActionCue(ctx context.Context, cueString string, obj *unstructure
 		}
 	}()
 
-	// Build CUE value
-	cueCtx := cuecontext.New()
-	inst := cueCtx.CompileString(cueString)
-
-	// Extract fields
-	resource := inst.LookupPath(cue.ParsePath("parameters.resource"))
-	apiversion, err := resource.LookupPath(cue.ParsePath("apiversion")).String()
+	inst := cuecontext.New().CompileString(cueString)
+	target, err := cueTarget(inst.LookupPath(cue.ParsePath("parameters.resource")), false)
 	if err != nil {
-		return fmt.Errorf("resource apiversion error: %w", err)
+		return err
 	}
-	kind, err := resource.LookupPath(cue.ParsePath("kind")).String()
-	if err != nil {
-		return fmt.Errorf("resource kind error: %w", err)
-	}
-	name, err := resource.LookupPath(cue.ParsePath("name")).String()
-	if err != nil {
-		return fmt.Errorf("resource name error: %w", err)
-	}
-	namespace, err := resource.LookupPath(cue.ParsePath("namespace")).String()
-	if err != nil {
-		return fmt.Errorf("resource namespace error: %w", err)
-	}
-
-	if obj.GetAPIVersion() != apiversion || obj.GetKind() != kind || obj.GetName() != name || obj.GetNamespace() != namespace {
+	if obj.GetAPIVersion() != target.GetAPIVersion() || obj.GetKind() != target.GetKind() || obj.GetName() != target.GetName() || obj.GetNamespace() != target.GetNamespace() {
 		return &status.Diagnostic{
 			Phase:        status.PhaseConfigValidation,
 			Controller:   "middlewareaction",
 			FailedObject: status.ObjectRefFromObject(obj, obj.GroupVersionKind()),
 			FieldPath:    "parameters.resource",
-			Expected: fmt.Sprintf("apiVersion=%s kind=%s namespace=%s name=%s",
-				apiversion,
-				kind,
-				namespace,
-				name,
-			),
-			Actual: fmt.Sprintf("apiVersion=%s kind=%s namespace=%s name=%s",
-				obj.GetAPIVersion(),
-				obj.GetKind(),
-				obj.GetNamespace(),
-				obj.GetName(),
-			),
-			Generation: m.Generation,
-			Cause:      fmt.Errorf("pre action CUE target resource does not match input object"),
-			Next:       "check the pre-action CUE parameters.resource block and the MiddlewareAction target object metadata",
+			Expected:     cueTargetDescription(target),
+			Actual:       cueTargetDescription(obj),
+			Generation:   m.Generation,
+			Cause:        fmt.Errorf("pre action CUE target resource does not match input object"),
+			Next:         "check the pre-action CUE parameters.resource block and the MiddlewareAction target object metadata",
 		}
 	}
 
@@ -349,29 +323,28 @@ func executePreActionCue(ctx context.Context, cueString string, obj *unstructure
 		return fmt.Errorf("inst to string error: %w", err)
 	}
 
-	cueMap := make(map[string]interface{})
-	err = kjson.UnmarshalCaseSensitivePreserveInts(cueJson, &cueMap)
-	if err != nil {
+	var cueMap map[string]any
+	if err := kjson.UnmarshalCaseSensitivePreserveInts(cueJson, &cueMap); err != nil {
 		return fmt.Errorf("unmarshal cue error: %w", err)
 	}
 
-	objMap := make(map[string]interface{})
-	err = kjson.UnmarshalCaseSensitivePreserveInts(objJson, &objMap)
-	if err != nil {
+	var objMap map[string]any
+	if err := kjson.UnmarshalCaseSensitivePreserveInts(objJson, &objMap); err != nil {
 		return fmt.Errorf("unmarshal obj error: %w", err)
 	}
 
-	patches := tools.MergeMap(objMap, cueMap)
-
-	patcheBytes, err := json.Marshal(patches)
+	patchBytes, err := json.Marshal(tools.MergeMap(objMap, cueMap))
 	if err != nil {
 		return fmt.Errorf("marshal patches error: %w", err)
 	}
 
-	err = json.Unmarshal(patcheBytes, obj)
-	if err != nil {
+	if err := json.Unmarshal(patchBytes, obj); err != nil {
 		return fmt.Errorf("unmarshal deployment error: %w", err)
 	}
 
 	return nil
+}
+
+func cueTargetDescription(obj *unstructured.Unstructured) string {
+	return fmt.Sprintf("apiVersion=%s kind=%s namespace=%s name=%s", obj.GetAPIVersion(), obj.GetKind(), obj.GetNamespace(), obj.GetName())
 }

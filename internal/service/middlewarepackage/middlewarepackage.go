@@ -22,6 +22,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -41,13 +43,13 @@ import (
 )
 
 func packageReleaseDigest(secret *corev1.Secret) string {
-	if secret == nil || secret.Data == nil {
+	if secret == nil || len(secret.Data[packages.Release]) == 0 {
 		return ""
 	}
-	b := secret.Data[packages.Release]
-	if len(b) == 0 {
-		return ""
-	}
+	return digestHex(secret.Data[packages.Release])
+}
+
+func digestHex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
@@ -76,133 +78,153 @@ func isTerminalInstallError(err error) bool {
 
 func normalizedPackageLabels(source map[string]string) map[string]string {
 	labels := make(map[string]string, len(source)+1)
-	for key, value := range source {
-		labels[key] = value
-	}
+	maps.Copy(labels, source)
 	labels[v1.LabelProject] = consts.ProjectOpenSaola
 	return labels
 }
 
-type packageUsage struct {
-	Kind      string
-	Namespace string
-	Name      string
-	Baseline  string
-	State     string
-}
-
-func findPackageUsages(ctx context.Context, cli client.Client, packageName string) ([]packageUsage, error) {
+func packageUsageMessage(ctx context.Context, cli client.Client, packageName string) (string, error) {
 	selector := client.MatchingLabels{v1.LabelPackageName: packageName}
-	var usages []packageUsage
-
-	reader := apply.NewManagedResourceWriter(cli).Reader
+	reader := apply.ManagedResourceReader(cli)
+	type usage struct{ key, description string }
+	var usages []usage
+	add := func(kind string, meta metav1.Object, baseline string, state v1.State) {
+		name := meta.GetNamespace() + "/" + meta.GetName()
+		var fields []string
+		if baseline != "" {
+			fields = append(fields, "baseline="+baseline)
+		}
+		if state != "" {
+			fields = append(fields, "state="+string(state))
+		}
+		text := " " + kind + " " + name
+		if len(fields) > 0 {
+			text += "(" + strings.Join(fields, ",") + ")"
+		}
+		usages = append(usages, usage{kind + "/" + name, text})
+	}
 	var middlewares v1.MiddlewareList
 	if err := reader.List(ctx, &middlewares, selector); err != nil {
-		return nil, fmt.Errorf("list Middleware by package %q: %w", packageName, err)
+		return "", fmt.Errorf("list Middleware by package %q: %w", packageName, err)
 	}
-	for _, item := range middlewares.Items {
-		usages = append(usages, packageUsage{
-			Kind:      "middleware",
-			Namespace: item.Namespace,
-			Name:      item.Name,
-			Baseline:  item.Spec.Baseline,
-			State:     string(item.Status.State),
-		})
+	for i := range middlewares.Items {
+		item := &middlewares.Items[i]
+		add("middleware", item, item.Spec.Baseline, item.Status.State)
 	}
-
 	var operators v1.MiddlewareOperatorList
 	if err := reader.List(ctx, &operators, selector); err != nil {
-		return nil, fmt.Errorf("list MiddlewareOperator by package %q: %w", packageName, err)
+		return "", fmt.Errorf("list MiddlewareOperator by package %q: %w", packageName, err)
 	}
-	for _, item := range operators.Items {
-		usages = append(usages, packageUsage{
-			Kind:      "middlewareoperator",
-			Namespace: item.Namespace,
-			Name:      item.Name,
-			Baseline:  item.Spec.Baseline,
-			State:     string(item.Status.State),
-		})
+	for i := range operators.Items {
+		item := &operators.Items[i]
+		add("middlewareoperator", item, item.Spec.Baseline, item.Status.State)
 	}
-
-	sort.Slice(usages, func(i, j int) bool {
-		left := usages[i].Kind + "/" + usages[i].Namespace + "/" + usages[i].Name
-		right := usages[j].Kind + "/" + usages[j].Namespace + "/" + usages[j].Name
-		return left < right
-	})
-	return usages, nil
-}
-
-func formatPackageUsageMessage(packageName string, usages []packageUsage) string {
 	if len(usages) == 0 {
-		return ""
+		return "", nil
 	}
+	sort.Slice(usages, func(i, j int) bool { return usages[i].key < usages[j].key })
 	var b strings.Builder
 	fmt.Fprintf(&b, "package %q is still used; uninstall deployed Middleware or MiddlewareOperator resources first:", packageName)
-	for _, usage := range usages {
-		fmt.Fprintf(&b, " %s %s/%s", usage.Kind, usage.Namespace, usage.Name)
-		if usage.Baseline != "" {
-			fmt.Fprintf(&b, "(baseline=%s", usage.Baseline)
-			if usage.State != "" {
-				fmt.Fprintf(&b, ",state=%s", usage.State)
-			}
-			b.WriteString(")")
-		} else if usage.State != "" {
-			fmt.Fprintf(&b, "(state=%s)", usage.State)
-		}
+	for _, u := range usages {
+		b.WriteString(u.description)
 	}
-	return b.String()
+	return b.String(), nil
 }
 
-func finalizePackageSecret(ctx context.Context, cli client.Client, secret *corev1.Secret, mp *v1.MiddlewarePackage) error {
-	if !controllerutil.ContainsFinalizer(secret, v1.FinalizerPackageSecret) {
+// A requested uninstall consumes the request if blocked. Deleting the Secret
+// must keep the finalizer and retry until the last user has gone.
+func uninstallPackage(ctx context.Context, cli client.Client, secret *corev1.Secret, mp *v1.MiddlewarePackage) error {
+	finalizing := secret.DeletionTimestamp != nil
+	if finalizing && !controllerutil.ContainsFinalizer(secret, v1.FinalizerPackageSecret) {
 		return nil
 	}
-
-	usages, usageErr := findPackageUsages(ctx, cli, secret.Name)
-	if usageErr != nil {
-		return usageErr
+	message, err := packageUsageMessage(ctx, cli, secret.Name)
+	if err != nil {
+		return err
 	}
-	if len(usages) > 0 {
-		if secret.Annotations == nil {
-			secret.Annotations = map[string]string{}
-		}
-		message := truncateBytes(formatPackageUsageMessage(secret.Name, usages), 1024)
+	if message != "" {
+		message = truncateBytes(message, 1024)
+		secret.Annotations = writableMetadata(secret.Annotations)
 		secret.Annotations[v1.AnnotationUninstallError] = message
+		if !finalizing {
+			delete(secret.Annotations, v1.LabelUnInstall)
+			markPackageProject(secret)
+		}
 		if err := k8s.UpdateSecret(ctx, cli, secret); err != nil {
 			log.FromContext(ctx).Error(err, "failed to update package uninstall error", "name", secret.Name)
 			return err
 		}
-		return fmt.Errorf("%s", message)
+		if finalizing {
+			return errors.New(message)
+		}
+		return nil
 	}
 
-	// A retry may observe the package already gone after a successful cleanup.
-	if mp != nil {
-		if err := handlePackageResources(ctx, cli, consts.HandleActionDelete, mp); err != nil {
-			return err
+	var patch client.Patch
+	if finalizing {
+		// A retry may observe the package already gone after a successful cleanup.
+		if mp != nil {
+			if err := handlePackageResources(ctx, cli, consts.HandleActionDelete, mp); err != nil {
+				return err
+			}
+			if err := client.IgnoreNotFound(k8s.DeleteMiddlewarePackage(ctx, cli, mp)); err != nil {
+				return err
+			}
 		}
-		if err := k8s.DeleteMiddlewarePackage(ctx, cli, mp); err != nil && !apiErrors.IsNotFound(err) {
-			return err
-		}
+		patch = client.MergeFromWithOptions(secret.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	} else if err := HandleResource(ctx, cli, consts.HandleActionDelete, secret.Name); err != nil {
+		return err
 	}
 
-	patch := client.MergeFromWithOptions(secret.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	if secret.Labels == nil {
-		secret.Labels = map[string]string{}
-	}
+	markPackageProject(secret)
 	secret.Labels[v1.LabelEnabled] = "false"
-	secret.Labels[v1.LabelProject] = consts.ProjectOpenSaola
-	if secret.Annotations != nil {
-		delete(secret.Annotations, v1.LabelUnInstall)
-		delete(secret.Annotations, v1.AnnotationInstallDigest)
-		delete(secret.Annotations, v1.AnnotationInstallError)
-		delete(secret.Annotations, v1.AnnotationUninstallError)
-	}
-	controllerutil.RemoveFinalizer(secret, v1.FinalizerPackageSecret)
-	if err := cli.Patch(ctx, secret, patch); err != nil {
+	delete(secret.Annotations, v1.LabelUnInstall)
+	delete(secret.Annotations, v1.AnnotationInstallDigest)
+	delete(secret.Annotations, v1.AnnotationInstallError)
+	delete(secret.Annotations, v1.AnnotationUninstallError)
+	if finalizing {
+		controllerutil.RemoveFinalizer(secret, v1.FinalizerPackageSecret)
+		if err := cli.Patch(ctx, secret, patch); err != nil {
+			return err
+		}
+	} else if err := k8s.UpdateSecret(ctx, cli, secret); err != nil {
+		log.FromContext(ctx).Error(err, "failed to update package resource", "name", secret.Name)
 		return err
 	}
 	packages.InvalidatePackageCache(secret.Name)
 	return nil
+}
+
+func writableMetadata(values map[string]string) map[string]string {
+	if values == nil {
+		return map[string]string{}
+	}
+	return values
+}
+
+func markPackageProject(secret *corev1.Secret) {
+	secret.Labels = writableMetadata(secret.Labels)
+	secret.Labels[v1.LabelProject] = consts.ProjectOpenSaola
+}
+
+func packageCatalog(files map[string][]byte) v1.Catalog {
+	var c v1.Catalog
+	dirs := map[string]*[]string{
+		"crds":           &c.Crds,
+		"baselines":      &c.Baselines,
+		"configurations": &c.Configurations,
+		"actions":        &c.Actions,
+	}
+	for path := range files {
+		dir, file, _ := strings.Cut(path, "/")
+		if entries := dirs[dir]; entries != nil && file != "" {
+			*entries = append(*entries, file)
+		}
+	}
+	for _, entries := range dirs {
+		slices.Sort(*entries)
+	}
+	return c
 }
 
 func Check(ctx context.Context, cli client.Client, mp *v1.MiddlewarePackage) error {
@@ -217,9 +239,7 @@ func Check(ctx context.Context, cli client.Client, mp *v1.MiddlewarePackage) err
 	conditionChecked := status.GetCondition(ctx, &mp.Status.Conditions, v1.CondTypeChecked)
 	if conditionChecked.Status != metav1.ConditionTrue || conditionChecked.ObservedGeneration < mp.Generation {
 		conditionChecked.Success(ctx, mp.Generation)
-		if err := k8s.UpdateMiddlewarePackageStatus(ctx, cli, mp); err != nil {
-			return err
-		}
+		return k8s.UpdateMiddlewarePackageStatus(ctx, cli, mp)
 	}
 
 	return nil
@@ -232,7 +252,7 @@ func HandleSecret(ctx context.Context, cli client.Client, secret *corev1.Secret,
 		defer unlock()
 		if secret.DeletionTimestamp == nil {
 			fresh := new(corev1.Secret)
-			if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKeyFromObject(secret), fresh); err != nil {
+			if err := apply.ManagedResourceReader(cli).Get(ctx, client.ObjectKeyFromObject(secret), fresh); err != nil {
 				return client.IgnoreNotFound(err)
 			}
 			if fresh.UID != secret.UID || packageComponent(fresh) != component {
@@ -246,10 +266,9 @@ func HandleSecret(ctx context.Context, cli client.Client, secret *corev1.Secret,
 			}
 		}
 	}
-	// 1. Get MiddlewarePackage
 	reader := client.Reader(cli)
 	if secret.DeletionTimestamp != nil || act == consts.HandleActionDelete {
-		reader = apply.NewManagedResourceWriter(cli).Reader
+		reader = apply.ManagedResourceReader(cli)
 	}
 	mp := new(v1.MiddlewarePackage)
 	err := reader.Get(ctx, client.ObjectKey{Name: secret.Name}, mp)
@@ -261,7 +280,7 @@ func HandleSecret(ctx context.Context, cli client.Client, secret *corev1.Secret,
 	switch act {
 	case consts.HandleActionPublish, consts.HandleActionUpdate:
 		if secret.GetDeletionTimestamp() != nil {
-			return finalizePackageSecret(ctx, cli, secret, mp)
+			return uninstallPackage(ctx, cli, secret, mp)
 		}
 
 		// If MiddlewarePackage already registered and no install/uninstall
@@ -269,22 +288,21 @@ func HandleSecret(ctx context.Context, cli client.Client, secret *corev1.Secret,
 		// loading all 600+ packages into memory on every pod restart.
 		_, hasInstall := secret.Annotations[v1.LabelInstall]
 		_, hasUnInstall := secret.Annotations[v1.LabelUnInstall]
-		if mp != nil && !hasInstall && !hasUnInstall && secret.Annotations[pendingSwitch] == "" {
+		pending := secret.Annotations[pendingSwitch] != ""
+		if mp != nil && !hasInstall && !hasUnInstall && !pending {
 			return nil
 		}
 
 		// Recovery uses the recorded preimages, including when the archive no
 		// longer parses. Registration was completed before pendingSwitch was set.
-		if secret.Annotations[pendingSwitch] != "" && (hasInstall || !hasUnInstall) {
+		if pending && (hasInstall || !hasUnInstall) {
 			return activatePackage(ctx, cli, secret)
 		}
 		if hasInstall && secret.Annotations[v1.AnnotationInstallError] != "" && secret.Annotations[v1.AnnotationInstallDigest] == packageReleaseDigest(secret) {
 			return nil
 		}
 
-		// Get package
-		var pkg *packages.Package
-		pkg, err = packages.Get(ctx, cli, secret.Name)
+		pkg, err := packages.Get(ctx, cli, secret.Name)
 		if err == nil && (pkg.Metadata.Name == "" || pkg.Metadata.Version == "") {
 			err = fmt.Errorf("%w: metadata.yaml requires name and version", packages.ErrInvalidArchive)
 		}
@@ -294,34 +312,6 @@ func HandleSecret(ctx context.Context, cli client.Client, secret *corev1.Secret,
 			}
 			return err
 		}
-
-		var (
-			crds           []string
-			baselines      []string
-			actions        []string
-			configurations []string
-		)
-
-		for path := range pkg.Files {
-			dir, file, ok := strings.Cut(path, "/")
-			if !ok || file == "" {
-				continue
-			}
-			switch dir {
-			case "crds":
-				crds = append(crds, file)
-			case "baselines":
-				baselines = append(baselines, file)
-			case "actions":
-				actions = append(actions, file)
-			case "configurations":
-				configurations = append(configurations, file)
-			}
-		}
-		sort.Strings(crds)
-		sort.Strings(baselines)
-		sort.Strings(actions)
-		sort.Strings(configurations)
 
 		mp = &v1.MiddlewarePackage{
 			TypeMeta: metav1.TypeMeta{
@@ -338,70 +328,22 @@ func HandleSecret(ctx context.Context, cli client.Client, secret *corev1.Secret,
 				Owner:       pkg.Metadata.Owner,
 				Type:        pkg.Metadata.Type,
 				Description: pkg.Metadata.Description,
-				Catalog: v1.Catalog{
-					Crds:           crds,
-					Baselines:      baselines,
-					Configurations: configurations,
-					Actions:        actions,
-				},
+				Catalog:     packageCatalog(pkg.Files),
 			},
 		}
-
-		err = k8s.CreateMiddlewarePackage(ctx, cli, mp)
-		if err != nil && !apiErrors.IsAlreadyExists(err) {
-			return err
-		}
-		if apiErrors.IsAlreadyExists(err) {
-			err = k8s.UpdateMiddlewarePackage(ctx, cli, mp)
-			if err != nil {
+		if err := k8s.CreateMiddlewarePackage(ctx, cli, mp); apiErrors.IsAlreadyExists(err) {
+			if err := k8s.UpdateMiddlewarePackage(ctx, cli, mp); err != nil {
 				return err
 			}
+		} else if err != nil {
+			return err
 		}
 
-		if hasInstall || secret.Annotations[pendingSwitch] != "" {
+		if hasInstall || pending {
 			return activatePackage(ctx, cli, secret)
 		}
 		if hasUnInstall {
-			usages, usageErr := findPackageUsages(ctx, cli, secret.Name)
-			if usageErr != nil {
-				return usageErr
-			}
-			if len(usages) > 0 {
-				if secret.Annotations == nil {
-					secret.Annotations = map[string]string{}
-				}
-				secret.Annotations[v1.AnnotationUninstallError] = truncateBytes(formatPackageUsageMessage(secret.Name, usages), 1024)
-				delete(secret.Annotations, v1.LabelUnInstall)
-				if secret.Labels == nil {
-					secret.Labels = map[string]string{}
-				}
-				secret.Labels[v1.LabelProject] = consts.ProjectOpenSaola
-				if err = k8s.UpdateSecret(ctx, cli, secret); err != nil {
-					log.FromContext(ctx).Error(err, "failed to update package uninstall error", "name", secret.Name)
-					return err
-				}
-				return nil
-			}
-
-			err = HandleResource(ctx, cli, consts.HandleActionDelete, secret.Name)
-			if err != nil {
-				return err
-			}
-			if secret.Labels == nil {
-				secret.Labels = map[string]string{}
-			}
-			secret.Labels[v1.LabelEnabled] = "false"
-			secret.Labels[v1.LabelProject] = consts.ProjectOpenSaola
-			delete(secret.Annotations, v1.LabelUnInstall)
-			delete(secret.Annotations, v1.AnnotationInstallDigest)
-			delete(secret.Annotations, v1.AnnotationInstallError)
-			delete(secret.Annotations, v1.AnnotationUninstallError)
-			err = k8s.UpdateSecret(ctx, cli, secret)
-			if err != nil {
-				log.FromContext(ctx).Error(err, "failed to update package resource", "name", secret.Name)
-				return err
-			}
-			packages.InvalidatePackageCache(secret.Name)
+			return uninstallPackage(ctx, cli, secret, mp)
 		}
 
 	case consts.HandleActionDelete:
@@ -416,12 +358,12 @@ func HandleSecret(ctx context.Context, cli client.Client, secret *corev1.Secret,
 		if !apiErrors.IsNotFound(err) {
 			return err
 		}
-		usages, err := findPackageUsages(ctx, cli, mp.Name)
+		message, err := packageUsageMessage(ctx, cli, mp.Name)
 		if err != nil {
 			return err
 		}
-		if len(usages) != 0 {
-			return fmt.Errorf("%s", formatPackageUsageMessage(mp.Name, usages))
+		if message != "" {
+			return errors.New(message)
 		}
 		if err := client.IgnoreNotFound(k8s.DeleteMiddlewarePackage(ctx, cli, mp)); err != nil {
 			return err
@@ -436,13 +378,11 @@ func HandleSecret(ctx context.Context, cli client.Client, secret *corev1.Secret,
 func HandleResource(ctx context.Context, cli client.Client, act consts.HandleAction, secretName string) error {
 	if act == consts.HandleActionPublish {
 		secret := new(corev1.Secret)
-		if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Namespace: packages.DataNamespace, Name: secretName}, secret); err != nil {
+		if err := apply.ManagedResourceReader(cli).Get(ctx, client.ObjectKey{Namespace: packages.DataNamespace, Name: secretName}, secret); err != nil {
 			return err
 		}
 		before := secret.DeepCopy()
-		if secret.Annotations == nil {
-			secret.Annotations = map[string]string{}
-		}
+		secret.Annotations = writableMetadata(secret.Annotations)
 		secret.Annotations[v1.LabelInstall] = "true"
 		if err := cli.Patch(ctx, secret, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 			return err
@@ -450,7 +390,7 @@ func HandleResource(ctx context.Context, cli client.Client, act consts.HandleAct
 		return HandleSecret(ctx, cli, secret, act)
 	}
 	mp := new(v1.MiddlewarePackage)
-	if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Name: secretName}, mp); err != nil {
+	if err := apply.ManagedResourceReader(cli).Get(ctx, client.ObjectKey{Name: secretName}, mp); err != nil {
 		return err
 	}
 	return handlePackageResources(ctx, cli, act, mp)
@@ -459,7 +399,7 @@ func HandleResource(ctx context.Context, cli client.Client, act consts.HandleAct
 // The archive supplies the name only. Ownership and delete preconditions must
 // come from the current API object, which may have been replaced by a newer package.
 func deletePackageResource(ctx context.Context, cli client.Client, mp *v1.MiddlewarePackage, name string, live client.Object) error {
-	if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Name: name}, live); err != nil {
+	if err := apply.ManagedResourceReader(cli).Get(ctx, client.ObjectKey{Name: name}, live); err != nil {
 		return client.IgnoreNotFound(err)
 	}
 	return retireDefinition(ctx, cli, mp, live, false)
@@ -491,7 +431,7 @@ func retireDefinition(ctx context.Context, cli client.Client, mp *v1.MiddlewareP
 		}
 		current := new(metav1.PartialObjectMetadata)
 		current.SetGroupVersionKind(gvk)
-		if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKeyFromObject(live), current); err != nil {
+		if err := apply.ManagedResourceReader(cli).Get(ctx, client.ObjectKeyFromObject(live), current); err != nil {
 			return client.IgnoreNotFound(err)
 		}
 		if current.UID == uid {

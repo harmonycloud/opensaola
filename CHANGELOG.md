@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-15
+
+### Changed
+- Consolidate definition controllers and share resource reconciliation and workload diagnostics across controllers.
+- `Middleware` and `MiddlewareOperator` keep the latest package upgrade in one `Updating` condition. Its message identifies the target version and, when known, the source version. Ordinary reconciliation preserves the result.
+- `Updating=True` now confirms publication of the target resources. Check the workload rollout and application separately. The existing `middleware.cn/pending-upgrade` annotation tracks publication across retries and controller restarts.
+
+### Fixed
+- Record a rejected target installation as `Updating=False` with reason `UpdatingFailed` before clearing the request. An instance still serving the previous version can remain `Available`.
+- Keep the cause of a failed publication visible during retries. A successful retry replaces the failure with `UpdatingSuccess`.
+
+### Compatibility
+- The controller image includes [Saola CLI v1.2.0](https://github.com/harmonycloud/saola-cli/releases/tag/v1.2.0). Update external CLI installations used by automation to check the actual package version and baseline. With saola-cli v1.1.0, `upgrade --wait` can exit successfully when an old instance remains available after a rejection. See the [upgrade guide](docs/upgrade-guide.md#upgrade-results).
+
 ## [1.6.0] - 2026-12-09
 
 ### Added

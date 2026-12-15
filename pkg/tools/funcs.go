@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"sort"
@@ -75,9 +76,7 @@ func funcMap() template.FuncMap {
 		"toCue": toCue,
 	}
 
-	for k, v := range extra {
-		f[k] = v
-	}
+	maps.Copy(f, extra)
 
 	return f
 }
@@ -130,10 +129,8 @@ func fromYAMLArray(str string) []interface{} {
 //
 // This is designed to be called from a template.
 func toTOML(v interface{}) string {
-	b := bytes.NewBuffer(nil)
-	e := toml.NewEncoder(b)
-	err := e.Encode(v)
-	if err != nil {
+	var b bytes.Buffer
+	if err := toml.NewEncoder(&b).Encode(v); err != nil {
 		return err.Error()
 	}
 	return b.String()
@@ -189,34 +186,25 @@ func toCue(data interface{}) string {
 	// Recursively process the data structure.
 	var writeCue func(interface{})
 	writeCue = func(v interface{}) {
-		if v == nil {
+		rv := reflect.ValueOf(v)
+		for rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface {
+			rv = rv.Elem()
+		}
+		if !rv.IsValid() || (rv.Kind() == reflect.Slice && rv.IsNil()) {
 			buf.WriteString("null")
 			return
-		}
-
-		rv := reflect.ValueOf(v)
-		for rv.Kind() == reflect.Ptr || rv.Kind() == reflect.Interface {
-			if rv.IsNil() {
-				buf.WriteString("null")
-				return
-			}
-			rv = rv.Elem()
 		}
 
 		switch rv.Kind() {
 		case reflect.Map:
 			buf.WriteString("{")
-			rawKeys := rv.MapKeys()
 			type mapEntry struct {
 				keyStr string
 				val    reflect.Value
 			}
-			entries := make([]mapEntry, 0, len(rawKeys))
-			for _, key := range rawKeys {
-				entries = append(entries, mapEntry{
-					keyStr: fmt.Sprint(key.Interface()),
-					val:    rv.MapIndex(key),
-				})
+			entries := make([]mapEntry, 0, rv.Len())
+			for _, key := range rv.MapKeys() {
+				entries = append(entries, mapEntry{keyStr: fmt.Sprint(key.Interface()), val: rv.MapIndex(key)})
 			}
 			sort.Slice(entries, func(i, j int) bool {
 				return entries[i].keyStr < entries[j].keyStr
@@ -232,12 +220,8 @@ func toCue(data interface{}) string {
 			buf.WriteString("}")
 
 		case reflect.Slice, reflect.Array:
-			if rv.Kind() == reflect.Slice && rv.IsNil() {
-				buf.WriteString("null")
-				return
-			}
 			buf.WriteString("[")
-			for i := 0; i < rv.Len(); i++ {
+			for i := range rv.Len() {
 				writeCue(rv.Index(i).Interface())
 				if i < rv.Len()-1 {
 					buf.WriteString(", ")
@@ -257,21 +241,13 @@ func toCue(data interface{}) string {
 		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
 			buf.WriteString(strconv.FormatUint(rv.Uint(), 10))
 
-		case reflect.Float32:
+		case reflect.Float32, reflect.Float64:
 			f := rv.Float()
 			if math.IsNaN(f) || math.IsInf(f, 0) {
 				buf.WriteString("null")
-				return
+			} else {
+				buf.WriteString(strconv.FormatFloat(f, 'g', -1, rv.Type().Bits()))
 			}
-			buf.WriteString(strconv.FormatFloat(f, 'g', -1, 32))
-
-		case reflect.Float64:
-			f := rv.Float()
-			if math.IsNaN(f) || math.IsInf(f, 0) {
-				buf.WriteString("null")
-				return
-			}
-			buf.WriteString(strconv.FormatFloat(f, 'g', -1, 64))
 
 		default:
 			buf.WriteString(literal.String.Quote(fmt.Sprint(rv.Interface())))
@@ -289,14 +265,10 @@ const recursionMaxNums = 1000
 func includeFun(t *template.Template, includedNames map[string]int) func(string, interface{}) (string, error) {
 	return func(name string, data interface{}) (string, error) {
 		var buf strings.Builder
-		if v, ok := includedNames[name]; ok {
-			if v > recursionMaxNums {
-				return "", fmt.Errorf("rendering template has a nested reference name: %s: %w", name, fmt.Errorf("unable to execute template"))
-			}
-			includedNames[name]++
-		} else {
-			includedNames[name] = 1
+		if includedNames[name] > recursionMaxNums {
+			return "", fmt.Errorf("rendering template has a nested reference name: %s: %w", name, fmt.Errorf("unable to execute template"))
 		}
+		includedNames[name]++
 		err := t.ExecuteTemplate(&buf, name, data)
 		includedNames[name]--
 		return buf.String(), err

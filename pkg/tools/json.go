@@ -21,7 +21,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -45,163 +47,123 @@ func decodeMergeJSON(data []byte, into any) error {
 	return decoder.Decode(into)
 }
 
+func marshalPair(old, new any) ([]byte, []byte, error) {
+	a, err := json.Marshal(old)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to marshal old object: %w", err)
+	}
+	b, err := json.Marshal(new)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to marshal new object: %w", err)
+	}
+	return a, b, nil
+}
+
+// Merges preserve number tokens. Comparisons retain json.Unmarshal's
+// float64 semantics, including its type errors for the requested shape.
+func decodePair[T any](old, new []byte, decode func([]byte, any) error) (a, b T, err error) {
+	if err := decode(old, &a); err != nil {
+		return a, b, fmt.Errorf("failed to unmarshal old object: %w", err)
+	}
+	if err := decode(new, &b); err != nil {
+		return a, b, fmt.Errorf("failed to unmarshal new object: %w", err)
+	}
+	return a, b, nil
+}
+
 func StructMerge(old, new any, typo StructMergeType) error {
-	var (
-		err                             error
-		oldBytes, newBytes, resultBytes []byte
-		oldMap, newMap                  map[string]any
-		oldSlice, newSlice              []any
-	)
-
-	oldBytes, err = json.Marshal(old)
-	if err != nil {
-		return fmt.Errorf("failed to marshal old object: %w", err)
+	a, b, err := marshalPair(old, new)
+	if err != nil || string(a) == "null" {
+		return err
 	}
-	newBytes, err = json.Marshal(new)
-	if err != nil {
-		return fmt.Errorf("failed to marshal new object: %w", err)
+	if string(b) == "null" {
+		return decodeMergeJSON(a, new)
 	}
-
-	if string(oldBytes) == "null" && string(newBytes) == "null" {
-		return nil
-	} else if string(oldBytes) == "null" {
-		return nil
-	} else if string(newBytes) == "null" {
-		return decodeMergeJSON(oldBytes, new)
-	}
-
 	switch typo {
 	case StructMergeMapType:
-		err = decodeMergeJSON(oldBytes, &oldMap)
-		if err != nil {
-			return fmt.Errorf("failed to unmarshal old object: %w", err)
-		}
-		err = decodeMergeJSON(newBytes, &newMap)
-		if err != nil {
-			return fmt.Errorf("failed to unmarshal new object: %w", err)
-		}
-		result := MergeMap(oldMap, newMap)
-		resultBytes, err = json.Marshal(result)
-		if err != nil {
-			return fmt.Errorf("failed to marshal result: %w", err)
-		}
+		return mergeJSON(a, b, new, MergeMap)
 	case StructMergeArrayType:
-		err = decodeMergeJSON(oldBytes, &oldSlice)
-		if err != nil {
-			return fmt.Errorf("failed to unmarshal old object: %w", err)
-		}
-		err = decodeMergeJSON(newBytes, &newSlice)
-		if err != nil {
-			return fmt.Errorf("failed to unmarshal new object: %w", err)
-		}
-		result := MergeArray(oldSlice, newSlice)
-		resultBytes, err = json.Marshal(result)
-		if err != nil {
-			return fmt.Errorf("failed to marshal result: %w", err)
-		}
-
+		return mergeJSON(a, b, new, MergeArray)
+	default:
+		// Preserve the empty-input error for an unknown merge type.
+		return decodeMergeJSON(nil, new)
 	}
+}
 
-	return decodeMergeJSON(resultBytes, new)
+func mergeJSON[T any](old, new []byte, dst any, merge func(T, T) T) error {
+	a, b, err := decodePair[T](old, new, decodeMergeJSON)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(merge(a, b))
+	if err != nil {
+		return fmt.Errorf("failed to marshal result: %w", err)
+	}
+	return decodeMergeJSON(data, dst)
 }
 
 func MergeMap(old, new map[string]any) map[string]any {
 	if old == nil {
 		old = make(map[string]any, len(new))
 	}
-	for k, v := range new {
-		switch v.(type) {
+	for key, v := range new {
+		switch item := v.(type) {
 		case map[string]any:
-			if old[k] == nil {
-				old[k] = v
-			} else {
-				oldMap, oldOK := old[k].(map[string]any)
-				newMap, newOK := v.(map[string]any)
-				if !oldOK || !newOK {
-					old[k] = v
-				} else {
-					old[k] = MergeMap(oldMap, newMap)
-				}
+			if prev, ok := old[key].(map[string]any); ok {
+				v = MergeMap(prev, item)
 			}
 		case []any:
-			if old[k] == nil {
-				old[k] = v
-			} else {
-				oldArray, oldOK := old[k].([]any)
-				newArray, newOK := v.([]any)
-				if !oldOK || !newOK {
-					old[k] = v
-				} else {
-					old[k] = MergeArray(oldArray, newArray)
-				}
+			if prev, ok := old[key].([]any); ok {
+				v = MergeArray(prev, item)
 			}
-		default:
-			old[k] = v
 		}
+		old[key] = v
 	}
 	return old
 }
 
 func MergeMapString(old, new map[string]string) map[string]string {
-	for k, v := range new {
-		if old[k] == "" {
-			old[k] = v
-		} else {
-			old[k] = v
-		}
-	}
+	maps.Copy(old, new)
 	return old
-
 }
 
 var ArrayStructKey = []string{"name", "serviceAccountName"}
 
 func MergeArray(old, new []any) []any {
-	for newIdx, v := range new {
-		switch v.(type) {
-		case map[string]any:
-			// If old contains a map with the same name, merge them
-			if v, ok := v.(map[string]any); ok {
-				var (
-					found    bool
-					keyFound bool
-				)
-				for oldIdx, o := range old {
-					if o, ok := o.(map[string]any); ok {
-						for _, ask := range ArrayStructKey {
-							_, ok1 := o[ask]
-							_, ok2 := v[ask]
-							if ok1 && ok2 {
-								keyFound = true
-								if reflect.DeepEqual(o[ask], v[ask]) {
-									old[oldIdx] = MergeMap(o, v)
-									found = true
-									break
-								}
-							}
-						}
-					}
+	for i, v := range new {
+		item, ok := v.(map[string]any)
+		if !ok {
+			old = new
+			continue
+		}
+		// Merge every matching element. Even a nonmatching shared key
+		// rules out a positional update.
+		shared, matched := false, false
+		for j, previous := range old {
+			obj, _ := previous.(map[string]any)
+			for _, key := range ArrayStructKey {
+				a, aOK := obj[key]
+				b, bOK := item[key]
+				if !aOK || !bOK {
+					continue
 				}
-				if !keyFound {
-					if len(old) >= newIdx+1 {
-						oldMap, ok := old[newIdx].(map[string]any)
-						if !ok {
-							old[newIdx] = v
-						} else {
-							old[newIdx] = MergeMap(oldMap, v)
-						}
-					} else {
-						old = append(old, v)
-					}
-				} else if !found {
-					old = append(old, v)
+				shared = true
+				if reflect.DeepEqual(a, b) {
+					old[j] = MergeMap(obj, item)
+					matched = true
+					break
 				}
 			}
-		default:
-			// If the value exists, don't add duplicates
-			if len(new) > 0 {
-				old = new
-			}
+		}
+		if matched {
+			continue
+		}
+		if shared || i >= len(old) {
+			old = append(old, item)
+		} else if previous, ok := old[i].(map[string]any); ok {
+			old[i] = MergeMap(previous, item)
+		} else {
+			old[i] = item
 		}
 	}
 	return old
@@ -259,89 +221,45 @@ func CompareJson(ctx context.Context, new, old any) (isSame bool, err error) {
 	return true, nil
 }
 
-func recursionHandleNode(key string, node gjson.Result, jsonMap map[string]interface{}) {
-	if node.Type == gjson.JSON {
-		if node.IsObject() {
-			// If it's a JSON object, recursively process each field
-			for s, result := range node.Map() {
-				if strings.Contains(s, ".") {
-					s = strings.ReplaceAll(s, ".", "\\.") // escape `.`
-				}
-				recursionHandleNode(key+"."+s, result, jsonMap)
-			}
-		} else if node.IsArray() {
-			// If it's an array, check if it's a struct array; if so, sort by `name` field
-			array := node.Array()
-			if isStructArray(array) {
-				array = sortStructArrayByName(array) // sort struct array by name
-			} else {
-				array = sortArray(array) // sort the array
-			}
-			for i, r := range array {
-				recursionHandleNode(fmt.Sprintf("%s.%d", key, i), r, jsonMap)
-			}
+func recursionHandleNode(key string, node gjson.Result, jsonMap map[string]any) {
+	switch {
+	case node.IsObject():
+		for name, child := range node.Map() {
+			recursionHandleNode(key+"."+strings.ReplaceAll(name, ".", "\\."), child, jsonMap)
 		}
-	} else {
-		// Store non-object/non-array leaf values directly into the result
+	case node.IsArray():
+		array := node.Array()
+		sortJSONElements(array)
+		for i, child := range array {
+			recursionHandleNode(fmt.Sprintf("%s.%d", key, i), child, jsonMap)
+		}
+	case node.Type != gjson.JSON:
 		jsonMap[key[1:]] = node.Value()
 	}
 }
 
-func isStructArray(array []gjson.Result) bool {
-	for _, item := range array {
-		if !item.IsObject() {
-			return false
-		}
-		if _, exists := item.Map()["name"]; !exists {
-			return false
-		}
-	}
-	return true
-}
-
-func sortStructArrayByName(array []gjson.Result) []gjson.Result {
-	// Sort struct elements in the array by the `name` field
-	sort.Slice(array, func(i, j int) bool {
-		nameI := array[i].Get("name").String()
-		nameJ := array[j].Get("name").String()
-		return nameI < nameJ
+func sortJSONElements(array []gjson.Result) {
+	byName := !slices.ContainsFunc(array, func(item gjson.Result) bool {
+		_, named := item.Map()["name"]
+		return !item.IsObject() || !named
 	})
-	return array
-}
-
-func sortArray(array []gjson.Result) []gjson.Result {
-	// Create an array with original indices for sorting
-	sortableArray := make([]struct {
-		index int
-		value string
-		node  gjson.Result
-	}, len(array))
-
-	for i, elem := range array {
-		// Serialize each element in the array to a string
-		sortableArray[i] = struct {
-			index int
-			value string
-			node  gjson.Result
-		}{
-			index: i,
-			value: generateComparableKey(elem.Value()),
-			node:  elem,
-		}
+	if byName {
+		sort.Slice(array, func(i, j int) bool { return array[i].Get("name").String() < array[j].Get("name").String() })
+		return
 	}
-
-	// Sort the serialized strings
-	sort.Slice(sortableArray, func(i, j int) bool {
-		return sortableArray[i].value < sortableArray[j].value
-	})
-
-	// Build the sorted result
-	sortedArray := make([]gjson.Result, len(array))
-	for i, elem := range sortableArray {
-		sortedArray[i] = elem.node
+	// Serialize each unnamed element only once.
+	type element struct {
+		key  string
+		node gjson.Result
 	}
-
-	return sortedArray
+	items := make([]element, len(array))
+	for i, node := range array {
+		items[i] = element{generateComparableKey(node.Value()), node}
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].key < items[j].key })
+	for i, item := range items {
+		array[i] = item.node
+	}
 }
 
 // ParseJsonkvToMap parses a JSON key-value pair into a map.
@@ -358,110 +276,34 @@ func ParseJsonkvToMap(ctx context.Context, mp map[string]interface{}, key string
 }
 
 func StructCompare(old, new any, typo StructMergeType) (bool, error) {
-	var (
-		err      error
-		oldBytes []byte
-		newBytes []byte
-		oldMap   map[string]any
-		newMap   map[string]any
-		oldSlice []any
-		newSlice []any
-	)
-
-	// Serialize the old object
-	oldBytes, err = json.Marshal(old)
+	a, b, err := marshalPair(old, new)
 	if err != nil {
-		return false, fmt.Errorf("failed to marshal old object: %w", err)
+		return false, err
 	}
-
-	// Serialize the new object
-	newBytes, err = json.Marshal(new)
-	if err != nil {
-		return false, fmt.Errorf("failed to marshal new object: %w", err)
-	}
-
-	// If both objects are null, consider them the same
-	if string(oldBytes) == "null" && string(newBytes) == "null" {
-		return true, nil
-	}
-
-	// Compare based on type
+	// At the root, null and an empty collection of the selected shape
+	// compare equal. Nested null values remain distinct from collections.
 	switch typo {
 	case StructMergeMapType:
-		// Unmarshal to map
-		err = json.Unmarshal(oldBytes, &oldMap)
-		if err != nil {
-			return false, fmt.Errorf("failed to unmarshal old object: %w", err)
-		}
-		err = json.Unmarshal(newBytes, &newMap)
-		if err != nil {
-			return false, fmt.Errorf("failed to unmarshal new object: %w", err)
-		}
-
-		// Compare whether the maps are the same
-		if !compareMap(oldMap, newMap) {
-			return false, nil
-		}
-
+		left, right, err := decodePair[map[string]any](a, b, json.Unmarshal)
+		return err == nil && maps.EqualFunc(left, right, equalJSONValue), err
 	case StructMergeArrayType:
-		// Unmarshal to slice
-		err = json.Unmarshal(oldBytes, &oldSlice)
-		if err != nil {
-			return false, fmt.Errorf("failed to unmarshal old object: %w", err)
-		}
-		err = json.Unmarshal(newBytes, &newSlice)
-		if err != nil {
-			return false, fmt.Errorf("failed to unmarshal new object: %w", err)
-		}
-
-		// Compare whether the slices are the same
-		if !compareSlice(oldSlice, newSlice) {
-			return false, nil
-		}
-	}
-
-	return true, nil
-}
-
-// compareMap compares two maps for equality.
-func compareMap(oldMap, newMap map[string]any) bool {
-	if len(oldMap) != len(newMap) {
-		return false
-	}
-	for k, v := range oldMap {
-		if newV, ok := newMap[k]; !ok || !compareValue(v, newV) {
-			return false
-		}
-	}
-	return true
-}
-
-// compareSlice compares two slices for equality.
-func compareSlice(oldSlice, newSlice []any) bool {
-	if len(oldSlice) != len(newSlice) {
-		return false
-	}
-	for i := range oldSlice {
-		if !compareValue(oldSlice[i], newSlice[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-// compareValue compares two values for equality.
-func compareValue(oldVal, newVal any) bool {
-	switch old := oldVal.(type) {
-	case map[string]any:
-		if new, ok := newVal.(map[string]any); ok {
-			return compareMap(old, new)
-		}
-	case []any:
-		if new, ok := newVal.([]any); ok {
-			return compareSlice(old, new)
-		}
+		left, right, err := decodePair[[]any](a, b, json.Unmarshal)
+		return err == nil && slices.EqualFunc(left, right, equalJSONValue), err
 	default:
-		return old == newVal
+		return true, nil
 	}
-	return false
+}
+
+// Values decoded by json.Unmarshal are trees of maps, slices and comparable scalars.
+func equalJSONValue(a, b any) bool {
+	switch v := a.(type) {
+	case map[string]any:
+		other, ok := b.(map[string]any)
+		return ok && maps.EqualFunc(v, other, equalJSONValue)
+	case []any:
+		other, ok := b.([]any)
+		return ok && slices.EqualFunc(v, other, equalJSONValue)
+	default:
+		return a == b
+	}
 }

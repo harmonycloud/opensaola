@@ -92,18 +92,7 @@ type APIVersions struct {
 // - An API version: "apps/v1", "batch/v1"
 // - A resource type: "apps/v1/Deployment", "batch/v1/Job"
 func (av *APIVersions) Has(apiVersionOrResource string) bool {
-	if av == nil {
-		return false
-	}
-	// First check if it is a resource type (format: "group/version/Kind")
-	if av.resources != nil && av.resources[apiVersionOrResource] {
-		return true
-	}
-	// Then check if it is an API version (format: "group/version" or "v1")
-	if av.versions != nil && av.versions[apiVersionOrResource] {
-		return true
-	}
-	return false
+	return av != nil && (av.resources[apiVersionOrResource] || av.versions[apiVersionOrResource])
 }
 
 func GetNecessaryGlobe(name, namespace, labels, annotations, packageName, middlewareName interface{}) map[string]interface{} {
@@ -121,7 +110,6 @@ const LintMode = false
 
 // TemplateParse parses and executes a template.
 func TemplateParse(ctx context.Context, temp string, templateValues *TemplateValues) (string, error) {
-	var err error
 	tpl := template.New(uuid.NewString()).
 		Funcs(sprig.FuncMap())
 
@@ -135,25 +123,14 @@ func TemplateParse(ctx context.Context, temp string, templateValues *TemplateVal
 	// Add the `required` function here so we can use lintMode
 	tplLog := log.FromContext(ctx).WithName("template")
 	funcMap["required"] = func(warn string, val interface{}) (interface{}, error) {
-		if val == nil {
-			if LintMode {
-				// Don't fail on missing required values when linting
-				tplLog.Info("Missing required value", "warning", warn)
-				return "", nil
-			}
-			return val, errors.New(warn)
-		} else if _, ok := val.(string); ok {
-			if val == "" {
-				if LintMode {
-					// Don't fail on missing required values when linting
-					tplLog.Info("Missing required value", "warning", warn)
-					return "", nil
-				}
-				return val, errors.New(warn)
-			}
+		if val != nil && val != "" {
+			return val, nil
 		}
-
-		return val, nil
+		if LintMode {
+			tplLog.Info("Missing required value", "warning", warn)
+			return "", nil
+		}
+		return val, errors.New(warn)
 	}
 
 	// Override sprig fail function for linting and wrapping message
@@ -171,61 +148,16 @@ func TemplateParse(ctx context.Context, temp string, templateValues *TemplateVal
 		funcMap["lookup"] = newLookupFunction(ctx)
 	}
 
-	// When DNS lookups are not enabled override the sprig function and return
-	// an empty string.
-	//if !e.EnableDNS {
-	//	funcMap["getHostByName"] = func(_ string) string {
-	//		return ""
-	//	}
-	//}
-
-	tpl, err = tpl.
-		Funcs(funcMap).
-		Parse(temp)
+	tpl, err := tpl.Funcs(funcMap).Parse(temp)
 	if err != nil {
 		return "", err
 	}
-	buf := bytes.NewBuffer([]byte{})
-	err = tpl.Execute(buf, templateValues)
-	if err != nil {
+	var buf bytes.Buffer
+	if err := tpl.Execute(&buf, templateValues); err != nil {
 		return "", err
 	}
-
 	return buf.String(), nil
 }
-
-// ReplaceQuotedNumbersAndBools replaces quoted numeric and boolean values in raw YAML data.
-//func ReplaceQuotedNumbersAndBools(yamlData []byte) []byte {
-//	// Regex to match single-quoted or double-quoted values
-//	re := regexp.MustCompile(`(?m)(?:(-?[ \t]*|[^\n:]+:[ \t]*)(?:('|"))([^'"\n]+)('|")?)`)
-//
-//	// Replacement function
-//	return []byte(re.ReplaceAllStringFunc(string(yamlData), func(match string) string {
-//		// Extract prefix, quote type, and value
-//		submatches := re.FindStringSubmatch(match)
-//		prefix := submatches[1] // prefix (key name or `- `)
-//		quote := submatches[2]  // quote type (single `'` or double `"`)
-//		value := submatches[3]  // value
-//
-//		// Try to convert to boolean
-//		if boolVal, err := strconv.ParseBool(value); err == nil {
-//			return fmt.Sprintf("%s%v", prefix, boolVal)
-//		}
-//
-//		// Try to convert to integer
-//		if intVal, err := strconv.Atoi(value); err == nil {
-//			return fmt.Sprintf("%s%d", prefix, intVal)
-//		}
-//
-//		// Try to convert to float
-//		if floatVal, err := strconv.ParseFloat(value, 64); err == nil {
-//			return fmt.Sprintf("%s%v", prefix, floatVal)
-//		}
-//
-//		// If conversion fails, keep the original value (including quotes)
-//		return fmt.Sprintf("%s%s%s%s", prefix, quote, value, quote)
-//	}))
-//}
 
 const TemplateValuesPreActionNameKey = "PreActionName"
 
@@ -243,12 +175,11 @@ type capabilitiesSnapshot struct {
 }
 
 var (
-	capabilitiesMu         sync.Mutex
-	cachedCapabilities     *capabilitiesSnapshot
-	capabilitiesRefreshing bool
-	capabilitiesRefreshCh  chan struct{}
-	capabilitiesEpoch      uint64
-	getDiscoveryClient     = func() (discovery.DiscoveryInterface, error) {
+	capabilitiesMu        sync.Mutex
+	cachedCapabilities    *capabilitiesSnapshot
+	capabilitiesRefreshCh chan struct{}
+	capabilitiesEpoch     uint64
+	getDiscoveryClient    = func() (discovery.DiscoveryInterface, error) {
 		return kubeclient.GetDiscoveryClient()
 	}
 	capabilitiesNow = time.Now
@@ -270,8 +201,6 @@ func emptyAPIVersions() *APIVersions {
 }
 
 func fetchCapabilitiesSnapshot(ctx context.Context, now time.Time) *capabilitiesSnapshot {
-	empty := emptyAPIVersions()
-
 	// Discovery is best-effort: environments without a kubeconfig (unit tests,
 	// CI) must still render templates. Mirror the tolerant behavior used for
 	// buildAPIVersions below instead of failing the whole render.
@@ -279,16 +208,16 @@ func fetchCapabilitiesSnapshot(ctx context.Context, now time.Time) *capabilities
 	if err != nil {
 		log.FromContext(ctx).Info("Failed to get discovery client, rendering with empty capabilities", "error", err)
 		return &capabilitiesSnapshot{
-			apiVersions: empty,
+			apiVersions: emptyAPIVersions(),
 			expiresAt:   now.Add(capabilitiesErrorTTL),
 		}
 	}
 
 	var kv KubeVersion
-	healthy := true
+	ttl := capabilitiesCacheTTL
 	if serverVersion, verr := disCli.ServerVersion(); verr != nil {
 		log.FromContext(ctx).Info("Failed to get server version, rendering with empty kube version", "error", verr)
-		healthy = false
+		ttl = capabilitiesErrorTTL
 	} else {
 		kv.Version = serverVersion.String()
 		kv.Major = serverVersion.Major
@@ -299,14 +228,10 @@ func fetchCapabilitiesSnapshot(ctx context.Context, now time.Time) *capabilities
 	apiVersions, err := buildAPIVersions(disCli)
 	if err != nil {
 		log.FromContext(ctx).Info("Failed to build API versions", "error", err)
-		apiVersions = empty
-		healthy = false
-	}
-
-	ttl := capabilitiesCacheTTL
-	if !healthy {
+		apiVersions = emptyAPIVersions()
 		ttl = capabilitiesErrorTTL
 	}
+
 	return &capabilitiesSnapshot{
 		kubeVersion: kv,
 		apiVersions: apiVersions,
@@ -323,8 +248,7 @@ func getCachedCapabilities(ctx context.Context) (KubeVersion, *APIVersions) {
 			capabilitiesMu.Unlock()
 			return kv, av
 		}
-		if capabilitiesRefreshing {
-			waitCh := capabilitiesRefreshCh
+		if waitCh := capabilitiesRefreshCh; waitCh != nil {
 			stale := cachedCapabilities
 			capabilitiesMu.Unlock()
 			select {
@@ -338,38 +262,29 @@ func getCachedCapabilities(ctx context.Context) (KubeVersion, *APIVersions) {
 			}
 		}
 
-		capabilitiesRefreshing = true
 		refreshCh := make(chan struct{})
 		capabilitiesRefreshCh = refreshCh
 		epoch := capabilitiesEpoch
 		capabilitiesMu.Unlock()
 
 		var snap *capabilitiesSnapshot
-		func() {
-			defer func() {
-				capabilitiesMu.Lock()
-				if snap != nil && capabilitiesEpoch == epoch {
-					cachedCapabilities = snap
-				}
-				capabilitiesRefreshing = false
-				capabilitiesRefreshCh = nil
-				close(refreshCh)
-				capabilitiesMu.Unlock()
-			}()
-			snap = fetchCapabilitiesSnapshot(ctx, now)
+		defer func() {
+			capabilitiesMu.Lock()
+			if snap != nil && capabilitiesEpoch == epoch {
+				cachedCapabilities = snap
+			}
+			capabilitiesRefreshCh = nil
+			close(refreshCh)
+			capabilitiesMu.Unlock()
 		}()
+		snap = fetchCapabilitiesSnapshot(ctx, now)
 		return snap.kubeVersion, snap.apiVersions
 	}
 }
 
 // buildAPIVersions retrieves all API versions and resources from the Discovery Client.
 func buildAPIVersions(disCli discovery.DiscoveryInterface) (*APIVersions, error) {
-	av := &APIVersions{
-		versions:  make(map[string]bool),
-		resources: make(map[string]bool),
-	}
-
-	// 1. Get all API groups
+	av := emptyAPIVersions()
 	apiGroups, err := disCli.ServerGroups()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get server groups: %w", err)
@@ -381,10 +296,6 @@ func buildAPIVersions(disCli discovery.DiscoveryInterface) (*APIVersions, error)
 			groupVersion := version.GroupVersion
 			// Add API version to the set
 			av.versions[groupVersion] = true
-			// For core/v1, also add "v1" as an alias
-			if groupVersion == "v1" {
-				av.versions["v1"] = true
-			}
 
 			// Get all resources for this group version
 			resourceList, err := disCli.ServerResourcesForGroupVersion(groupVersion)
@@ -401,8 +312,7 @@ func buildAPIVersions(disCli discovery.DiscoveryInterface) (*APIVersions, error)
 					continue
 				}
 				// Add resource type, format: "apps/v1/Deployment"
-				resourceType := fmt.Sprintf("%s/%s", groupVersion, resource.Kind)
-				av.resources[resourceType] = true
+				av.resources[groupVersion+"/"+resource.Kind] = true
 			}
 		}
 	}
@@ -411,25 +321,17 @@ func buildAPIVersions(disCli discovery.DiscoveryInterface) (*APIVersions, error)
 }
 
 func GetTemplateValues(ctx context.Context, quoter Quoter) (*TemplateValues, error) {
-	templateValues := new(TemplateValues)
-
-	templateValues.Globe = make(map[string]interface{})
-
-	// Assign Globe values
+	templateValues := &TemplateValues{Globe: make(map[string]any)}
 	if quoter.GetUnified() != nil && quoter.GetUnified().Raw != nil {
-		unifiedByres, err := quoter.GetUnified().MarshalJSON()
+		raw, err := quoter.GetUnified().MarshalJSON()
 		if err != nil {
 			return nil, fmt.Errorf("marshal globe error: %w", err)
 		}
-		err = kjson.UnmarshalCaseSensitivePreserveInts(unifiedByres, &templateValues.Globe)
-		if err != nil {
+		if err := kjson.UnmarshalCaseSensitivePreserveInts(raw, &templateValues.Globe); err != nil {
 			return nil, fmt.Errorf("unmarshal globe error: %w", err)
 		}
-		templateValues.Necessary = make(map[string]interface{})
-		err = kjson.UnmarshalCaseSensitivePreserveInts(unifiedByres, &templateValues.Necessary)
-		if err != nil {
-			return nil, fmt.Errorf("unmarshal necessary error: %w", err)
-		}
+		// Template set/unset mutations must not leak between the two views.
+		templateValues.Necessary = runtime.DeepCopyJSON(templateValues.Globe)
 	}
 
 	// Assign Globe values
@@ -448,9 +350,7 @@ func GetTemplateValues(ctx context.Context, quoter Quoter) (*TemplateValues, err
 
 	templateValues.Step = ctxkeys.StepFrom(ctx)
 
-	kv, apiVersions := getCachedCapabilities(ctx)
-	templateValues.Capabilities.KubeVersion = kv
-	templateValues.Capabilities.APIVersions = apiVersions
+	templateValues.Capabilities.KubeVersion, templateValues.Capabilities.APIVersions = getCachedCapabilities(ctx)
 
 	return templateValues, nil
 }

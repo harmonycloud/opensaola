@@ -17,6 +17,7 @@ limitations under the License.
 package middlewareconfiguration
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -30,31 +31,24 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func ownerIdentity(owner metav1.Object) (apiVersion, kind, name string, uid types.UID) {
-	name = owner.GetName()
-	uid = owner.GetUID()
-	switch owner.(type) {
-	case *v1.Middleware:
-		return v1.GroupVersion.String(), "Middleware", name, uid
-	case *v1.MiddlewareOperator:
-		return v1.GroupVersion.String(), "MiddlewareOperator", name, uid
-	default:
-		return "", "", name, uid
-	}
-}
-
 func sameControllerOwner(owner metav1.Object, ref *metav1.OwnerReference) bool {
 	if owner == nil || ref == nil {
 		return false
 	}
-	apiVersion, kind, name, uid := ownerIdentity(owner)
-	if uid != "" && ref.UID != "" {
+	if uid := owner.GetUID(); uid != "" && ref.UID != "" {
 		return uid == ref.UID
 	}
-	if apiVersion != "" && kind != "" {
-		return ref.APIVersion == apiVersion && ref.Kind == kind && ref.Name == name
+	if owner.GetName() != ref.Name {
+		return false
 	}
-	return ref.Name == name
+	switch owner.(type) {
+	case *v1.Middleware:
+		return ref.APIVersion == v1.GroupVersion.String() && ref.Kind == "Middleware"
+	case *v1.MiddlewareOperator:
+		return ref.APIVersion == v1.GroupVersion.String() && ref.Kind == "MiddlewareOperator"
+	default:
+		return true
+	}
 }
 
 func configurationPolicy(m *v1.MiddlewareConfiguration, obj metav1.Object, key string) string {
@@ -83,39 +77,20 @@ func configurationDisablePolicy(m *v1.MiddlewareConfiguration, obj metav1.Object
 			v1.ConfigurationDisablePolicyOrphan,
 		)
 	}
-	if isCustomResourceDefinition(gvk) {
+	volume := gvk.Group == "" && (gvk.Kind == "PersistentVolume" || gvk.Kind == "PersistentVolumeClaim")
+	if isCustomResourceDefinition(gvk) || (policy == "" && volume) {
 		return v1.ConfigurationDisablePolicyOrphan, nil
 	}
-	if policy == "" {
-		return defaultConfigurationDisablePolicy(gvk), nil
-	}
-	return policy, nil
+	return cmp.Or(policy, v1.ConfigurationDisablePolicyDelete), nil
 }
 
 func configurationResourceGVK(obj metav1.Object) schema.GroupVersionKind {
-	if obj == nil {
-		return schema.GroupVersionKind{}
-	}
 	if withGVK, ok := obj.(interface {
 		GroupVersionKind() schema.GroupVersionKind
 	}); ok {
 		return withGVK.GroupVersionKind()
 	}
 	return schema.GroupVersionKind{}
-}
-
-func defaultConfigurationDisablePolicy(gvk schema.GroupVersionKind) string {
-	if isDefaultOrphanConfigurationGVK(gvk) {
-		return v1.ConfigurationDisablePolicyOrphan
-	}
-	return v1.ConfigurationDisablePolicyDelete
-}
-
-func isDefaultOrphanConfigurationGVK(gvk schema.GroupVersionKind) bool {
-	if isCustomResourceDefinition(gvk) {
-		return true
-	}
-	return gvk.Group == "" && (gvk.Kind == "PersistentVolume" || gvk.Kind == "PersistentVolumeClaim")
 }
 
 func isCustomResourceDefinition(gvk schema.GroupVersionKind) bool {
@@ -127,21 +102,12 @@ func isCustomResourceDefinition(gvk schema.GroupVersionKind) bool {
 // deliberately stricter than the legacy app-name marker because owner names
 // are not globally unique.
 func hasConfigurationLifecycleMarkers(owner metav1.Object, obj metav1.Object, configurationName string, configurationUID types.UID) bool {
-	if owner == nil || obj == nil || configurationName == "" || owner.GetUID() == "" {
+	if !isOpenSaolaManagedConfiguration(owner, obj, configurationName) || owner.GetUID() == "" {
 		return false
 	}
-	labels := obj.GetLabels()
 	annotations := obj.GetAnnotations()
-	if labels[v1.LabelApp] != owner.GetName() || annotations[v1.LabelConfigurations] != configurationName {
-		return false
-	}
-	if annotations[v1.AnnotationConfigurationOwnerUID] != string(owner.GetUID()) {
-		return false
-	}
-	if configurationUID != "" && annotations[v1.AnnotationConfigurationUID] != string(configurationUID) {
-		return false
-	}
-	return true
+	return annotations[v1.AnnotationConfigurationOwnerUID] == string(owner.GetUID()) &&
+		(configurationUID == "" || annotations[v1.AnnotationConfigurationUID] == string(configurationUID))
 }
 
 // shouldDeleteDisabledRenderedResource validates the status snapshot against
@@ -153,13 +119,7 @@ func shouldDeleteDisabledRenderedResource(owner metav1.Object, obj metav1.Object
 	if owner == nil || obj == nil || resource.DisablePolicy != v1.ConfigurationDisablePolicyDelete {
 		return false
 	}
-	if resource.OwnerUID == "" || owner.GetUID() != resource.OwnerUID {
-		return false
-	}
-	if resource.ResourceUID == "" || obj.GetUID() != resource.ResourceUID {
-		return false
-	}
-	if !hasConfigurationLifecycleMarkers(owner, obj, resource.ConfigurationName, resource.ConfigurationUID) {
+	if !matchesRecordedConfiguration(resource, owner, obj) {
 		return false
 	}
 	controller := metav1.GetControllerOf(obj)
@@ -183,10 +143,7 @@ func isOpenSaolaManagedConfiguration(owner metav1.Object, obj metav1.Object, con
 }
 
 func shouldDeleteRenderedResource(owner metav1.Object, obj metav1.Object, configurationName, deletePolicy string) bool {
-	if obj == nil {
-		return false
-	}
-	if deletePolicy == v1.ConfigurationDeletePolicyOrphan {
+	if obj == nil || deletePolicy == v1.ConfigurationDeletePolicyOrphan {
 		return false
 	}
 	if deletePolicy == v1.ConfigurationDeletePolicyDelete {

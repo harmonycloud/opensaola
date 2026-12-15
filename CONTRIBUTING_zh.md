@@ -93,10 +93,7 @@ OpenSaola 是一个 Kubernetes Operator，用于管理中间件生命周期。�
 | `middlewareoperator_runtime_controller.go` | MiddlewareOperator（运行时 reconcile） |
 | `middlewareaction_controller.go` | MiddlewareAction |
 | `middlewarepackage_controller.go` | MiddlewarePackage |
-| `middlewarebaseline_controller.go` | MiddlewareBaseline |
-| `middlewareoperatorbaseline_controller.go` | MiddlewareOperatorBaseline |
-| `middlewareactionbaseline_controller.go` | MiddlewareActionBaseline |
-| `middlewareconfiguration_controller.go` | MiddlewareConfiguration |
+| `definition_controller.go` | MiddlewareBaseline, MiddlewareOperatorBaseline, MiddlewareActionBaseline, MiddlewareConfiguration |
 
 ### Service 层（`internal/service/`）
 

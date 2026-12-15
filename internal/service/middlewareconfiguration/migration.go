@@ -30,8 +30,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -116,7 +114,7 @@ func MigrateConfigurationOwnerReferences(ctx context.Context, cli client.Client,
 	return errors.Join(errs...)
 }
 
-func configurationInventory(owner client.Object) (*[]v1.RenderedConfigurationResource, *int64) {
+func configurationInventory(owner metav1.Object) (*[]v1.RenderedConfigurationResource, *int64) {
 	switch m := owner.(type) {
 	case *v1.Middleware:
 		return &m.Status.RenderedConfigurationResources, &m.Status.RenderedConfigurationResourcesGeneration
@@ -156,9 +154,9 @@ func legacyConfigurationSources(ctx context.Context, cli client.Client, owner cl
 }
 
 func migrateConfigurationReference(ctx context.Context, cli client.Client, owner client.Object, entry v1.RenderedConfigurationResource) (*bool, error) {
-	live := &unstructured.Unstructured{}
-	live.SetGroupVersionKind(schema.GroupVersionKind{Group: entry.Group, Version: entry.Version, Kind: entry.Kind})
-	if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKey{Namespace: entry.Namespace, Name: entry.Name}, live); err != nil {
+	key := client.ObjectKey{Namespace: entry.Namespace, Name: entry.Name}
+	live, err := readConfigurationTarget(ctx, apply.ManagedResourceReader(cli), key, recordedGVK(entry))
+	if err != nil {
 		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 			return nil, nil
 		}

@@ -28,7 +28,6 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 )
 
@@ -172,19 +171,6 @@ func newWatchDynClient(c *rest.Config) (*dynamic.DynamicClient, error) {
 // GetWatchDynClient returns a dynamic client with Timeout cleared for long-lived watch streams.
 func GetWatchDynClient() (*dynamic.DynamicClient, error) {
 	return getOrInitClient(&watchDynClient, newWatchDynClient)
-}
-
-// GetRuntimeClient returns a new controller-runtime client.
-func GetRuntimeClient(opt client.Options) (runtimeClient client.Client, err error) {
-	cCfg, err := GetRestConfig()
-	if err != nil {
-		return nil, err
-	}
-	runtimeClient, err = client.New(cCfg, opt)
-	if err != nil {
-		return nil, err
-	}
-	return runtimeClient, nil
 }
 
 // GetApiextensionsv1Client returns the cached apiextensionsv1 client, creating it on demand.

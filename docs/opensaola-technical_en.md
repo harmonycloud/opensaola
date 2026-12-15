@@ -37,7 +37,7 @@
 - [6. Service Layer Details](#6-service-layer-details)
   - [6.1 Service Responsibilities and Core Methods](#61-service-responsibilities-and-core-methods)
 - [7. Watcher / Syncer Mechanism](#7-watcher--syncer-mechanism)
-  - [7.1 CR Watcher](#71-cr-watcherpkgservicewatchercustomresourcego)
+  - [7.1 CR Watcher](#71-cr-watcher-internalservicewatchercustomresourcego)
   - [7.2 Synchronizer](#72-synchronizer)
 - [8. Upgrade Trigger Mechanism](#8-upgrade-trigger-mechanism)
   - [8.1 Trigger Methods](#81-trigger-methods)
@@ -56,13 +56,13 @@
   - [10.3 TAR Operations (tar.go)](#103-tar-operations-targo)
   - [10.4 JSON/Map Utilities (json.go)](#104-jsonmap-utilities-jsongo)
   - [10.5 Other Utilities](#105-other-utilities)
-- [11. K8s Operations Wrapper (pkg/k8s)](#11-k8s-operations-wrapper-pkgk8s)
-  - [11.1 Client Factory (kubeClient/client.go)](#111-client-factory-kubeclientclientgo)
+- [11. K8s Operations Wrapper (internal/k8s)](#11-k8s-operations-wrapper-internalk8s)
+  - [11.1 Client Factory (kubeclient/client.go)](#111-client-factory-kubeclientclientgo)
   - [11.2 CRD Resource CRUD](#112-crd-resource-crud)
   - [11.3 Native Resource Operations](#113-native-resource-operations)
-  - [11.4 Informer (informer.go)](#114-informerinformergo)
+  - [11.4 Informer (informer.go)](#114-informer-informergo)
   - [11.5 Patch Utilities (patch.go)](#115-patch-utilities-patchgo)
-  - [11.6 Pod Exec (k8s.go)](#116-pod-execk8sgo)
+  - [11.6 Pod Exec (execute_cue.go)](#116-pod-exec-execute_cuego)
 - [12. Key Design Decisions](#12-key-design-decisions)
 
 ---
@@ -271,7 +271,7 @@ MiddlewareAction (Namespaced) -- references --> MiddlewareActionBaseline
 | `ExecuteHttp` | Execute HTTP request |
 | `Running` | Running |
 | `TemplateParseWithBaseline` | Template parsing and baseline merging |
-| `Updating` | Updating |
+| `Updating` | Latest MID or MO package upgrade outcome |
 | `ReconcilePaused` | Child-resource writes are paused (MID/MO) |
 | `ReconcileAdoption` | Result of adopting changes made to a MID primary CR during a reconciliation pause |
 
@@ -345,8 +345,8 @@ MiddlewareAction (Namespaced) -- references --> MiddlewareActionBaseline
 | observedGeneration | int64 | No | 0 | Observed Generation | Used to determine whether an update is needed |
 | conditions | []metav1.Condition | No | nil | Condition list | patchMergeKey=type, patchStrategy=merge |
 | customResources | CustomResources | No | zero value | Status snapshot of associated CRs | Updated by the Synchronizer on resource events |
-| state | State | No | `""` | Overall state | Set to Unavailable if any Condition is False |
-| reason | string | No | `""` | State reason | Takes the Message from the first False Condition |
+| state | State | No | `""` | Overall state | Current publication state, independent of past upgrade results |
+| reason | string | No | `""` | State reason | Reports a reconcile error or a failed current-generation publication step. Retained upgrade results are ignored. |
 | renderedConfigurationResources | []RenderedConfigurationResource | No | nil | Lifecycle-managed Configuration resource inventory | Used for kind-aware cleanup after a template becomes empty or a reference is removed; controller-managed |
 | pendingConfigurationWrite | PendingConfigurationWrite | No | nil | Target, source, policy and operation ID for one Configuration publication | Used for recovery across restarts and uncertain responses. Contains no resource spec. |
 | renderedConfigurationResourcesGeneration | int64 | No | 0 | Last MID generation whose Configuration batch and withdrawal cleanup completed | Individual successes record the resource UID immediately. A later failure leaves this generation unchanged. |
@@ -723,7 +723,7 @@ This inventory is shared by Middleware and MiddlewareOperator status and records
 - `Updating` - In upgrade process
 
 **Unavailable determination rule differences**:
-- **Middleware / MiddlewareOperator**: Marked as Unavailable only when any Condition is **False** (Unknown does not trigger it)
+- **Middleware / MiddlewareOperator**: A reconcile error or a failed current-generation publication step can set `Unavailable`. A retained `Updating=False` alone leaves the current publication state unchanged.
 - **MiddlewareAction**: Marked as Unavailable when any Condition is **False or Unknown**
 
 **Phase** (used for CustomResources.Phase, synced from the underlying CR's status):
@@ -743,11 +743,11 @@ Create/Update
     v
 [Has LabelUpdate annotation?]
     |
-    |-- yes --> [ReplacePackage] -- failure --> Unavailable (Updating=False)
+    |-- yes --> [ReplacePackage] -- failure --> Updating=False
     |              |
     |              | success
     |              v
-    |          State=Updating --> State=Available (Updating=True)
+    |          Updating=Unknown --> [Publish resources] --> Updating=True on success
     |
     |-- no --> [Compare Generation vs ObservedGeneration]
                    |
@@ -906,8 +906,7 @@ annotation without a valid policy leaves write protection in place.
    - If other error: Return error
 
 2. **Deferred status update**:
-   - Iterate all Conditions; if any Condition is False, State = Unavailable, Reason = that Condition's Message
-   - Otherwise State = Available, Reason = ""
+   - Derive State from active publication errors and current-generation step conditions. Ignore the retained `Updating` result. Pending publication can keep State at `Updating`.
    - Call `k8s.UpdateMiddlewareStatus` to update status
 
 3. **Check validation**: Call `middleware.Check`
@@ -918,7 +917,7 @@ annotation without a valid policy leaves write protection in place.
 
 5. **Generation comparison**:
    - `observedGeneration == 0`: Call `HandleResource(Publish)`
-   - `generation > observedGeneration` or `state == Updating`: Call `HandleResource(Update)`
+   - `generation > observedGeneration` or a pending upgrade triggers `HandleResource(Update)` even if the baseline name is unchanged.
 
 **HandleResource Call Chain**:
 ```
@@ -1008,20 +1007,18 @@ HandleResource(Delete)
    - **Exists**:
      - Secret is being deleted and has the `package-secret-cleanup` finalizer: check references -> HandleResource(Delete) -> delete MiddlewarePackage -> remove finalizer
      - Parse package -> create/update MiddlewarePackage
-     - Has `install` annotation: Disable other enabled packages of the same component -> HandleResource(Publish) (publish Baseline/Config/Action) -> set enabled=true
+     - Has `install` annotation: Call `activatePackage` to publish definitions, then enable the target and retire older packages after commit
      - Has `uninstall` annotation: compatible soft-uninstall path, check references -> HandleResource(Delete) -> set enabled=false
    - **Does not exist** (delete event):
      - Delete the corresponding MiddlewarePackage
 
-**HandleResource(Publish) Call Chain**:
-```
-HandleResource(Publish)
-    -> Get all MiddlewareBaselines from package -> Deploy each (set labels + OwnerReference -> Create)
-    -> Get all MiddlewareOperatorBaselines from package -> Deploy each
-    -> Get all MiddlewareActionBaselines from package -> Deploy each
-    -> Get all MiddlewareConfigurations from package -> Deploy each
-    (Each step rolls back already-published resources of the same type on failure)
-```
+**Package definition publication**
+
+`HandleResource(Publish)` marks the package Secret for installation and delegates to `HandleSecret` and `activatePackage`. All four definition types (MB, MOB, MAB and MCF) use the same write path in `internal/service/middlewarepackage/switch_definitions.go`.
+
+1. `prepareDefinitions` checks ownership, dry-runs creates and updates on the API server, and prepares the undo log.
+2. After persisting the journal, the controller calls `writeDefinition` for each object and verifies each UID and content hash.
+3. Write and verification failures before commit trigger rollback from the journal. After commit, the controller enables the target and retires old definitions. Cleanup can resume after a restart.
 
 ### 5.6 MiddlewareAction Controller
 
@@ -1061,12 +1058,12 @@ HandleResource(Publish)
 
 ### 6.1 Service Responsibilities and Core Methods
 
-#### middleware (pkg/service/middleware/middleware.go)
+#### middleware (internal/service/middleware/middleware.go)
 
 | Method | Responsibility |
 |--------|---------------|
 | `Check` | Validate Middleware, set Checked Condition |
-| `ReplacePackage` | Handle upgrade flow: get new package -> get new Baseline -> update Spec/Labels -> wait for package readiness |
+| `ReplacePackage` | Confirm activation and resolve the target baseline before switching labels, baseline and publication record |
 | `TemplateParseWithBaseline` | Get Baseline -> deep-merge parameters/configurations/labels/annotations/PreActions -> template-render Parameters, Configurations, ObjectMeta |
 | `HandleResource` | Orchestrator: template parsing -> PreActions -> extra resources -> CR |
 | `handleExtraResource` | Get and render MiddlewareConfigurations -> maintain rendered-resource inventory; prune only entries whose resolved `configurationDisablePolicy=delete` was previously recorded (CRDs are hard-protected) |
@@ -1074,35 +1071,34 @@ HandleResource(Publish)
 
 **NecessaryIgnore**: `["repository"]` - Key list to ignore during required parameter validation
 
-#### middlewarebaseline (pkg/service/middlewarebaseline/)
+#### middlewarebaseline (internal/service/middlewarebaseline/)
 
 | Method | Responsibility |
 |--------|---------------|
 | `Check` | Validate and update status |
 | `Get` | Get from cluster, or get from package and cache (`sync.Map`) |
-| `Deploy` | Set labels + OwnerReference -> create resource |
 
-#### middlewareoperator (pkg/service/middlewareoperator/)
+#### middlewareoperator (internal/service/middlewareoperator/)
 
 | Method | Responsibility |
 |--------|---------------|
 | `Check` | Validate baseline is not empty |
-| `ReplacePackage` | Handle upgrade (similar to Middleware) |
+| `ReplacePackage` | Select the target Operator baseline, keep `globe` and `preActions`, and clear deployment, permission and configuration overrides |
 | `TemplateParseWithBaseline` | Get OperatorBaseline -> merge entire Spec -> render -> HandlePreActions |
 | `HandleResource` | Orchestrator: template parsing -> PreActions -> extra resources -> RBAC -> Deployment |
 | `handleRBAC` | Iterate permissions -> generate SA + Role/ClusterRole + RoleBinding/ClusterRoleBinding |
 | `buildDeployment` | Deserialize Deployment -> set name/namespace/labels/ownerRef -> create or update |
 | `CompareDeployment` | Compare actual Deployment with expected, restore if inconsistent |
 
-#### middlewarepackage (pkg/service/middlewarepackage/)
+#### middlewarepackage (internal/service/middlewarepackage/)
 
 | Method | Responsibility |
 |--------|---------------|
 | `Check` | Validate and update status |
 | `HandleSecret` | Handle Secret events: create MiddlewarePackage -> execute install/uninstall based on annotations |
-| `HandleResource` | Get all Baselines/Configurations/Actions from package -> batch Deploy/Delete (rollback on failure) |
+| `HandleResource` | Request package activation or clean up definitions owned by the package |
 
-#### middlewareaction (pkg/service/middlewareaction/)
+#### middlewareaction (internal/service/middlewareaction/)
 
 | Method | Responsibility |
 |--------|---------------|
@@ -1121,7 +1117,7 @@ HandleResource(Publish)
 - `KubectlEdit` - Edit/create K8s resource
   For a missing target, an explicit resource field in `output`, such as `data`, `stringData`, or `spec`, triggers a create request. Empty output with no other changes is a no-op. Edits limited to labels, annotations, or status require an existing target.
 
-#### middlewareconfiguration (pkg/service/middlewareconfiguration/)
+#### middlewareconfiguration (internal/service/middlewareconfiguration/)
 
 | Method | Responsibility |
 |--------|---------------|
@@ -1129,9 +1125,8 @@ HandleResource(Publish)
 | `Get` | Get from cluster, or get from package and cache |
 | `GetTemplateParsedMiddlewareConfigurations` | Get and render all Configuration templates |
 | `Handle` | Parse rendered template into unstructured -> determine if Namespaced -> set labels/annotations/ownerRef -> create/update/delete |
-| `Deploy` | Set labels + OwnerReference -> create resource |
 
-#### packages (pkg/service/packages/)
+#### packages (internal/service/packages/)
 
 | Method | Responsibility |
 |--------|---------------|
@@ -1152,7 +1147,7 @@ HandleResource(Publish)
 - `configurations/` - Configuration YAML files
 - `actions/` - Action YAML files
 
-#### customresource (pkg/service/customresource/)
+#### customresource (internal/service/customresource/)
 
 | Method | Responsibility |
 |--------|---------------|
@@ -1160,17 +1155,19 @@ HandleResource(Publish)
 | `GetNeedPublishCustomResource` | Build the CR (unstructured) to be published |
 | `RestoreIfIllegalUpdate` | Check for kubectl modifications and revert (determined via managedFields) |
 
-#### status (pkg/service/status/condition.go)
+#### status (internal/service/status/)
+
+`condition.go` provides general condition helpers. In `upgrade.go`, `BeginUpgrade`, `SetUpdating` and `FailUpgrade` maintain the target version, progress and cause of failure in `Updating` for both MID and MO.
 
 | Method | Responsibility |
 |--------|---------------|
 | `GetCondition` | Get a Condition of the specified type from the Conditions list; initialize if not present |
 | `Condition.Failed` | Set Condition to False + corresponding failure Reason |
-| `Condition.Success` | Set Condition to True + corresponding success Reason, Message="success" |
+| `Condition.Success` | Set Condition to True + corresponding success Reason, Message=`Succeeded` |
 | `Condition.SuccessWithMsg` | Set Condition to True + custom Message |
 | `ConditionInit` | Create initial Condition (Status=Unknown, Reason=Initing) |
 
-#### consts (pkg/service/consts/)
+#### consts (internal/service/consts/)
 
 Defines all constants:
 - `HandleAction`: `publish` / `delete` / `update`
@@ -1181,7 +1178,7 @@ Defines all constants:
 
 ## 7. Watcher / Syncer Mechanism
 
-### 7.1 CR Watcher (pkg/service/watcher/customresource.go)
+### 7.1 CR Watcher (internal/service/watcher/customresource.go)
 
 **CustomResourceWatcher Structure**:
 - `GVK` - Resource type being watched
@@ -1245,57 +1242,23 @@ Defines all constants:
 ### 8.1 Trigger Methods
 
 Add the following to the **Annotations** of a Middleware or MiddlewareOperator:
-- `middleware.cn/update: <target version>` - Triggers the upgrade
-- `middleware.cn/baseline: <target baseline name>` - Specifies the post-upgrade baseline (Middleware only)
+- `middleware.cn/update: <target package version>` takes the `version` in the package’s `metadata.yaml`.
+- `middleware.cn/baseline: <target baseline name>` is optional and defaults to the current `spec.baseline`.
 
 ### 8.2 Upgrade Flow (Using Middleware as an Example)
 
-```
-LabelUpdate annotation detected
-    |
-    v
-Acquire lock (updatingLocker sync.Mutex)
-    |
-    v
-Re-confirm annotation exists (prevent concurrency issues)
-    |
-    v
-Set State=Updating -> update status
-    |
-    v
-Checked=True?
-    |-- no --> return
-    |-- yes -->
-        Get new package (find MiddlewarePackage by component + version labels)
-            |
-            v
-        New package count != 1 --> error
-            |
-            v
-        Get target Baseline from new package
-            |
-            v
-        Update Middleware:
-            - Spec.Baseline = new Baseline name
-            - Labels[packageversion] = new version
-            - Labels[packagename] = new package name
-            - Remove update annotation
-            |
-            v
-        Wait for package readiness (max 3 retries, 5 seconds each)
-            |
-            v
-        Update Middleware resource
-            |
-            v
-        Set Updating Condition
-        defer: success -> Updating=True / failure -> Updating=False
-```
+1. A fresh request starts with `Unknown / Initing`. A package still being installed yields `Unknown / PackageNotReady`. If installation is rejected, the controller persists `False / UpdatingFailed` before clearing the request. The previous version can remain available.
+2. Once the package is ready, the controller writes the `middleware.cn/packagename` and `middleware.cn/packageversion` labels and `spec.baseline` together. It replaces the request annotations with `middleware.cn/pending-upgrade`. This record includes the source version and selected target. Older records can lack the source version.
+3. Publication normally shows `Unknown / PublishingResources`. MID runs PreActions and publishes Configuration resources and the primary resource. MO publishes the required Configuration resources, RBAC and Deployment. Only confirmed publication produces `True / UpdatingSuccess`. Check application readiness separately.
+4. Publication failure sets `False / UpdatingFailed` with the target and cause in `message`. With a publication record, work can resume in the same generation, including after a controller restart. The error can remain visible during retries. Success updates the same condition.
+
+**MID fields.** The switch patches only `spec.baseline` within `spec`. It preserves the declared `necessary`, `parameters`, `operatorBaseline`, `preActions` and `configurations`. Rendering against the target baseline can change effective settings. The controller manages `spec.reconcileOverrides` under the [pause and resume rules](reconcile-suspension.md).
+
+**Reading the result.** Ordinary reconciliation and parameter changes preserve the latest outcome. The condition’s `observedGeneration` records the generation observed at that point. An annotation-only update can keep the same generation. `lastTransitionTime` changes only when the condition status changes. Neither uniquely identifies an upgrade. See [Upgrade results](upgrade-guide.md#upgrade-results).
 
 ### 8.3 MiddlewareOperator Upgrade Special Handling
 
-- During upgrade, `Globe` and `PreActions` are preserved; all other Spec fields are reset
-- Templates are re-fetched from the new Baseline
+The MO switches to the target `spec.baseline` and carries over only `globe` and `preActions`. It clears instance overrides for `permissionScope`, `permissions`, `deployment` and `configurations`. Subsequent rendering uses the target baseline. For example, removing `deployment` also removes an explicit `spec.deployment.spec.minReadySeconds`. Record required overrides before upgrading, review the target baseline and reapply them as needed.
 
 ---
 
@@ -1459,47 +1422,44 @@ Flattens nested JSON into a flat map with `key.subkey.index` format
 
 ---
 
-## 11. K8s Operations Wrapper (pkg/k8s)
+## 11. K8s Operations Wrapper (internal/k8s)
 
-### 11.1 Client Factory (kubeClient/client.go)
+### 11.1 Client Factory (kubeclient/client.go)
 
 | Method | Return Type | Purpose |
 |--------|------------|---------|
 | `GetDynClient` | `*dynamic.DynamicClient` | Dynamic client (used by Informer) |
-| `GetRuntimeClient` | `client.Client` | controller-runtime client |
 | `GetApiextensionsv1Client` | `*apiextclientset.Clientset` | CRD operations client |
 | `GetClientSet` | `*kubernetes.Clientset` | Standard clientset (used for Pod exec) |
 | `GetDiscoveryClient` | `*discovery.DiscoveryClient` | Resource discovery client |
 
 ### 11.2 CRD Resource CRUD
 
-Each CRD resource has a corresponding k8s operations file providing a unified CRUD interface:
+The four cluster-scoped definitions share reads and validation status writes in `definition.go`. The first read uses the client. After an update conflict, retries prefer the API reader for a fresh resource version. Each service retains its own validation rules.
 
 | Resource | File | Scope | Cache | Status Update |
 |----------|------|-------|-------|---------------|
 | Middleware | middleware.go | Namespaced | `MiddlewareCache` (sync.Map) | RetryOnConflict + DeepEqual skip |
 | MiddlewareOperator | middlewareoperator.go | Namespaced | `MiddlewareOperatorCache` | RetryOnConflict + DeepEqual skip |
-| MiddlewareBaseline | middlewarebaseline.go | Cluster | None | RetryOnConflict |
-| MiddlewareOperatorBaseline | middlewareoperatorbaseline.go | Cluster | None | RetryOnConflict |
+| MiddlewareBaseline | definition.go | Cluster | None | RetryOnConflict |
+| MiddlewareOperatorBaseline | definition.go | Cluster | None | RetryOnConflict |
 | MiddlewarePackage | middlewarepackage.go | Cluster | `MiddlewarePackageCache` | RetryOnConflict |
 | MiddlewareAction | middlewareaction.go | Namespaced | None | RetryOnConflict |
-| MiddlewareActionBaseline | middlewareactionbaseline.go | Cluster | None | RetryOnConflict |
-| MiddlewareConfiguration | middlewareconfiguration.go | Cluster | None | RetryOnConflict |
+| MiddlewareActionBaseline | definition.go | Cluster | None | RetryOnConflict |
+| MiddlewareConfiguration | definition.go | Cluster | None | RetryOnConflict |
 
 ### 11.3 Native Resource Operations
 
 | File | Resource | Operations |
 |------|----------|-----------|
-| deployment.go | Deployment | Create, CreateOrUpdate, Update, Get, GetList, Delete, CompareSpec |
-| secret.go | Secret | Create, Delete, Update, Get, GetList |
+| deployment.go | Deployment | Create, CreateOrPatch, Patch, Get, Delete, ReconcileDeploymentSpec |
+| secret.go | Secret | Update, Get, GetList |
 | rbac.go | ServiceAccount, Role, ClusterRole, RoleBinding, ClusterRoleBinding | Create, CreateOrUpdate, Update, Get, Delete |
-| customresource.go | Unstructured | Create, CreateOrUpdate, Update, Get, List, Delete, IsNamespaced |
-| sts.go | StatefulSet | GetList |
-| pod.go | Pod | GetList |
-| pvc.go | PVC | GetList |
-| svc.go | Service | GetList |
-| daemonsets.go | DaemonSet | GetList |
-| replicaSet.go | ReplicaSet | GetList |
+| customresource.go | Unstructured | Get, List, Delete |
+| sts.go | StatefulSet | DeriveStatefulSetPhase |
+| daemonsets.go | DaemonSet | DeriveDaemonSetPhase |
+
+The synchronizer lists workloads, Pods, Services and PVCs from the namespace cache in `internal/service/synchronizer/resource_cache_informer.go`.
 
 ### 11.4 Informer (informer.go)
 
@@ -1519,9 +1479,9 @@ Supports three Patch types:
 
 Provides `CreatePatch`, `ApplyPatch`, `ValidatePatch` methods
 
-### 11.6 Pod Exec (k8s.go)
+### 11.6 Pod Exec (execute_cue.go)
 
-`ExecCommandInContainer` - Execute commands in a Pod container (via SPDY Executor)
+`execCueCommand` in `internal/service/middlewareaction/execute_cue.go` runs commands in a Pod container over SPDY.
 
 ---
 

@@ -29,7 +29,7 @@ import (
 	"github.com/harmonycloud/opensaola/pkg/tools/ctxkeys"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
-	apiErrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -46,263 +46,90 @@ func operatorScheme(ctx context.Context, cli client.Client) (*runtime.Scheme, er
 	return nil, fmt.Errorf("get scheme from context: missing scheme")
 }
 
-// Step4: MiddlewareOperator RBAC generation
-// handleRBAC handles RBAC resources
-func handleRBAC(ctx context.Context, cli client.Client, act consts.HandleAction, m *v1.MiddlewareOperator) (err error) {
-	var (
-		errs               []string
-		conditionApplyRBAC = status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeApplyRBAC)
-	)
-	defer func() {
-		if act != consts.HandleActionDelete {
-			if len(errs) > 0 {
-				err = errors.New(strings.Join(errs, ";"))
-				log.FromContext(ctx).Error(err, "rbac error", "action", act)
-				conditionApplyRBAC.Failed(ctx, err.Error(), m.Generation)
-			} else {
-				log.FromContext(ctx).Info("rbac finished", "action", act)
-				conditionApplyRBAC.Success(ctx, m.Generation)
-			}
-		}
-	}()
-
-	// Generate RBAC
+// handleRBAC attempts every resource in order, even after a failure.
+func handleRBAC(ctx context.Context, cli client.Client, act consts.HandleAction, m *v1.MiddlewareOperator) error {
+	condition := status.GetCondition(ctx, &m.Status.Conditions, v1.CondTypeApplyRBAC)
+	logger := log.FromContext(ctx)
+	var errs []string
 	for _, permission := range m.Spec.Permissions {
-		err = handleServiceAccount(ctx, cli, permission, act, m)
-		if err != nil {
-			if act == consts.HandleActionDelete {
-				log.FromContext(ctx).Info("failed to delete ServiceAccount",
-					"warning", true,
-					"name", m.Name,
-					"namespace", m.Namespace,
-					"permissionScope", m.Spec.PermissionScope,
-					"serviceAccountName", permission.ServiceAccountName,
-					"err", err.Error(),
-				)
+		name := permission.ServiceAccountName
+		record := func(resource, kind string, err error) {
+			if err == nil {
+				return
 			}
-			errs = append(errs, fmt.Sprintf("%s service account error: %v", act, err))
+			if act == consts.HandleActionDelete {
+				logger.Info("failed to delete "+kind, "warning", true, "name", m.Name, "namespace", m.Namespace,
+					"permissionScope", m.Spec.PermissionScope, "serviceAccountName", name, "err", err.Error())
+			}
+			errs = append(errs, fmt.Sprintf("%s %s error: %v", act, resource, err))
 		}
-		err = handleRole(ctx, cli, permission, act, m)
-		if err != nil {
-			if act == consts.HandleActionDelete {
-				log.FromContext(ctx).Info("failed to delete Role/ClusterRole",
-					"warning", true,
-					"name", m.Name,
-					"namespace", m.Namespace,
-					"permissionScope", m.Spec.PermissionScope,
-					"serviceAccountName", permission.ServiceAccountName,
-					"err", err.Error(),
-				)
-			}
-			errs = append(errs, fmt.Sprintf("%s role error: %v", act, err))
-		}
-		err = handleRoleBinding(ctx, cli, permission, act, m)
-		if err != nil {
-			if act == consts.HandleActionDelete {
-				log.FromContext(ctx).Info("failed to delete RoleBinding/ClusterRoleBinding",
-					"warning", true,
-					"name", m.Name,
-					"namespace", m.Namespace,
-					"permissionScope", m.Spec.PermissionScope,
-					"serviceAccountName", permission.ServiceAccountName,
-					"err", err.Error(),
-				)
-			}
-			errs = append(errs, fmt.Sprintf("%s role binding error: %v", act, err))
+		meta := metav1.ObjectMeta{Name: name, Namespace: m.Namespace, Labels: m.Labels}
+		sa := &corev1.ServiceAccount{ObjectMeta: meta}
+		record("service account", "ServiceAccount", applyRBAC(ctx, cli, act, m, sa,
+			k8s.CreateServiceAccount, k8s.CreateOrUpdateServiceAccount,
+			func() error { return k8s.DeleteServiceAccount(ctx, cli, sa) }))
+
+		subjects := []rbacv1.Subject{{Kind: "ServiceAccount", Name: name, Namespace: m.Namespace}}
+		ref := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Name: name}
+		switch m.Spec.PermissionScope {
+		case v1.PermissionScopeCluster:
+			meta.Namespace = ""
+			ref.Kind = "ClusterRole"
+			role := &rbacv1.ClusterRole{ObjectMeta: meta, Rules: permission.Rules}
+			record("role", "Role/ClusterRole", applyRBAC(ctx, cli, act, nil, role,
+				k8s.CreateClusterRole, k8s.CreateOrUpdateClusterRole,
+				func() error { return k8s.DeleteClusterRole(ctx, cli, name) }))
+			binding := &rbacv1.ClusterRoleBinding{ObjectMeta: meta, Subjects: subjects, RoleRef: ref}
+			record("role binding", "RoleBinding/ClusterRoleBinding", applyRBAC(ctx, cli, act, nil, binding,
+				k8s.CreateClusterRoleBinding, k8s.CreateOrUpdateClusterRoleBinding,
+				func() error { return k8s.DeleteClusterRoleBinding(ctx, cli, name) }))
+		case v1.PermissionScopeNamespace:
+			ref.Kind = "Role"
+			role := &rbacv1.Role{ObjectMeta: meta, Rules: permission.Rules}
+			record("role", "Role/ClusterRole", applyRBAC(ctx, cli, act, m, role,
+				k8s.CreateRole, k8s.CreateOrUpdateRole,
+				func() error { return k8s.DeleteRole(ctx, cli, name, m.Namespace) }))
+			binding := &rbacv1.RoleBinding{ObjectMeta: meta, Subjects: subjects, RoleRef: ref}
+			record("role binding", "RoleBinding/ClusterRoleBinding", applyRBAC(ctx, cli, act, m, binding,
+				k8s.CreateRoleBinding, k8s.CreateOrUpdateRoleBinding,
+				func() error { return k8s.DeleteRoleBinding(ctx, cli, name, m.Namespace) }))
 		}
 	}
 	if len(errs) > 0 {
-		return errors.New(strings.Join(errs, ";"))
+		err := errors.New(strings.Join(errs, ";"))
+		if act != consts.HandleActionDelete {
+			logger.Error(err, "rbac error", "action", act)
+			condition.Failed(ctx, err.Error(), m.Generation)
+		}
+		return err
+	}
+	if act != consts.HandleActionDelete {
+		logger.Info("rbac finished", "action", act)
+		condition.Success(ctx, m.Generation)
 	}
 	return nil
 }
 
-// handleServiceAccount handles ServiceAccount resources
-func handleServiceAccount(ctx context.Context, cli client.Client, permission v1.Permission,
-	action consts.HandleAction, m *v1.MiddlewareOperator) error {
-	sa := new(corev1.ServiceAccount)
-	sa.Name = permission.ServiceAccountName
-	sa.Namespace = m.Namespace
-	sa.Labels = m.Labels
-	switch action {
-	case consts.HandleActionPublish:
-		scheme, schemeErr := operatorScheme(ctx, cli)
-		if schemeErr != nil {
-			return schemeErr
-		}
-		err := ctrl.SetControllerReference(m, sa, scheme)
-		if err != nil {
-			return fmt.Errorf("set controller reference error: %w", err)
-		}
-		err = k8s.CreateServiceAccount(ctx, cli, sa)
-		if err != nil {
-			return err
-		}
-	case consts.HandleActionUpdate:
-		scheme, schemeErr := operatorScheme(ctx, cli)
-		if schemeErr != nil {
-			return schemeErr
-		}
-		err := ctrl.SetControllerReference(m, sa, scheme)
-		if err != nil {
-			return fmt.Errorf("set controller reference error: %w", err)
-		}
-		err = k8s.CreateOrUpdateServiceAccount(ctx, cli, sa)
-		if err != nil {
-			return err
-		}
+// Only namespaced resources can have a MiddlewareOperator owner.
+func applyRBAC[T client.Object](ctx context.Context, cli client.Client, act consts.HandleAction,
+	owner *v1.MiddlewareOperator, obj T, create, update func(context.Context, client.Client, T) error, remove func() error) error {
+	switch act {
 	case consts.HandleActionDelete:
-		err := k8s.DeleteServiceAccount(ctx, cli, sa)
-		if err != nil && !apiErrors.IsNotFound(err) {
-			return err
-		}
-	}
-	return nil
-}
-
-// handleRole handles Role or ClusterRole resources
-func handleRole(ctx context.Context, cli client.Client, permission v1.Permission,
-	action consts.HandleAction, m *v1.MiddlewareOperator) error {
-	if m.Spec.PermissionScope == v1.PermissionScopeCluster {
-		cr := new(rbacv1.ClusterRole)
-		cr.Name = permission.ServiceAccountName
-		cr.Rules = permission.Rules
-		cr.Labels = m.Labels
-		switch action {
-		case consts.HandleActionPublish:
-			err := k8s.CreateClusterRole(ctx, cli, cr)
+		return client.IgnoreNotFound(remove())
+	case consts.HandleActionPublish, consts.HandleActionUpdate:
+		if owner != nil {
+			scheme, err := operatorScheme(ctx, cli)
 			if err != nil {
 				return err
 			}
-		case consts.HandleActionDelete:
-			err := k8s.DeleteClusterRole(ctx, cli, cr.Name)
-			if err != nil && !apiErrors.IsNotFound(err) {
-				return err
-			}
-		case consts.HandleActionUpdate:
-			err := k8s.CreateOrUpdateClusterRole(ctx, cli, cr)
-			if err != nil {
-				return err
-			}
-		}
-	} else if m.Spec.PermissionScope == v1.PermissionScopeNamespace {
-		role := new(rbacv1.Role)
-		role.Name = permission.ServiceAccountName
-		role.Namespace = m.Namespace
-		role.Rules = permission.Rules
-		role.Labels = m.Labels
-		switch action {
-		case consts.HandleActionPublish:
-			scheme, schemeErr := operatorScheme(ctx, cli)
-			if schemeErr != nil {
-				return schemeErr
-			}
-			if err := ctrl.SetControllerReference(m, role, scheme); err != nil {
+			if err := ctrl.SetControllerReference(owner, obj, scheme); err != nil {
 				return fmt.Errorf("set controller reference error: %w", err)
 			}
-			if err := k8s.CreateRole(ctx, cli, role); err != nil {
-				return err
-			}
-		case consts.HandleActionUpdate:
-			scheme, schemeErr := operatorScheme(ctx, cli)
-			if schemeErr != nil {
-				return schemeErr
-			}
-			if err := ctrl.SetControllerReference(m, role, scheme); err != nil {
-				return fmt.Errorf("set controller reference error: %w", err)
-			}
-			if err := k8s.CreateOrUpdateRole(ctx, cli, role); err != nil {
-				return err
-			}
-		case consts.HandleActionDelete:
-			err := k8s.DeleteRole(ctx, cli, role.Name, role.Namespace)
-			if err != nil && !apiErrors.IsNotFound(err) {
-				return err
-			}
 		}
-	}
-	return nil
-}
-
-// handleRoleBinding handles RoleBinding or ClusterRoleBinding resources
-func handleRoleBinding(ctx context.Context, cli client.Client, permission v1.Permission,
-	action consts.HandleAction, m *v1.MiddlewareOperator) error {
-	if m.Spec.PermissionScope == v1.PermissionScopeCluster {
-		crb := new(rbacv1.ClusterRoleBinding)
-		crb.Name = permission.ServiceAccountName
-		crb.Subjects = append(crb.Subjects, rbacv1.Subject{
-			Kind:      "ServiceAccount",
-			Name:      permission.ServiceAccountName,
-			Namespace: m.Namespace,
-		})
-		crb.RoleRef = rbacv1.RoleRef{
-			APIGroup: rbacv1.GroupName,
-			Kind:     "ClusterRole",
-			Name:     permission.ServiceAccountName,
+		if act == consts.HandleActionPublish {
+			return create(ctx, cli, obj)
 		}
-		crb.Labels = m.Labels
-
-		switch action {
-		case consts.HandleActionPublish:
-			err := k8s.CreateClusterRoleBinding(ctx, cli, crb)
-			if err != nil {
-				return err
-			}
-		case consts.HandleActionDelete:
-			err := k8s.DeleteClusterRoleBinding(ctx, cli, crb.Name)
-			if err != nil && !apiErrors.IsNotFound(err) {
-				return err
-			}
-		case consts.HandleActionUpdate:
-			err := k8s.CreateOrUpdateClusterRoleBinding(ctx, cli, crb)
-			if err != nil {
-				return err
-			}
-		}
-	} else if m.Spec.PermissionScope == v1.PermissionScopeNamespace {
-		rb := new(rbacv1.RoleBinding)
-		rb.Name = permission.ServiceAccountName
-		rb.Namespace = m.Namespace
-		rb.Subjects = append(rb.Subjects, rbacv1.Subject{
-			Kind:      "ServiceAccount",
-			Name:      permission.ServiceAccountName,
-			Namespace: m.Namespace,
-		})
-		rb.RoleRef = rbacv1.RoleRef{
-			APIGroup: rbacv1.GroupName,
-			Kind:     "Role",
-			Name:     permission.ServiceAccountName,
-		}
-		rb.Labels = m.Labels
-		switch action {
-		case consts.HandleActionPublish:
-			scheme, schemeErr := operatorScheme(ctx, cli)
-			if schemeErr != nil {
-				return schemeErr
-			}
-			if err := ctrl.SetControllerReference(m, rb, scheme); err != nil {
-				return fmt.Errorf("set controller reference error: %w", err)
-			}
-			if err := k8s.CreateRoleBinding(ctx, cli, rb); err != nil {
-				return err
-			}
-		case consts.HandleActionDelete:
-			err := k8s.DeleteRoleBinding(ctx, cli, rb.Name, rb.Namespace)
-			if err != nil && !apiErrors.IsNotFound(err) {
-				return err
-			}
-		case consts.HandleActionUpdate:
-			scheme, schemeErr := operatorScheme(ctx, cli)
-			if schemeErr != nil {
-				return schemeErr
-			}
-			if err := ctrl.SetControllerReference(m, rb, scheme); err != nil {
-				return fmt.Errorf("set controller reference error: %w", err)
-			}
-			if err := k8s.CreateOrUpdateRoleBinding(ctx, cli, rb); err != nil {
-				return err
-			}
-		}
+		return update(ctx, cli, obj)
 	}
 	return nil
 }

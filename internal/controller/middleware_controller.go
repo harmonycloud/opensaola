@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"time"
 
-	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 
 	"github.com/harmonycloud/opensaola/api/v1"
@@ -32,51 +31,53 @@ import (
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/middleware"
 	"github.com/harmonycloud/opensaola/internal/service/status"
-	"github.com/harmonycloud/opensaola/internal/service/synchronizer"
 	"github.com/harmonycloud/opensaola/internal/service/watcher"
 	"github.com/harmonycloud/opensaola/pkg/tools/ctxkeys"
-	"k8s.io/apimachinery/pkg/api/equality"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
-	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 // MiddlewareReconciler reconciles a Middleware object
-type MiddlewareReconciler struct {
-	client.Client
-	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
-}
+type MiddlewareReconciler Dependencies
 
 func currentFalseCondition(conditions []metav1.Condition, generation int64) (metav1.Condition, bool) {
 	for _, condition := range conditions {
-		if condition.Status != metav1.ConditionFalse {
-			continue
+		// Updating records the last upgrade, even when the current installation is healthy.
+		if condition.Type != v1.CondTypeUpdating && condition.Status == metav1.ConditionFalse && condition.ObservedGeneration >= generation {
+			return condition, true
 		}
-		if condition.ObservedGeneration < generation {
-			continue
-		}
-		return condition, true
 	}
 	return metav1.Condition{}, false
 }
 
-// Keep an upgrade failure visible until all other conditions have recovered.
-func clearCompletedUpgradeCondition(conditions *[]metav1.Condition) {
-	for _, c := range *conditions {
-		if c.Type != v1.CondTypeUpdating && c.Status != metav1.ConditionTrue {
-			return
+// publicationState keeps a pending upgrade visible until selection and publication finish.
+func publicationState(owner client.Object, conditions *[]metav1.Condition, reconcileErr error) (v1.State, string) {
+	annotations := owner.GetAnnotations()
+	_, requested := annotations[v1.LabelUpdate]
+	upgrading := requested || annotations[v1.AnnotationPendingUpgrade] != ""
+	if upgrading && reconcileErr != nil {
+		if errors.Is(reconcileErr, consts.ErrPackageNotReady) {
+			return v1.StateUpdating, ""
 		}
+		status.FailUpgrade(owner, conditions, reconcileErr)
+		return v1.StateUnavailable, reconcileErr.Error()
 	}
-	removeCondition(conditions, v1.CondTypeUpdating)
+	if condition, ok := currentFalseCondition(*conditions, owner.GetGeneration()); ok {
+		return v1.StateUnavailable, condition.Message
+	}
+	if reconcileErr != nil {
+		return v1.StateUnavailable, reconcileErr.Error()
+	}
+	if upgrading {
+		return v1.StateUpdating, ""
+	}
+	return v1.StateAvailable, ""
 }
 
 // A package switch can change the published resources without changing the
@@ -111,19 +112,10 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, r.deleteMiddleware(ctx, mid)
 	}
 	if !controllerutil.ContainsFinalizer(mid, v1.FinalizerMiddleware) {
-		controllerutil.AddFinalizer(mid, v1.FinalizerMiddleware)
-		if updateErr := r.Update(ctx, mid); updateErr != nil {
-			log.FromContext(ctx).Error(updateErr, "failed to add finalizer for middleware", "namespace", mid.Namespace, "name", mid.Name)
-			return ctrl.Result{}, updateErr
+		if err := addOwnerFinalizer(ctx, r.Client, mid, v1.FinalizerMiddleware, "Middleware"); err != nil {
+			log.FromContext(ctx).Error(err, "failed to add finalizer for middleware", "namespace", mid.Namespace, "name", mid.Name)
+			return ctrl.Result{}, err
 		}
-		log.FromContext(ctx).Info("Middleware finalizer added",
-			"name", mid.Name,
-			"namespace", mid.Namespace,
-			"path", "mainline",
-			"finalizer_action", "add",
-			"legacy_reason", "",
-			"cleanup_result", "skipped",
-		)
 		return ctrl.Result{Requeue: true}, nil
 	}
 	if err := migrateConfigurationReferences(ctx, r.Client, r.Recorder, mid); err != nil {
@@ -142,35 +134,7 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	wasReconcilePaused := hasReconcilePaused(mid.Status.Conditions)
 
 	defer func() {
-		// Status convergence:
-		// - Updating is a transient state during the upgrade flow and should not persist due to errors/retries
-		// - Errors should be reflected as Unavailable + reason, not perpetual Updating
-		state := v1.StateAvailable
-		reason := ""
-
-		// Keep the upgrade condition until selection and publication both finish.
-		_, requested := mid.Annotations[v1.LabelUpdate]
-		upgrading := requested || mid.Annotations[v1.AnnotationPendingUpgrade] != ""
-		if !upgrading {
-			clearCompletedUpgradeCondition(&mid.Status.Conditions)
-		}
-
-		if condition, ok := currentFalseCondition(mid.Status.Conditions, mid.Generation); ok {
-			state = v1.StateUnavailable
-			reason = condition.Message
-		}
-
-		// For an active upgrade report the failing stage of this attempt.
-		if retErr != nil && (state == v1.StateAvailable || upgrading) {
-			state = v1.StateUnavailable
-			reason = retErr.Error()
-		}
-
-		if upgrading && state == v1.StateAvailable {
-			state = v1.StateUpdating
-			reason = ""
-		}
-
+		state, reason := publicationState(mid, &mid.Status.Conditions, retErr)
 		if state != mid.Status.State {
 			log.FromContext(ctx).Info("state transition", "from", string(mid.Status.State), "to", string(state), "reason", reason)
 		}
@@ -178,12 +142,9 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		mid.Status.State = state
 		mid.Status.Reason = reason
 
-		// Only advance ObservedGeneration when this reconcile has converged with no requeue needed, to avoid incorrectly marking as processed during failures/retries.
-		// Note: result is a named return value, readable inside defer.
-		if retErr == nil && !result.Requeue && result.RequeueAfter == 0 {
-			if mid.Status.ObservedGeneration < mid.Generation {
-				mid.Status.ObservedGeneration = mid.Generation
-			}
+		converged := retErr == nil && !result.Requeue && result.RequeueAfter == 0
+		if converged {
+			mid.Status.ObservedGeneration = max(mid.Status.ObservedGeneration, mid.Generation)
 		}
 
 		statusCtx := ctx
@@ -199,7 +160,7 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		// Advance the processed generation before scheduling the existence-only
 		// fallback; the fallback must not make a successful publish look pending.
-		if retErr == nil && !result.Requeue && result.RequeueAfter == 0 && mid.Status.ObservedGeneration == mid.Generation {
+		if converged && retErr == nil && mid.Status.ObservedGeneration == mid.Generation {
 			result.RequeueAfter = 5 * time.Minute
 		}
 	}()
@@ -279,6 +240,39 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	return ctrl.Result{}, nil
 }
 
+func addOwnerFinalizer(ctx context.Context, cli client.Client, owner client.Object, finalizer, kind string) error {
+	controllerutil.AddFinalizer(owner, finalizer)
+	if err := cli.Update(ctx, owner); err != nil {
+		return err
+	}
+	log.FromContext(ctx).Info(kind+" finalizer added", "name", owner.GetName(), "namespace", owner.GetNamespace(),
+		"path", "mainline", "finalizer_action", "add", "legacy_reason", "", "cleanup_result", "skipped")
+	return nil
+}
+
+func deletePath(legacy bool) string {
+	if legacy {
+		return "legacy"
+	}
+	return "mainline"
+}
+
+// Re-read on each conflict. A replacement at the same key owns its own
+// finalizer. Each controller keeps its existing cache and NotFound policy.
+func removeOwnerFinalizer(ctx context.Context, cli client.Client, owner client.Object, finalizer string, read func() (client.Object, error)) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest, err := read()
+		if err != nil {
+			return err
+		}
+		if latest.GetUID() != owner.GetUID() {
+			return nil
+		}
+		controllerutil.RemoveFinalizer(latest, finalizer)
+		return cli.Update(ctx, latest)
+	})
+}
+
 func (r *MiddlewareReconciler) deleteMiddleware(ctx context.Context, mid *v1.Middleware) error {
 	logger := log.FromContext(ctx).WithValues("name", mid.Name, "namespace", mid.Namespace)
 	hasFinalizer := controllerutil.ContainsFinalizer(mid, v1.FinalizerMiddleware)
@@ -292,11 +286,7 @@ func (r *MiddlewareReconciler) deleteMiddleware(ctx context.Context, mid *v1.Mid
 	}
 
 	resolved, usedLegacy, legacyReason, err := middleware.ResolveDeleteContext(ctx, r.Client, mid)
-	path := "mainline"
-	if usedLegacy {
-		path = "legacy"
-	}
-	logger = logger.WithValues("path", path, "legacy_reason", legacyReason)
+	logger = logger.WithValues("path", deletePath(usedLegacy), "legacy_reason", legacyReason)
 	cleanupResult := "success"
 	if err != nil {
 		if !middleware.CanSkipDeleteCleanup(mid) {
@@ -316,16 +306,8 @@ func (r *MiddlewareReconciler) deleteMiddleware(ctx context.Context, mid *v1.Mid
 			"warning", true, "finalizer_action", "remove", "cleanup_result", cleanupResult, "cleanup_error", err.Error())
 	}
 
-	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		latest, err := k8s.GetMiddleware(ctx, r.Client, mid.Name, mid.Namespace)
-		if err != nil {
-			return err
-		}
-		if latest.UID != mid.UID {
-			return nil // The finalizer belonged to the previous owner.
-		}
-		controllerutil.RemoveFinalizer(latest, v1.FinalizerMiddleware)
-		return r.Update(ctx, latest)
+	err = removeOwnerFinalizer(ctx, r.Client, mid, v1.FinalizerMiddleware, func() (client.Object, error) {
+		return k8s.GetMiddleware(ctx, r.Client, mid.Name, mid.Namespace)
 	})
 	if err != nil && !apiErrors.IsNotFound(err) {
 		return err
@@ -334,33 +316,6 @@ func (r *MiddlewareReconciler) deleteMiddleware(ctx context.Context, mid *v1.Mid
 	r.Recorder.Event(mid, "Normal", "Deleted", "Middleware cleanup completed")
 	logger.Info("Middleware deletion cleanup completed", "finalizer_action", "remove", "cleanup_result", cleanupResult)
 	return nil
-}
-
-func middlewareUpdatePredicate() predicate.Predicate {
-	return predicate.Funcs{
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			// Skip status-only update events
-			oldObj, ok := e.ObjectOld.(*v1.Middleware)
-			if !ok {
-				return true
-			}
-			newObj, ok := e.ObjectNew.(*v1.Middleware)
-			if !ok {
-				return true
-			}
-			// A referenced workload may already belong to another MID. Refresh its
-			// observer even when this update also carries a status change.
-			synchronizer.NotifyWorkloadReferenceChange(oldObj, newObj)
-
-			// Allow updates when spec or metadata fields changed even if status also changed in the same event.
-			if metadataChanged(oldObj, newObj) || !equality.Semantic.DeepEqual(oldObj.Spec, newObj.Spec) {
-				return true
-			}
-
-			// Skip status-only updates; allow unchanged-status updates.
-			return equality.Semantic.DeepEqual(oldObj.Status, newObj.Status)
-		},
-	}
 }
 
 // SetupWithManager sets up the controller with the Manager.

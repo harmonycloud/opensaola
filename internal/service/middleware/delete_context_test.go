@@ -327,3 +327,24 @@ func TestShouldUseLegacyDeleteFallback_PartialOperatorIncomplete(t *testing.T) {
 		t.Error("expected non-empty reason")
 	}
 }
+
+func TestResolveDeleteContextKeepsLiveFields(t *testing.T) {
+	m := fullMiddleware("mixed", "ns")
+	key := middlewareCacheKey(m.Name, m.Namespace)
+	k8s.MiddlewareCache.Set(key, *m.DeepCopy())
+	t.Cleanup(func() { k8s.MiddlewareCache.Delete(key) })
+	m.Labels[v1.LabelPackageName] = "current"
+	m.Spec.Baseline = "new"
+	m.Spec.OperatorBaseline = v1.OperatorBaseline{Name: "current-operator"}
+	got, used, reason, err := ResolveDeleteContext(t.Context(), nil, m)
+	if err != nil || !used || reason != "missing hard requirements: operatorBaseline.GvkName" {
+		t.Fatalf("fallback=%t reason=%q err=%v", used, reason, err)
+	}
+	if got.Labels[v1.LabelPackageName] != "current" || got.Spec.Baseline != "new" ||
+		got.Spec.OperatorBaseline != (v1.OperatorBaseline{Name: "current-operator", GvkName: "Redis"}) {
+		t.Fatalf("unexpected deletion target %v, %v", got.Labels, got.Spec)
+	}
+	if m.Spec.OperatorBaseline.GvkName != "" {
+		t.Fatal("fallback mutated the live object")
+	}
+}

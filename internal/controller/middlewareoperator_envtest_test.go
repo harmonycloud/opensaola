@@ -102,6 +102,7 @@ func TestOperatorUpgradeConvergesAfterClearingDeploymentOverride(t *testing.T) {
 	g.Expect(api.Get(ctx, key, mo)).To(Succeed())
 	g.Expect(mo.Status.State).To(Equal(v1.StateAvailable))
 	g.Expect(mo.Status.ObservedGeneration).To(Equal(mo.Generation))
+	g.Expect(meta.FindStatusCondition(mo.Status.Conditions, v1.CondTypeUpdating)).To(BeNil())
 	oldGeneration := mo.Generation
 	dep := &appsv1.Deployment{}
 	g.Expect(api.Get(ctx, key, dep)).To(Succeed())
@@ -130,6 +131,7 @@ func TestOperatorUpgradeConvergesAfterClearingDeploymentOverride(t *testing.T) {
 	g.Expect(mo.Status.State).To(Equal(v1.StateAvailable))
 	g.Expect(mo.Annotations).NotTo(HaveKey(v1.LabelUpdate))
 	g.Expect(mo.Labels).To(HaveKeyWithValue(v1.LabelPackageName, target.Name))
+	result := checkUpdating(t, mo.Status.Conditions, mo.Generation, metav1.ConditionTrue, v1.CondReasonUpdatingSuccess, "from 1 to 2")
 	for _, typ := range []string{v1.CondTypeChecked, v1.CondTypeBuildExtraResource, v1.CondTypeApplyOperator} {
 		c := meta.FindStatusCondition(mo.Status.Conditions, typ)
 		g.Expect(c).NotTo(BeNil(), typ)
@@ -140,5 +142,14 @@ func TestOperatorUpgradeConvergesAfterClearingDeploymentOverride(t *testing.T) {
 	g.Expect(dep.UID).To(Equal(depUID))
 	g.Expect(dep.Spec.MinReadySeconds).To(BeZero())
 	g.Expect(dep.Spec.Template.Spec.Containers[0].Image).To(Equal("operator:2"))
+	// A later ordinary spec edit should leave the upgrade at its original generation.
+	before = mo.DeepCopy()
+	mo.Spec.Deployment = &runtime.RawExtension{Raw: []byte(`{"spec":{"minReadySeconds":2}}`)}
+	g.Expect(api.Patch(ctx, mo, client.MergeFrom(before))).To(Succeed())
+	_, err = r.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(api.Get(ctx, key, mo)).To(Succeed())
+	g.Expect(mo.Generation).To(BeNumerically(">", result.ObservedGeneration))
+	g.Expect(meta.FindStatusCondition(mo.Status.Conditions, v1.CondTypeUpdating)).To(Equal(&result))
 	t.Logf("upgrade complete: generation=%d observed=%d, same owner and Deployment, image=operator:2", mo.Generation, mo.Status.ObservedGeneration)
 }

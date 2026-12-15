@@ -378,6 +378,33 @@ func TestRuntimeReconcile_OnDemandAPIReaderAndRequeue(t *testing.T) {
 		}
 	})
 
+	t.Run("partial list failures retain pod diagnostics and both errors", func(t *testing.T) {
+		t.Parallel()
+		mo, dep, pod, _ := newFixtures(false, false)
+		rsErr, eventErr := errors.New("replicasets denied"), errors.New("events denied")
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					switch list.(type) {
+					case *appsv1.ReplicaSetList:
+						return rsErr
+					case *corev1.EventList:
+						return eventErr
+					}
+					return c.List(ctx, list, opts...)
+				},
+			}).Build()
+
+		snapshot := new(MiddlewareOperatorRuntimeReconciler).collectRuntimeObjects(t.Context(), reader, dep)
+		if !errors.Is(snapshot.err, rsErr) || !errors.Is(snapshot.err, eventErr) {
+			t.Fatalf("expected both collection errors, got %v", snapshot.err)
+		}
+		got := deriveRuntimeDiagnostic(mo.Name, dep, snapshot.replicaSets, snapshot.pods, snapshot.pvcs, snapshot.events, snapshot.err)
+		if !strings.Contains(got, "ImagePullBackOff") || !strings.Contains(got, pod.Name) {
+			t.Fatalf("expected the pod image pull failure to take priority, got %q", got)
+		}
+	})
+
 	t.Run("unready primary uses selector on RS/Pod lists and skips unnecessary PVC list", func(t *testing.T) {
 		t.Parallel()
 		mo, dep, pod, req := newFixtures(false, false)

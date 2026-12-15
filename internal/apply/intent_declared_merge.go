@@ -18,9 +18,9 @@ package apply
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
-	"sort"
 
 	"github.com/harmonycloud/opensaola/pkg/tools"
 
@@ -91,7 +91,7 @@ func planDeclaredResourceIntent(converter managedfields.TypeConverter, before, l
 		return nil, fmt.Errorf("declared intent merge requires schema, live, effective and raw desired objects")
 	}
 	for _, obj := range []*unstructured.Unstructured{before, effectiveDesired, rawDesired} {
-		if obj != nil && (obj.GroupVersionKind() != live.GroupVersionKind() || obj.GetName() != live.GetName() || obj.GetNamespace() != live.GetNamespace()) {
+		if obj != nil && !sameDeclaredObject(obj, live) {
 			return nil, fmt.Errorf("declared intent merge requires matching resource identities")
 		}
 	}
@@ -100,9 +100,7 @@ func planDeclaredResourceIntent(converter managedfields.TypeConverter, before, l
 	}
 	inputs := []*unstructured.Unstructured{before, live, effectiveDesired, rawDesired}
 	objects := make([]intentDeclaredValue, len(inputs))
-	var liveScope *unstructured.Unstructured
-	var topology *schema.Schema
-	var root schema.TypeRef
+	var observed scopedIntent
 	for i, obj := range inputs {
 		if obj == nil {
 			continue
@@ -111,19 +109,18 @@ func planDeclaredResourceIntent(converter managedfields.TypeConverter, before, l
 			objects[i] = objects[previous]
 			continue
 		}
-		scoped := intentMergeScope(obj)
-		parsed, err := converter.ObjectToTyped(scoped)
+		input, err := parseScopedIntent(converter, obj)
 		if err != nil {
 			return nil, fmt.Errorf("declared intent schema validation failed for input %d", i)
 		}
 		if obj == live {
-			liveScope = scoped
-			topology, root = parsed.Schema(), parsed.TypeRef()
+			observed = input
 		}
-		objects[i] = intentDeclaredValue{value: scoped.Object, present: true}
+		objects[i] = intentDeclaredValue{value: input.scope.Object, present: true}
 	}
-	merger := intentDeclaredMerger{mode: mode, topology: topology, protected: protected, retained: map[string]struct{}{}, root: root, nativeType: declaredNativeType(live.GroupVersionKind())}
-	merged, err := merger.merge(objects[0], objects[1], objects[2], objects[3], intentDeclaredType{ref: root}, nil, false)
+	merger := observed.merger()
+	merger.mode, merger.protected, merger.retained = mode, protected, map[string]struct{}{}
+	merged, err := merger.merge(objects[0], objects[1], objects[2], objects[3], intentDeclaredType{ref: merger.root}, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -136,16 +133,12 @@ func planDeclaredResourceIntent(converter managedfields.TypeConverter, before, l
 		return nil, fmt.Errorf("merged declarations do not match the resource schema")
 	}
 	restoreIntentSystemFields(result, live)
-	if len(merger.atomicReleases) == 0 && declaredNativeObjectEquivalent(intentMergeScope(result), liveScope) {
+	if len(merger.atomicReleases) == 0 && declaredNativeObjectEquivalent(intentMergeScope(result), observed.scope) {
 		// Avoid repeated patches for already satisfied native omitempty values.
 		// This is semantic equality after merging, never removal of raw intent.
 		result = live.DeepCopy()
 	}
-	paths := make([]string, 0, len(merger.retained))
-	for path := range merger.retained {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
+	paths := sortedFieldNames(merger.retained)
 	return &DeclaredIntentMergeResult{Object: result, assertions: merger.assertions, namedEmptyLists: merger.namedEmptyLists, PreservedExternal: paths, BlockedDeletions: merger.blocked, DeletionChecks: compactDeclaredDeletionChecks(merger.checks), atomicReleases: merger.atomicReleases}, nil
 }
 
@@ -228,7 +221,7 @@ func (m *intentDeclaredMerger) merge(b, l, d, raw intentDeclaredValue, typ inten
 	}
 	switch wanted := raw.value.(type) {
 	case map[string]any:
-		if !opaque && (atom.Map == nil || atom.Map.ElementRelationship == schema.Atomic) {
+		if !granularMap(atom, opaque) {
 			if current, ok := l.value.(map[string]any); m.mode == actionOverlay && ok {
 				return intentDeclaredValue{value: tools.MergeMap(runtime.DeepCopyJSON(current), runtime.DeepCopyJSON(wanted)), present: true}, nil
 			}
@@ -286,7 +279,7 @@ func (m *intentDeclaredMerger) mergeAtomic(before, live, wanted intentDeclaredVa
 	}
 	needsRemoval := false
 	if before.present && !reflect.DeepEqual(before.value, wanted.value) {
-		lookup := declaredDeletionLookup{merger: m, lists: map[string]map[string]intentDeclaredMember{}}
+		lookup := declaredDeletionLookup{merger: m}
 		err := m.walkAtomicWithdrawals(before.value, wanted.value, typ, path, func(old any, child intentDeclaredType, removed fieldpath.Path) error {
 			current, _, err := lookup.find(live.value, typ, removed[len(path):])
 			if err != nil {
@@ -332,18 +325,24 @@ func (m *intentDeclaredMerger) remove(b, l intentDeclaredValue, typ intentDeclar
 		if m.isNativeContainer(path) {
 			return m.withdrawContainer(b, l, typ, path), nil
 		}
-		if len(path) > 0 && path[len(path)-1].Key != nil && (opaque || atom.Map != nil && atom.Map.ElementRelationship != schema.Atomic) {
+		if len(path) > 0 && path[len(path)-1].Key != nil && granularMap(atom, opaque) {
 			return m.removeMember(b, l, typ, atom, opaque, path)
 		}
 		// Set members and atomic map members have no independently removable
 		// children, even when their runtime value happens to contain a name.
 		return m.removeLeaf(b, l, typ, path), nil
 	}
-	if _, ok := b.value.(map[string]any); ok && (opaque || atom.Map != nil && atom.Map.ElementRelationship != schema.Atomic) {
-		if _, ok := l.value.(map[string]any); !ok {
+	// Granular collections retain any children that survive the withdrawal.
+	// Only an explicitly empty historical collection needs its own absence check.
+	var result intentDeclaredValue
+	var emptyBefore bool
+	var subject string
+	switch previous := b.value.(type) {
+	case map[string]any:
+		if _, ok := l.value.(map[string]any); !ok || !granularMap(atom, opaque) {
 			return m.removeLeaf(b, l, typ, path), nil
 		}
-		result, err := m.mergeMap(b, l, intentDeclaredValue{}, intentDeclaredValue{}, atom, opaque, path)
+		result, err = m.mergeMap(b, l, intentDeclaredValue{}, intentDeclaredValue{}, atom, opaque, path)
 		if err != nil {
 			return intentDeclaredValue{}, err
 		}
@@ -351,19 +350,11 @@ func (m *intentDeclaredMerger) remove(b, l intentDeclaredValue, typ intentDeclar
 		if !ok {
 			return intentDeclaredValue{}, fmt.Errorf("declaration map merge returned an invalid value at %s", intentSafePath(path))
 		}
-		if len(values) == 0 {
-			if m.deletionProtected(path) {
-				m.blockDeletion(path, "field is protected by another Apply manager")
-				return copyDeclaredValue(l), nil
-			}
-			if previous, valid := b.value.(map[string]any); valid && len(previous) == 0 {
-				m.checkDeletion(path)
-			}
-			return intentDeclaredValue{}, nil
+		if len(values) > 0 {
+			return result, nil
 		}
-		return result, nil
-	}
-	if _, ok := b.value.([]any); ok {
+		emptyBefore, subject = len(previous) == 0, "field"
+	case []any:
 		if _, ok := l.value.([]any); !ok {
 			return m.removeLeaf(b, l, typ, path), nil
 		}
@@ -372,29 +363,36 @@ func (m *intentDeclaredMerger) remove(b, l intentDeclaredValue, typ intentDeclar
 			m.blockDeletion(path, "list membership is ambiguous")
 			return copyDeclaredValue(l), nil
 		}
-		if associative {
-			result, err := m.mergeList(b, l, intentDeclaredValue{}, intentDeclaredValue{}, atom, opaque, keys, path)
-			if err != nil {
-				return intentDeclaredValue{}, err
-			}
-			values, ok := result.value.([]any)
-			if !ok {
-				return intentDeclaredValue{}, fmt.Errorf("declaration list merge returned an invalid value at %s", intentSafePath(path))
-			}
-			if len(values) == 0 {
-				if m.deletionProtected(path) {
-					m.blockDeletion(path, "list is protected by another Apply manager")
-					return copyDeclaredValue(l), nil
-				}
-				if previous, valid := b.value.([]any); valid && len(previous) == 0 {
-					m.checkDeletion(path)
-				}
-				return intentDeclaredValue{}, nil
-			}
+		if !associative {
+			return m.removeLeaf(b, l, typ, path), nil
+		}
+		result, err = m.mergeList(b, l, intentDeclaredValue{}, intentDeclaredValue{}, atom, opaque, keys, path)
+		if err != nil {
+			return intentDeclaredValue{}, err
+		}
+		values, ok := result.value.([]any)
+		if !ok {
+			return intentDeclaredValue{}, fmt.Errorf("declaration list merge returned an invalid value at %s", intentSafePath(path))
+		}
+		if len(values) > 0 {
 			return result, nil
 		}
+		emptyBefore, subject = len(previous) == 0, "list"
+	default:
+		return m.removeLeaf(b, l, typ, path), nil
 	}
-	return m.removeLeaf(b, l, typ, path), nil
+	if m.deletionProtected(path) {
+		m.blockDeletion(path, subject+" is protected by another Apply manager")
+		return copyDeclaredValue(l), nil
+	}
+	if emptyBefore {
+		m.checkDeletion(path)
+	}
+	return intentDeclaredValue{}, nil
+}
+
+func granularMap(atom schema.Atom, opaque bool) bool {
+	return opaque || atom.Map != nil && atom.Map.ElementRelationship != schema.Atomic
 }
 
 func (m *intentDeclaredMerger) removeLeaf(b, l intentDeclaredValue, typ intentDeclaredType, path fieldpath.Path) intentDeclaredValue {
@@ -417,6 +415,16 @@ func (m *intentDeclaredMerger) canRemoveLeaf(before, live any, typ intentDeclare
 	return true
 }
 
+// Identity keys must survive when a withdrawn member still has external fields.
+func memberPayload(fields map[string]any, keys value.FieldList) map[string]any {
+	payload := make(map[string]any, len(fields))
+	maps.Copy(payload, fields)
+	for _, key := range keys {
+		delete(payload, key.Name)
+	}
+	return payload
+}
+
 func (m *intentDeclaredMerger) removeMember(b, l intentDeclaredValue, typ intentDeclaredType, atom schema.Atom, opaque bool, path fieldpath.Path) (intentDeclaredValue, error) {
 	before, beforeOK := b.value.(map[string]any)
 	live, liveOK := l.value.(map[string]any)
@@ -424,21 +432,8 @@ func (m *intentDeclaredMerger) removeMember(b, l intentDeclaredValue, typ intent
 		m.blockDeletion(path, "associative member no longer has its expected shape")
 		return copyDeclaredValue(l), nil
 	}
-	beforePayload, livePayload := map[string]any{}, map[string]any{}
-	identity := map[string]bool{}
-	for _, key := range *path[len(path)-1].Key {
-		identity[key.Name] = true
-	}
-	for key, val := range before {
-		if !identity[key] {
-			beforePayload[key] = val
-		}
-	}
-	for key, val := range live {
-		if !identity[key] {
-			livePayload[key] = val
-		}
-	}
+	keys := *path[len(path)-1].Key
+	beforePayload, livePayload := memberPayload(before, keys), memberPayload(live, keys)
 	result, err := m.mergeMap(intentDeclaredValue{value: beforePayload, present: true}, intentDeclaredValue{value: livePayload, present: true}, intentDeclaredValue{}, intentDeclaredValue{}, atom, opaque, path)
 	if err != nil {
 		return intentDeclaredValue{}, err
@@ -458,46 +453,48 @@ func (m *intentDeclaredMerger) removeMember(b, l intentDeclaredValue, typ intent
 	// Remaining children are external or blocked historical deletions. Keep the
 	// actual identity keys so residual external configuration stays a valid item;
 	// the writer rejects the whole result if any historical deletion was blocked.
-	for key := range identity {
-		if val, exists := live[key]; exists {
-			payload[key] = runtime.DeepCopyJSONValue(val)
+	for _, key := range keys {
+		if val, exists := live[key.Name]; exists {
+			payload[key.Name] = runtime.DeepCopyJSONValue(val)
 		}
 	}
 	return result, nil
 }
 
-func (m *intentDeclaredMerger) mergeMap(b, l, d, raw intentDeclaredValue, atom schema.Atom, opaque bool, path fieldpath.Path) (intentDeclaredValue, error) {
-	keys := map[string]struct{}{}
-	for _, input := range []intentDeclaredValue{b, l, d, raw} {
-		if values, ok := input.value.(map[string]any); ok {
-			for key := range values {
-				keys[key] = struct{}{}
-			}
-		}
-	}
-	ordered := make([]string, 0, len(keys))
-	for key := range keys {
-		ordered = append(ordered, key)
-	}
-	sort.Strings(ordered)
-	out := map[string]any{}
-	for _, key := range ordered {
-		child := intentDeclaredType{opaque: opaque}
-		if opaque {
-			child.ref = opaqueDeclaredRef()
-		} else if field, found := atom.Map.FindField(key); found {
-			child.ref, child.defaultValue = field.Type, field.Default
-		} else {
-			child.ref = atom.Map.ElementType
-		}
-		childPath := appendDeclaredPath(path, fieldpath.PathElement{FieldName: &key})
-		merged, err := m.merge(declaredMapValue(b, key), declaredMapValue(l, key), declaredMapValue(d, key), declaredMapValue(raw, key), child, childPath, false)
+// Merge and withdrawal must visit the same schema edges in the same order,
+// including when a field is already absent from the observed object.
+func walkDeclaredMap(fields map[string]any, atom schema.Atom, opaque bool, path fieldpath.Path, visit func(string, intentDeclaredType, fieldpath.Path) error) error {
+	for _, key := range sortedFieldNames(fields) {
+		child, err := declaredMapChildType(atom, opaque, key)
 		if err != nil {
-			return intentDeclaredValue{}, err
+			return err
 		}
+		if err := visit(key, child, appendDeclaredPath(path, fieldpath.PathElement{FieldName: &key})); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *intentDeclaredMerger) mergeMap(b, l, d, raw intentDeclaredValue, atom schema.Atom, opaque bool, path fieldpath.Path) (intentDeclaredValue, error) {
+	// Build the union of keys before merging. Presence and values still come
+	// from each input independently so an explicit null stays distinguishable.
+	out := map[string]any{}
+	for _, input := range []intentDeclaredValue{b, l, d, raw} {
+		values, _ := input.value.(map[string]any)
+		maps.Copy(out, values)
+	}
+	err := walkDeclaredMap(out, atom, opaque, path, func(key string, child intentDeclaredType, childPath fieldpath.Path) error {
+		merged, err := m.merge(declaredMapValue(b, key), declaredMapValue(l, key), declaredMapValue(d, key), declaredMapValue(raw, key), child, childPath, false)
 		if merged.present {
 			out[key] = merged.value
+		} else {
+			delete(out, key)
 		}
+		return err
+	})
+	if err != nil {
+		return intentDeclaredValue{}, err
 	}
 	return intentDeclaredValue{value: out, present: true}, nil
 }
@@ -512,17 +509,10 @@ func declaredListKeys(atom schema.Atom, opaque bool, path fieldpath.Path, inputs
 	}
 	hasNamed, hasUnnamed := false, false
 	for _, input := range inputs {
-		items, ok := input.value.([]any)
-		if !ok {
-			continue
-		}
-		seen := map[string]bool{}
+		items, _ := input.value.([]any)
+		seen := make(map[string]bool, len(items))
 		for _, item := range items {
-			object, isMap := item.(map[string]any)
-			if !isMap {
-				hasUnnamed = true
-				continue
-			}
+			object, _ := item.(map[string]any)
 			nameValue, hasName := object["name"]
 			if !hasName {
 				hasUnnamed = true
@@ -550,10 +540,21 @@ type intentDeclaredMember struct {
 	path  fieldpath.PathElement
 }
 
+// Both list identity and default capture may fill an absent schema key.
+// An explicitly present null never receives a default.
+func associativeKeyDefault(item schema.Atom, name string) any {
+	if item.Map != nil {
+		if field, ok := item.Map.FindField(name); ok {
+			return field.Default
+		}
+	}
+	return nil
+}
+
 func (m *intentDeclaredMerger) listMembers(input intentDeclaredValue, atom schema.Atom, opaque bool, keys []string, path fieldpath.Path) ([]intentDeclaredMember, error) {
 	items, _ := input.value.([]any)
 	out := make([]intentDeclaredMember, 0, len(items))
-	seen := map[string]bool{}
+	seen := make(map[string]bool, len(items))
 	for _, item := range items {
 		var element fieldpath.PathElement
 		if len(keys) == 0 {
@@ -564,18 +565,15 @@ func (m *intentDeclaredMerger) listMembers(input intentDeclaredValue, atom schem
 			if !ok {
 				return nil, fmt.Errorf("invalid associative member at %s", intentSafePath(path))
 			}
-			fields := value.FieldList{}
+			fields := make(value.FieldList, 0, len(keys))
 			for _, keyName := range keys {
 				keyValue, present := object[keyName]
 				if !present && !opaque {
-					itemSchema, ok := m.topology.Resolve(atom.List.ElementType)
-					if ok && itemSchema.Map != nil {
-						if field, ok := itemSchema.Map.FindField(keyName); ok && field.Default != nil {
-							keyValue, present = field.Default, true
-						}
+					if itemSchema, ok := m.topology.Resolve(atom.List.ElementType); ok {
+						keyValue = associativeKeyDefault(itemSchema, keyName)
 					}
 				}
-				if !present || keyValue == nil {
+				if keyValue == nil {
 					return nil, fmt.Errorf("missing associative key at %s", intentSafePath(path))
 				}
 				if opaque {
@@ -585,7 +583,7 @@ func (m *intentDeclaredMerger) listMembers(input intentDeclaredValue, atom schem
 				}
 				fields = append(fields, value.Field{Name: keyName, Value: value.NewValueInterface(keyValue)})
 			}
-			sort.Slice(fields, func(i, j int) bool { return fields[i].Name < fields[j].Name })
+			fields.Sort()
 			element.Key = &fields
 		}
 		id, err := fieldpath.SerializePathElement(element)
@@ -601,52 +599,70 @@ func (m *intentDeclaredMerger) listMembers(input intentDeclaredValue, atom schem
 	return out, nil
 }
 
+// Both historical topology checks and field protection follow the same
+// schema edges. A non-field step needs a list or an opaque subtree.
+func declaredChildType(atom schema.Atom, opaque bool, pe fieldpath.PathElement) (intentDeclaredType, error) {
+	if pe.FieldName != nil {
+		return declaredMapChildType(atom, opaque, *pe.FieldName)
+	}
+	if !opaque && atom.List == nil {
+		return intentDeclaredType{}, fmt.Errorf("path requires a list schema")
+	}
+	return declaredListChildType(atom, opaque), nil
+}
+
+func declaredListChildType(atom schema.Atom, opaque bool) intentDeclaredType {
+	if opaque {
+		return intentDeclaredType{ref: opaqueDeclaredRef(), opaque: true}
+	}
+	return intentDeclaredType{ref: atom.List.ElementType}
+}
+
+func indexDeclaredMembers(members []intentDeclaredMember) map[string]intentDeclaredMember {
+	index := make(map[string]intentDeclaredMember, len(members))
+	for _, member := range members {
+		index[member.id] = member
+	}
+	return index
+}
+
 func (m *intentDeclaredMerger) mergeList(b, l, d, raw intentDeclaredValue, atom schema.Atom, opaque bool, keys []string, path fieldpath.Path) (intentDeclaredValue, error) {
-	indexes := [4]map[string]intentDeclaredMember{}
+	// Validate in historical, live, effective and declared order. Each identity
+	// holds the four inputs to merge, including explicit nulls and absent slots.
 	var ordered [4][]intentDeclaredMember
-	order := []intentDeclaredMember{}
-	seen := map[string]bool{}
 	for i, input := range []intentDeclaredValue{b, l, d, raw} {
 		members, err := m.listMembers(input, atom, opaque, keys, path)
 		if err != nil {
 			return intentDeclaredValue{}, err
 		}
-		indexes[i] = map[string]intentDeclaredMember{}
-		for _, member := range members {
-			indexes[i][member.id] = member
-		}
-		// Preserve live ordering, append new declarations, and visit historical
-		// members missing on both sides so their deletion can still be verified.
 		ordered[i] = members
 	}
-	for _, i := range []int{1, 3, 0} {
-		for _, member := range ordered[i] {
-			if !seen[member.id] {
-				seen[member.id] = true
-				order = append(order, member)
-			}
+	pending := make(map[string][4]intentDeclaredValue, max(len(ordered[0]), len(ordered[1]), len(ordered[3])))
+	for i, members := range ordered {
+		for _, item := range members {
+			inputs := pending[item.id]
+			inputs[i] = intentDeclaredValue{value: item.value, present: true}
+			pending[item.id] = inputs
 		}
 	}
-	out := []any{}
-	for _, member := range order {
-		inputs := [4]intentDeclaredValue{}
-		for i, index := range indexes {
-			entry, present := index[member.id]
-			inputs[i] = intentDeclaredValue{value: entry.value, present: present}
-		}
-		child := intentDeclaredType{opaque: opaque}
-		if opaque {
-			child.ref = opaqueDeclaredRef()
-		} else {
-			child.ref = atom.List.ElementType
-		}
-		childPath := appendDeclaredPath(path, member.path)
-		merged, err := m.merge(inputs[0], inputs[1], inputs[2], inputs[3], child, childPath, true)
-		if err != nil {
-			return intentDeclaredValue{}, err
-		}
-		if merged.present {
-			out = append(out, merged.value)
+	// Keep live order, append new declarations, then check historical
+	// withdrawals. Effective defaults alone never introduce a member.
+	out := make([]any, 0, len(ordered[1]))
+	for _, members := range [][]intentDeclaredMember{ordered[1], ordered[3], ordered[0]} {
+		for _, item := range members {
+			inputs, ok := pending[item.id]
+			if !ok {
+				continue
+			}
+			delete(pending, item.id)
+			child := declaredListChildType(atom, opaque)
+			merged, err := m.merge(inputs[0], inputs[1], inputs[2], inputs[3], child, appendDeclaredPath(path, item.path), true)
+			if err != nil {
+				return intentDeclaredValue{}, err
+			}
+			if merged.present {
+				out = append(out, merged.value)
+			}
 		}
 	}
 	if raw.present && m.ordersNamedMembers(path) {
@@ -659,6 +675,13 @@ func (m *intentDeclaredMerger) mergeList(b, l, d, raw intentDeclaredValue, atom 
 		return l, nil
 	}
 	return intentDeclaredValue{value: out, present: true}, nil
+}
+
+// Keep deterministic field order and a non-nil empty slice for PreservedExternal.
+func sortedFieldNames[V any](fields map[string]V) []string {
+	names := slices.AppendSeq(make([]string, 0, len(fields)), maps.Keys(fields))
+	slices.Sort(names)
+	return names
 }
 
 func (m *intentDeclaredMerger) retain(path fieldpath.Path) {
@@ -801,17 +824,10 @@ func (m declaredValueComparison) equalMap(wanted, observed map[string]any, atom 
 }
 
 func (m declaredValueComparison) equalList(al, bl []any, atom schema.Atom, opaque bool, path fieldpath.Path) bool {
-	if len(al) != len(bl) {
+	if len(al) != len(bl) || !opaque && atom.List == nil {
 		return false
 	}
-	child := intentDeclaredType{opaque: opaque}
-	if opaque {
-		child.ref = opaqueDeclaredRef()
-	} else if atom.List != nil {
-		child.ref = atom.List.ElementType
-	} else {
-		return false
-	}
+	child := declaredListChildType(atom, opaque)
 	// An opaque array reached through an atomic value has no schema key.
 	// The named-list overlay is applied only where merge visits the list.
 	if !opaque && atom.List.ElementRelationship == schema.Associative {
@@ -821,13 +837,10 @@ func (m declaredValueComparison) equalList(al, bl []any, atom schema.Atom, opaqu
 		if leftErr != nil || rightErr != nil {
 			return false
 		}
-		index := map[string]int{}
-		for i, member := range right {
-			index[member.id] = i
-		}
+		index := indexDeclaredMembers(right)
 		for _, member := range left {
-			i, ok := index[member.id]
-			if !ok || !m.equal(member.value, right[i].value, child, appendDeclaredPath(path, member.path)) {
+			other, ok := index[member.id]
+			if !ok || !m.equal(member.value, other.value, child, appendDeclaredPath(path, member.path)) {
 				return false
 			}
 		}
@@ -839,24 +852,4 @@ func (m declaredValueComparison) equalList(al, bl []any, atom schema.Atom, opaqu
 		}
 	}
 	return true
-}
-
-// Unlike overlap, this excludes protected descendants: deleting a granular map
-// can still remove unprotected siblings, while an atomic ancestor protects all
-// application-level named members below it.
-func declaredProtectedAncestor(set *fieldpath.Set, path fieldpath.Path) bool {
-	if set == nil {
-		return false
-	}
-	for _, element := range path {
-		if set.Members.Has(element) {
-			return true
-		}
-		child, exists := set.Children.Get(element)
-		if !exists {
-			return false
-		}
-		set = child
-	}
-	return false
 }

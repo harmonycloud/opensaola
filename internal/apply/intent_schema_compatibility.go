@@ -21,7 +21,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"reflect"
 	"slices"
 
@@ -76,7 +75,7 @@ func compareIntentTopology(old, now *resolvedIntentModel, record *resourceIntent
 	// A newly declared path can already contain independent live data, for
 	// example inside a previously untyped subtree. Check such ancestors too.
 	scoped := intentMergeScope(intentObject(live))
-	lookup := &declaredDeletionLookup{merger: newRoot.merger, lists: make(map[string]map[string]intentDeclaredMember)}
+	lookup := &declaredDeletionLookup{merger: newRoot.merger}
 	observe := func(path fieldpath.Path) (intentDeclaredValue, error) {
 		v, _, err := lookup.find(scoped.Object, newRoot.typ, path)
 		return v, err
@@ -90,10 +89,7 @@ func compareTopologyPath(left, right topologyNode, path fieldpath.Path) error {
 			return err
 		}
 		if element.Key != nil && !left.opaque {
-			keys := make([]string, 0, len(*element.Key))
-			for _, field := range *element.Key {
-				keys = append(keys, field.Name)
-			}
+			keys := identityFieldNames(*element.Key)
 			if left.atom.List == nil || !sameIdentityKeys(keys, left.atom.List.Keys) {
 				return managedWriteBlocked("recorded list keys do not match field topology at %s", safeDeclaredPath(path[:i]))
 			}
@@ -121,15 +117,7 @@ func resolveTopologyNode(m *intentDeclaredMerger, t intentDeclaredType) topology
 }
 
 func (n topologyNode) child(pe fieldpath.PathElement) topologyNode {
-	var t intentDeclaredType
-	switch {
-	case pe.FieldName != nil:
-		t, _ = declaredMapChildType(n.atom, n.opaque, *pe.FieldName)
-	case n.opaque:
-		t = intentDeclaredType{ref: opaqueDeclaredRef(), opaque: true}
-	case n.atom.List != nil:
-		t.ref = n.atom.List.ElementType
-	}
+	t, _ := declaredChildType(n.atom, n.opaque, pe)
 	child := resolveTopologyNode(n.merger, t)
 	if pe.FieldName != nil && n.atom.Map != nil {
 		for i := range n.atom.Map.Unions {
@@ -243,11 +231,14 @@ func compareUsedTopology(a, b topologyNode, path fieldpath.Path, v any, observe 
 	if err := compareTopologyNode(a, b, path); err != nil && !(live.present && safeNewDeclaration(b, v, live.value)) {
 		return err
 	}
+	visit := func(pe fieldpath.PathElement, child any) error {
+		return compareUsedTopology(a.child(pe), b.child(pe), appendDeclaredPath(path, pe), child, observe)
+	}
 	switch x := v.(type) {
 	case map[string]any:
-		for _, key := range slices.Sorted(maps.Keys(x)) {
+		for _, key := range sortedFieldNames(x) {
 			pe := fieldpath.PathElement{FieldName: &key}
-			if err := compareUsedTopology(a.child(pe), b.child(pe), appendDeclaredPath(path, pe), x[key], observe); err != nil {
+			if err := visit(pe, x[key]); err != nil {
 				return err
 			}
 		}
@@ -263,14 +254,14 @@ func compareUsedTopology(a, b topologyNode, path fieldpath.Path, v any, observe 
 				return err
 			}
 			for _, item := range members {
-				if err := compareUsedTopology(a.child(item.path), b.child(item.path), appendDeclaredPath(path, item.path), item.value, observe); err != nil {
+				if err := visit(item.path, item.value); err != nil {
 					return err
 				}
 			}
 		} else {
 			for i, item := range x {
 				pe := fieldpath.PathElement{Index: &i}
-				if err := compareUsedTopology(a.child(pe), b.child(pe), appendDeclaredPath(path, pe), item, observe); err != nil {
+				if err := visit(pe, item); err != nil {
 					return err
 				}
 			}

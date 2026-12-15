@@ -17,6 +17,7 @@ limitations under the License.
 package middlewarepackage
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 
@@ -50,9 +51,7 @@ func handlePackageResources(ctx context.Context, cli client.Client, act consts.H
 		}
 		if err := deletePackageResource(ctx, cli, mp, def.GetName(), object); err != nil {
 			log.FromContext(ctx).Error(err, "failed to clean up package definition", "package", mp.Name, "name", def.GetName())
-			if firstErr == nil {
-				firstErr = err
-			}
+			firstErr = cmp.Or(firstErr, err)
 		}
 	}
 	return firstErr
@@ -70,7 +69,7 @@ func cleanupDefinitions(ctx context.Context, cli client.Client, mp *v1.Middlewar
 		}
 	}
 	log.FromContext(ctx).Info("reading live package definition inventory for uninstall", "package", mp.Name, "archiveError", archiveErr.Error())
-	reader := apply.NewManagedResourceWriter(cli).Reader
+	reader := apply.ManagedResourceReader(cli)
 	var defs []*unstructured.Unstructured
 	for _, kind := range []string{"MiddlewareBaseline", "MiddlewareOperatorBaseline", "MiddlewareActionBaseline", "MiddlewareConfiguration"} {
 		list := &metav1.PartialObjectMetadataList{}

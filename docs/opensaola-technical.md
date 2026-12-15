@@ -37,7 +37,7 @@
 - [6. 服务层详解](#6-服务层详解)
   - [6.1 各 service 的职责和核心方法](#61-各-service-的职责和核心方法)
 - [7. Watcher / Syncer 机制](#7-watcher--syncer-机制)
-  - [7.1 CR Watcher](#71-cr-watcherpkgservicewatchercustomresourcego)
+  - [7.1 CR Watcher](#71-cr-watcherinternalservicewatchercustomresourcego)
   - [7.2 Synchronizer](#72-synchronizer)
 - [8. 升级触发机制](#8-升级触发机制)
   - [8.1 触发方式](#81-触发方式)
@@ -56,13 +56,13 @@
   - [10.3 TAR 操作（tar.go）](#103-tar-操作targo)
   - [10.4 JSON/Map 工具（json.go）](#104-jsonmap-工具jsongo)
   - [10.5 其他工具](#105-其他工具)
-- [11. K8s 操作封装（pkg/k8s）](#11-k8s-操作封装pkgk8s)
-  - [11.1 Client 工厂（kubeClient/client.go）](#111-client-工厂kubeclientclientgo)
+- [11. K8s 操作封装（internal/k8s）](#11-k8s-操作封装internalk8s)
+  - [11.1 Client 工厂（kubeclient/client.go）](#111-client-工厂kubeclientclientgo)
   - [11.2 CRD 资源 CRUD](#112-crd-资源-crud)
   - [11.3 原生资源操作](#113-原生资源操作)
   - [11.4 Informer（informer.go）](#114-informerinformergo)
   - [11.5 Patch 工具（patch.go）](#115-patch-工具patchgo)
-  - [11.6 Pod Exec（k8s.go）](#116-pod-execk8sgo)
+  - [11.6 Pod Exec（execute_cue.go）](#116-pod-execexecute_cuego)
 - [12. 关键设计决策](#12-关键设计决策)
 
 ---
@@ -271,7 +271,7 @@ MiddlewareAction (Namespaced) -- 引用 --> MiddlewareActionBaseline
 | `ExecuteHttp` | 执行 HTTP 请求 |
 | `Running` | 运行中 |
 | `TemplateParseWithBaseline` | 模板解析与基线合并 |
-| `Updating` | 更新中 |
+| `Updating` | MID 或 MO 最近一次包升级的进度或结果 |
 | `ReconcilePaused` | 已暂停向下层资源写入（MID/MO） |
 | `ReconcileAdoption` | MID 主 CR 暂停期间实际变更的采纳结果 |
 
@@ -345,8 +345,8 @@ MiddlewareAction (Namespaced) -- 引用 --> MiddlewareActionBaseline
 | observedGeneration | int64 | 否 | 0 | 已观察到的 Generation | 用于判断是否需要更新 |
 | conditions | []metav1.Condition | 否 | nil | 条件列表 | patchMergeKey=type，patchStrategy=merge |
 | customResources | CustomResources | 否 | 零值 | 关联 CR 的状态快照 | 由 Synchronizer 在资源变更后同步 |
-| state | State | 否 | `""` | 整体状态 | 任何 Condition 为 False 则为 Unavailable |
-| reason | string | 否 | `""` | 状态原因 | 取第一个 False Condition 的 Message |
+| state | State | 否 | `""` | 整体状态 | 反映当前发布状态，独立于历史升级结果 |
+| reason | string | 否 | `""` | 状态原因 | 记录本轮协调错误或当前代发布步骤的失败原因，忽略保留的历史升级结果 |
 | renderedConfigurationResources | []RenderedConfigurationResource | 否 | nil | 已受生命周期治理的 Configuration 资源清单 | 模板变空/引用移除后的 Kind 感知清理依据；控制器维护 |
 | pendingConfigurationWrite | PendingConfigurationWrite | 否 | nil | 当前正在发布的一个 Configuration 目标、来源、策略和操作标识 | 控制器在重启或请求结果不明时核对实际对象；不保存资源 spec |
 | renderedConfigurationResourcesGeneration | int64 | 否 | 0 | 上次整批 Configuration 发布与撤回清理均完成时的 MID Generation | 单项成功时先记录实际 UID，后续项失败不推进代际 |
@@ -724,7 +724,7 @@ Configuration 管理的资源。
 - `Updating` - 升级流程中
 
 **Unavailable 判定规则差异**：
-- **Middleware / MiddlewareOperator**：仅当任何 Condition 为 **False** 时标记为 Unavailable（Unknown 不触发）
+- **Middleware / MiddlewareOperator**：本轮协调出错或当前代发布步骤失败时可显示 `Unavailable`。单独保留的 `Updating=False` 不影响当前状态。
 - **MiddlewareAction**：当任何 Condition 为 **False 或 Unknown** 时均标记为 Unavailable
 
 **Phase**（用于 CustomResources.Phase，从底层 CR 的 status 同步）：
@@ -744,11 +744,11 @@ Configuration 管理的资源。
     v
 [是否有 LabelUpdate 注解?]
     |
-    |-- 是 --> [ReplacePackage] -- 失败 --> Unavailable (Updating=False)
+    |-- 是 --> [ReplacePackage] -- 失败 --> Updating=False
     |              |
     |              | 成功
     |              v
-    |          State=Updating --> State=Available (Updating=True)
+    |          Updating=Unknown --> [发布目标资源] --> 成功后 Updating=True
     |
     |-- 否 --> [判断 Generation vs ObservedGeneration]
                    |
@@ -903,8 +903,7 @@ MID 读取主 CR 的实际 `spec`，将其与暂停前 overrides 保存在同命
    - 如果其他错误：返回错误
 
 2. **defer 状态更新**：
-   - 遍历所有 Conditions，如果任何 Condition 为 False，State = Unavailable，Reason = 该 Condition 的 Message
-   - 否则 State = Available，Reason = ""
+   - 根据本轮发布错误和当前代的步骤条件计算 State，忽略保留的 `Updating` 结果。升级尚未完成时 State 可为 `Updating`。
    - 调用 `k8s.UpdateMiddlewareStatus` 更新状态
 
 3. **Check 校验**：调用 `middleware.Check`
@@ -915,7 +914,7 @@ MID 读取主 CR 的实际 `spec`，将其与暂停前 overrides 保存在同命
 
 5. **Generation 判断**：
    - `observedGeneration == 0`：调用 `HandleResource(Publish)`
-   - `generation > observedGeneration` 或 `state == Updating`：调用 `HandleResource(Update)`
+   - 当 `generation > observedGeneration` 或有未完成的升级发布时，调用 `HandleResource(Update)`，同名基线切包也会触发。
 
 **HandleResource 调用链**：
 ```
@@ -1005,20 +1004,18 @@ HandleResource(Delete)
    - **存在**：
      - Secret 正在删除且带 `package-secret-cleanup` finalizer：检查引用 -> HandleResource(Delete) -> 删除 MiddlewarePackage -> 移除 finalizer
      - 解析包 -> 创建/更新 MiddlewarePackage
-     - 有 `install` 注解：禁用同组件的其他已启用包 -> HandleResource(Publish)（发布 Baseline/Config/Action） -> 设置 enabled=true
+     - 有 `install` 注解：调用 `activatePackage` 发布定义，提交后启用目标包并停用旧包
      - 有 `uninstall` 注解：兼容软卸载路径，检查引用 -> HandleResource(Delete) -> 设置 enabled=false
    - **不存在**（删除事件）：
      - 删除对应的 MiddlewarePackage
 
-**HandleResource(Publish) 调用链**：
-```
-HandleResource(Publish)
-    -> 获取包中所有 MiddlewareBaseline -> 逐个 Deploy（设置 labels + OwnerReference -> Create）
-    -> 获取包中所有 MiddlewareOperatorBaseline -> 逐个 Deploy
-    -> 获取包中所有 MiddlewareActionBaseline -> 逐个 Deploy
-    -> 获取包中所有 MiddlewareConfiguration -> 逐个 Deploy
-    （每一步失败都会回滚已发布的同类资源）
-```
+**包定义发布流程**
+
+`HandleResource(Publish)` 在包 Secret 上设置安装注解，交给 `HandleSecret` 和 `activatePackage`。四类定义（MB、MOB、MAB、MCF）共用 `internal/service/middlewarepackage/switch_definitions.go` 中的写入逻辑。
+
+1. `prepareDefinitions` 检查归属，对创建或更新请求做服务端预检，准备回滚记录。
+2. 持久化切换记录后，`writeDefinition` 逐个写入。控制器读回并核对对象 UID 和内容摘要。
+3. 提交前写入或核对失败时，按记录回滚。提交后启用目标包并清理旧版本，重启后可继续处理。
 
 ### 5.6 MiddlewareAction Controller
 
@@ -1058,12 +1055,12 @@ HandleResource(Publish)
 
 ### 6.1 各 service 的职责和核心方法
 
-#### middleware（pkg/service/middleware/middleware.go）
+#### middleware（internal/service/middleware/middleware.go）
 
 | 方法 | 职责 |
 |------|------|
 | `Check` | 校验 Middleware，设置 Checked Condition |
-| `ReplacePackage` | 处理升级流程：获取新包 -> 获取新 Baseline -> 更新 Spec/Labels -> 等待包就绪 |
+| `ReplacePackage` | 确认目标包启用并解析目标基线，再切换标签、基线与发布记录 |
 | `TemplateParseWithBaseline` | 获取 Baseline -> 深度合并参数/配置/标签/注解/PreActions -> 模板渲染 Parameters、Configurations、ObjectMeta |
 | `HandleResource` | 总控：模板解析 -> PreActions -> 额外资源 -> CR |
 | `handleExtraResource` | 获取并渲染 MiddlewareConfigurations -> 维护渲染资源清单；停用时仅按先前解析为 `configurationDisablePolicy=delete` 的清单清理（CRD 硬保护） |
@@ -1071,35 +1068,34 @@ HandleResource(Publish)
 
 **NecessaryIgnore**：`["repository"]` - 校验必填参数时忽略的键列表
 
-#### middlewarebaseline（pkg/service/middlewarebaseline/）
+#### middlewarebaseline（internal/service/middlewarebaseline/）
 
 | 方法 | 职责 |
 |------|------|
 | `Check` | 校验并更新状态 |
 | `Get` | 从集群获取，或从包中获取并缓存（`sync.Map`） |
-| `Deploy` | 设置 labels + OwnerReference -> 创建资源 |
 
-#### middlewareoperator（pkg/service/middlewareoperator/）
+#### middlewareoperator（internal/service/middlewareoperator/）
 
 | 方法 | 职责 |
 |------|------|
 | `Check` | 校验 baseline 非空 |
-| `ReplacePackage` | 处理升级（与 Middleware 类似） |
+| `ReplacePackage` | 选择目标 Operator 基线，保留 `globe` 和 `preActions`，清除部署、权限和 Configuration 覆盖 |
 | `TemplateParseWithBaseline` | 获取 OperatorBaseline -> 合并整个 Spec -> 渲染 -> HandlePreActions |
 | `HandleResource` | 总控：模板解析 -> PreActions -> 额外资源 -> RBAC -> Deployment |
 | `handleRBAC` | 遍历 permissions -> 生成 SA + Role/ClusterRole + RoleBinding/ClusterRoleBinding |
 | `buildDeployment` | 反序列化 Deployment -> 设置 name/namespace/labels/ownerRef -> 创建或更新 |
 | `CompareDeployment` | 比较实际 Deployment 与期望的差异，不一致则恢复 |
 
-#### middlewarepackage（pkg/service/middlewarepackage/）
+#### middlewarepackage（internal/service/middlewarepackage/）
 
 | 方法 | 职责 |
 |------|------|
 | `Check` | 校验并更新状态 |
 | `HandleSecret` | 处理 Secret 事件：创建 MiddlewarePackage -> 根据注解执行安装/卸载 |
-| `HandleResource` | 从包中获取所有 Baseline/Configuration/Action -> 批量 Deploy/Delete（失败回滚） |
+| `HandleResource` | 请求激活中间件包，或清理该包持有的定义 |
 
-#### middlewareaction（pkg/service/middlewareaction/）
+#### middlewareaction（internal/service/middlewareaction/）
 
 | 方法 | 职责 |
 |------|------|
@@ -1118,7 +1114,7 @@ HandleResource(Publish)
 - `KubectlEdit` - 编辑/创建 K8s 资源
   目标不存在时，若 `output` 显式包含业务字段（如 `data`、`stringData`、`spec`），则请求 API Server 创建对象。空输出且无其他修改时跳过；仅修改标签、注解或状态时，需要目标已经存在。
 
-#### middlewareconfiguration（pkg/service/middlewareconfiguration/）
+#### middlewareconfiguration（internal/service/middlewareconfiguration/）
 
 | 方法 | 职责 |
 |------|------|
@@ -1126,9 +1122,8 @@ HandleResource(Publish)
 | `Get` | 从集群获取，或从包中获取并缓存 |
 | `GetTemplateParsedMiddlewareConfigurations` | 获取并渲染所有 Configuration 模板 |
 | `Handle` | 将渲染后的模板解析为 unstructured -> 判断是否 Namespaced -> 设置 labels/annotations/ownerRef -> 创建/更新/删除 |
-| `Deploy` | 设置 labels + OwnerReference -> 创建资源 |
 
-#### packages（pkg/service/packages/）
+#### packages（internal/service/packages/）
 
 | 方法 | 职责 |
 |------|------|
@@ -1149,7 +1144,7 @@ HandleResource(Publish)
 - `configurations/` - Configuration YAML 文件
 - `actions/` - Action YAML 文件
 
-#### customresource（pkg/service/customresource/）
+#### customresource（internal/service/customresource/）
 
 | 方法 | 职责 |
 |------|------|
@@ -1157,17 +1152,19 @@ HandleResource(Publish)
 | `GetNeedPublishCustomResource` | 构建要发布的 CR（unstructured） |
 | `RestoreIfIllegalUpdate` | 检查 kubectl 修改并还原（通过 managedFields 判断） |
 
-#### status（pkg/service/status/condition.go）
+#### status（internal/service/status/）
+
+`condition.go` 提供通用条件操作。`upgrade.go` 中的 `BeginUpgrade`、`SetUpdating` 和 `FailUpgrade` 维护 MID 和 MO 的 `Updating`，记录目标版本、进度和失败原因。
 
 | 方法 | 职责 |
 |------|------|
 | `GetCondition` | 从 Conditions 列表获取指定类型的 Condition，不存在则初始化 |
 | `Condition.Failed` | 设置 Condition 为 False + 对应的失败 Reason |
-| `Condition.Success` | 设置 Condition 为 True + 对应的成功 Reason，Message="成功" |
+| `Condition.Success` | 设置 Condition 为 True + 对应的成功 Reason，Message=`Succeeded` |
 | `Condition.SuccessWithMsg` | 设置 Condition 为 True + 自定义 Message |
 | `ConditionInit` | 创建初始 Condition（Status=Unknown, Reason=Initing） |
 
-#### consts（pkg/service/consts/）
+#### consts（internal/service/consts/）
 
 定义所有常量：
 - `HandleAction`：`publish` / `delete` / `update`
@@ -1178,7 +1175,7 @@ HandleResource(Publish)
 
 ## 7. Watcher / Syncer 机制
 
-### 7.1 CR Watcher（pkg/service/watcher/customresource.go）
+### 7.1 CR Watcher（internal/service/watcher/customresource.go）
 
 **CustomResourceWatcher 结构**：
 - `GVK` - 监听的资源类型
@@ -1242,57 +1239,23 @@ HandleResource(Publish)
 ### 8.1 触发方式
 
 在 Middleware 或 MiddlewareOperator 的 **Annotations** 中添加：
-- `middleware.cn/update: <目标版本号>` - 触发升级
-- `middleware.cn/baseline: <目标基线名称>` - 指定升级后的基线（仅 Middleware）
+- `middleware.cn/update: <目标包版本>` 使用目标包 `metadata.yaml` 的 `version`。
+- `middleware.cn/baseline: <目标基线名称>` 可选，默认沿用实例的 `spec.baseline`。
 
 ### 8.2 升级流程（以 Middleware 为例）
 
-```
-检测到 LabelUpdate 注解
-    |
-    v
-加锁（updatingLocker sync.Mutex）
-    |
-    v
-再次确认注解存在（防止并发）
-    |
-    v
-设置 State=Updating -> 更新状态
-    |
-    v
-Checked=True?
-    |-- 否 --> 返回
-    |-- 是 -->
-        获取新包（通过 component + version 标签查找 MiddlewarePackage）
-            |
-            v
-        新包数量 != 1 --> 错误
-            |
-            v
-        从新包获取目标 Baseline
-            |
-            v
-        更新 Middleware:
-            - Spec.Baseline = 新 Baseline 名称
-            - Labels[packageversion] = 新版本
-            - Labels[packagename] = 新包名
-            - 删除 update 注解
-            |
-            v
-        等待包就绪（最多重试 3 次，每次等 5 秒）
-            |
-            v
-        更新 Middleware 资源
-            |
-            v
-        设置 Updating Condition
-        defer: 成功 -> Updating=True / 失败 -> Updating=False
-```
+1. 新请求开始时，`Updating` 进入 `Unknown / Initing`。目标包还在安装时显示 `Unknown / PackageNotReady`。若目标包安装被拒，控制器先持久化 `False / UpdatingFailed` 再清除请求，旧包仍可用。
+2. 目标包可用后，控制器一起写入 `middleware.cn/packagename`、`middleware.cn/packageversion` 标签与 `spec.baseline`，用 `middleware.cn/pending-upgrade` 替换请求注解。发布记录包含来源版本及目标信息，旧记录可能缺少来源版本。
+3. 发布资源时通常显示 `Unknown / PublishingResources`。MID 执行前置动作，发布 Configuration 和主资源。MO 发布所需的 Configuration、RBAC 和 Deployment。发布确认后才记录 `True / UpdatingSuccess`，业务就绪需另查。
+4. 发布失败时，`False / UpdatingFailed` 的 `message` 包含目标和原因。保留发布记录时可在同一代接续，包括控制器重启后。重试期间可保留失败信息，成功后更新同一条条件。
+
+**MID 的字段。** 切包补丁只修改 `spec.baseline`。`necessary`、`parameters`、`operatorBaseline`、`preActions` 和 `configurations` 保留原声明。控制器按目标基线重新渲染，有效配置可能改变。`spec.reconcileOverrides` 由控制器维护，按[暂停与恢复规则](reconcile-suspension_zh.md)处理。
+
+**读取结果。** 普通协调和参数变更保留最近一次结果。`observedGeneration` 表示记录该条件时观察到的代次。仅改注解时 generation 可以不变，`lastTransitionTime` 只随条件状态值的变化而更新。两者都不能单独标识一次升级。见[升级结果](upgrade-guide_zh.md#升级结果)。
 
 ### 8.3 MiddlewareOperator 升级特殊处理
 
-- 升级时保留 `Globe` 和 `PreActions`，其余 Spec 字段重置
-- 重新从新 Baseline 获取模板
+切包时 MO 使用目标 `spec.baseline`，只保留实例的 `globe` 和 `preActions`。`permissionScope`、`permissions`、`deployment` 与 `configurations` 实例覆盖会清除。目标基线参与后续渲染。例如，原先显式设置的 `spec.deployment.spec.minReadySeconds` 会随 `deployment` 一起清除。升级前记录必要的覆盖值，核对目标基线，按需重新声明。
 
 ---
 
@@ -1456,47 +1419,44 @@ type TarInfo struct {
 
 ---
 
-## 11. K8s 操作封装（pkg/k8s）
+## 11. K8s 操作封装（internal/k8s）
 
-### 11.1 Client 工厂（kubeClient/client.go）
+### 11.1 Client 工厂（kubeclient/client.go）
 
 | 方法 | 返回类型 | 用途 |
 |------|---------|------|
 | `GetDynClient` | `*dynamic.DynamicClient` | 动态客户端（Informer 使用） |
-| `GetRuntimeClient` | `client.Client` | controller-runtime 客户端 |
 | `GetApiextensionsv1Client` | `*apiextclientset.Clientset` | CRD 操作客户端 |
 | `GetClientSet` | `*kubernetes.Clientset` | 标准客户端集（Pod exec 使用） |
 | `GetDiscoveryClient` | `*discovery.DiscoveryClient` | 资源发现客户端 |
 
 ### 11.2 CRD 资源 CRUD
 
-每个 CRD 资源都有对应的 k8s 操作文件，提供统一的 CRUD 接口：
+四类集群级定义通过 `definition.go` 读取对象、更新校验状态。首次从客户端读取，更新冲突后优先用 APIReader 获取最新资源版本。各自的校验规则仍由对应的 Service 维护。
 
 | 资源 | 文件 | 作用域 | 缓存 | 状态更新 |
 |------|------|--------|------|----------|
 | Middleware | middleware.go | Namespaced | `MiddlewareCache` (sync.Map) | RetryOnConflict + DeepEqual 跳过 |
 | MiddlewareOperator | middlewareoperator.go | Namespaced | `MiddlewareOperatorCache` | RetryOnConflict + DeepEqual 跳过 |
-| MiddlewareBaseline | middlewarebaseline.go | Cluster | 无 | RetryOnConflict |
-| MiddlewareOperatorBaseline | middlewareoperatorbaseline.go | Cluster | 无 | RetryOnConflict |
+| MiddlewareBaseline | definition.go | Cluster | 无 | RetryOnConflict |
+| MiddlewareOperatorBaseline | definition.go | Cluster | 无 | RetryOnConflict |
 | MiddlewarePackage | middlewarepackage.go | Cluster | `MiddlewarePackageCache` | RetryOnConflict |
 | MiddlewareAction | middlewareaction.go | Namespaced | 无 | RetryOnConflict |
-| MiddlewareActionBaseline | middlewareactionbaseline.go | Cluster | 无 | RetryOnConflict |
-| MiddlewareConfiguration | middlewareconfiguration.go | Cluster | 无 | RetryOnConflict |
+| MiddlewareActionBaseline | definition.go | Cluster | 无 | RetryOnConflict |
+| MiddlewareConfiguration | definition.go | Cluster | 无 | RetryOnConflict |
 
 ### 11.3 原生资源操作
 
 | 文件 | 资源 | 操作 |
 |------|------|------|
-| deployment.go | Deployment | Create, CreateOrUpdate, Update, Get, GetList, Delete, CompareSpec |
-| secret.go | Secret | Create, Delete, Update, Get, GetList |
+| deployment.go | Deployment | Create, CreateOrPatch, Patch, Get, Delete, ReconcileDeploymentSpec |
+| secret.go | Secret | Update, Get, GetList |
 | rbac.go | ServiceAccount, Role, ClusterRole, RoleBinding, ClusterRoleBinding | Create, CreateOrUpdate, Update, Get, Delete |
-| customresource.go | Unstructured | Create, CreateOrUpdate, Update, Get, List, Delete, IsNamespaced |
-| sts.go | StatefulSet | GetList |
-| pod.go | Pod | GetList |
-| pvc.go | PVC | GetList |
-| svc.go | Service | GetList |
-| daemonsets.go | DaemonSet | GetList |
-| replicaSet.go | ReplicaSet | GetList |
+| customresource.go | Unstructured | Get, List, Delete |
+| sts.go | StatefulSet | DeriveStatefulSetPhase |
+| daemonsets.go | DaemonSet | DeriveDaemonSetPhase |
+
+同步器通过 `internal/service/synchronizer/resource_cache_informer.go` 的命名空间缓存列出工作负载、Pod、Service 和 PVC。
 
 ### 11.4 Informer（informer.go）
 
@@ -1516,9 +1476,9 @@ type TarInfo struct {
 
 提供 `CreatePatch`、`ApplyPatch`、`ValidatePatch` 方法
 
-### 11.6 Pod Exec（k8s.go）
+### 11.6 Pod Exec（execute_cue.go）
 
-`ExecCommandInContainer` - 在 Pod 容器中执行命令（通过 SPDY Executor）
+`internal/service/middlewareaction/execute_cue.go` 中的 `execCueCommand` 使用 SPDY 在 Pod 容器中执行命令。
 
 ---
 

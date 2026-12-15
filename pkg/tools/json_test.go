@@ -17,6 +17,7 @@ limitations under the License.
 package tools
 
 import (
+	"reflect"
 	"testing"
 )
 
@@ -159,5 +160,31 @@ func TestIsExistInStringSlice_NotFound(t *testing.T) {
 				t.Errorf("IsExistInStringSlice(%v, %q) = true, want false", tt.slice, tt.target)
 			}
 		})
+	}
+}
+
+func TestMergeArrayMatchesAllSharedNamesBeforePosition(t *testing.T) {
+	t.Parallel()
+	old := []any{map[string]any{"name": "api", "slot": 1}, map[string]any{"name": "api", "slot": 2}}
+	edits := []any{map[string]any{"name": "new"}, map[string]any{"name": "api", "ready": true}}
+	want := []any{
+		map[string]any{"name": "api", "slot": 1, "ready": true},
+		map[string]any{"name": "api", "slot": 2, "ready": true},
+		map[string]any{"name": "new"},
+	}
+	if got := MergeArray(old, edits); !reflect.DeepEqual(got, want) {
+		t.Fatalf("MergeArray() = %#v, want %#v", got, want)
+	}
+}
+
+func TestStructCompareCollectionShape(t *testing.T) {
+	t.Parallel()
+	if equal, err := StructCompare(nil, []any{}, StructMergeArrayType); err != nil || !equal {
+		t.Fatalf("null and an empty root array: equal=%v, err=%v", equal, err)
+	}
+	a := map[string]any{"items": []any{nil}}
+	b := map[string]any{"items": []any{[]any{}}}
+	if equal, err := StructCompare(a, b, StructMergeMapType); err != nil || equal {
+		t.Fatalf("null and an empty nested array: equal=%v, err=%v", equal, err)
 	}
 }

@@ -20,88 +20,49 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"runtime"
 	"strings"
 	"time"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/service/status"
-	"github.com/harmonycloud/opensaola/pkg/tools"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // executeHTTP executes an HTTP step
-func executeHTTP(ctx *context.Context, cli client.Client, step v1.Step, m *v1.MiddlewareAction) (err error) {
-	conditionExecuteHttp := status.GetCondition(*ctx, &m.Status.Conditions, fmt.Sprintf("STEP-%s", step.Name))
-	var msg string
-	defer func() {
-		if r := recover(); r != nil {
-			buf := make([]byte, 4096)
-			n := runtime.Stack(buf, false)
-			log.FromContext(*ctx).Error(fmt.Errorf("panic: %v", r), "panic recovered in action execution", "stack", string(buf[:n]))
-			err = fmt.Errorf("panic: %v", r)
-		}
-
+func executeHTTP(ctx *context.Context, cli client.Client, step v1.Step, m *v1.MiddlewareAction) error {
+	return executeStep(ctx, cli, step, m, func(step v1.Step) (string, error) {
+		request, err := http.NewRequestWithContext(*ctx, step.HTTP.Method, step.HTTP.URL, strings.NewReader(step.HTTP.Body))
 		if err != nil {
-			conditionExecuteHttp.Failed(*ctx, safeActionDiagnosticMessage(err.Error()), m.Generation)
-		} else {
-			conditionExecuteHttp.SuccessWithMsg(*ctx, safeActionDiagnosticMessage(msg), m.Generation)
-		}
-	}()
-
-	var templateValues *tools.TemplateValues
-	templateValues, err = tools.GetTemplateValues(*ctx, m)
-	if err != nil {
-		return err
-	}
-
-	err = TemplateParseWithBaseline(*ctx, cli, &step, templateValues)
-	if err != nil {
-		return err
-	}
-
-	if conditionExecuteHttp.Status != metav1.ConditionTrue {
-		var request *http.Request
-		request, err = http.NewRequestWithContext(*ctx, step.HTTP.Method, step.HTTP.URL, strings.NewReader(step.HTTP.Body))
-		if err != nil {
-			return httpStepError("request build", step.HTTP.Method, step.HTTP.URL, 0, nil, nil)
+			return "", httpStepError("request build", step.HTTP.Method, step.HTTP.URL, 0, nil, nil)
 		}
 		for k, v := range step.HTTP.Header {
 			request.Header.Set(k, v)
 		}
 
-		var resp *http.Response
-		httpClient := new(http.Client)
-		httpClient.Timeout = 60 * time.Second
-		resp, err = httpClient.Do(request)
+		httpClient := &http.Client{Timeout: 60 * time.Second}
+		resp, err := httpClient.Do(request)
 		if err != nil {
-			return httpStepError("request", step.HTTP.Method, step.HTTP.URL, 0, nil, errOutcomeUnknown)
+			return "", httpStepError("request", step.HTTP.Method, step.HTTP.URL, 0, nil, errOutcomeUnknown)
 		}
 		defer func() {
 			_ = resp.Body.Close()
 		}()
 
-		var output []byte
-		var truncated bool
-		output, truncated, err = readBoundedActionOutput(resp.Body)
+		output, truncated, err := readBoundedActionOutput(resp.Body)
 		if err != nil {
-			return httpStepError("response read", step.HTTP.Method, step.HTTP.URL, resp.StatusCode, output, err)
+			return "", httpStepError("response read", step.HTTP.Method, step.HTTP.URL, resp.StatusCode, output, err)
 		}
 		if truncated {
-			return httpStepError("response too large", step.HTTP.Method, step.HTTP.URL, resp.StatusCode, output, fmt.Errorf("response exceeds %d bytes", maxActionOutputBytes))
+			return "", httpStepError("response too large", step.HTTP.Method, step.HTTP.URL, resp.StatusCode, output, fmt.Errorf("response exceeds %d bytes", maxActionOutputBytes))
 		}
 
 		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-			return httpStepError("response", step.HTTP.Method, step.HTTP.URL, resp.StatusCode, output, nil)
+			return "", httpStepError("response", step.HTTP.Method, step.HTTP.URL, resp.StatusCode, output, nil)
 		}
 
-		msg = httpStepSuccessMessage(step.HTTP.Method, step.HTTP.URL, resp.StatusCode, output)
-
+		msg := httpStepSuccessMessage(step.HTTP.Method, step.HTTP.URL, resp.StatusCode, output)
 		if step.Output.Expose {
-			return exposeStepOutput(ctx, step, output)
+			return msg, exposeStepOutput(ctx, step, output)
 		}
-	}
-	return nil
+		return msg, nil
+	})
 }

@@ -30,9 +30,7 @@ import (
 	"github.com/harmonycloud/opensaola/internal/service/packages"
 	corev1 "k8s.io/api/core/v1"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -44,11 +42,7 @@ import (
 )
 
 // MiddlewarePackageReconciler reconciles a MiddlewarePackage object
-type MiddlewarePackageReconciler struct {
-	client.Client
-	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
-}
+type MiddlewarePackageReconciler Dependencies
 
 const secretRequestPrefix = "__secret__/"
 
@@ -63,12 +57,10 @@ const secretRequestPrefix = "__secret__/"
 func (r *MiddlewarePackageReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
 	ctx = withReconcileLogger(ctx, "middlewarepackage", "MiddlewarePackage", req)
 
-	if strings.HasPrefix(req.Name, secretRequestPrefix) {
-		secretName := strings.TrimPrefix(req.Name, secretRequestPrefix)
-		log.FromContext(ctx).V(1).Info("start processing Secret",
-			"key", types.NamespacedName{Namespace: req.Namespace, Name: secretName}.String(),
-		)
-		if err := r.HandleSecret(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: req.Namespace, Name: secretName}}); err != nil {
+	if secretName, ok := strings.CutPrefix(req.Name, secretRequestPrefix); ok {
+		req.Name = secretName
+		log.FromContext(ctx).V(1).Info("start processing Secret", "key", req.NamespacedName.String())
+		if err := r.HandleSecret(ctx, req); err != nil {
 			r.Recorder.Eventf(r.getPackageForEvent(ctx, secretName), "Warning", "HandleSecretFailed", "Failed to handle secret %s: %v", secretName, err)
 			log.FromContext(ctx).Error(err, "failed to handle Secret", "secretName", secretName)
 			return middlewarePackageSecretErrorResult(err)
@@ -137,37 +129,21 @@ func (r *MiddlewarePackageReconciler) HandleSecret(ctx context.Context, req ctrl
 		return err
 	}
 	if secret != nil {
-		if err = middlewarepackage.HandleSecret(ctx, r.Client, secret, consts.HandleActionPublish); err != nil {
-			return err
-		}
-	} else {
-		if err = middlewarepackage.HandleSecret(ctx, r.Client, &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      req.Name,
-				Namespace: req.Namespace,
-			},
-		}, consts.HandleActionDelete); err != nil {
-			return err
-		}
+		return middlewarepackage.HandleSecret(ctx, r.Client, secret, consts.HandleActionPublish)
 	}
-	return nil
+	missing := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: req.Name, Namespace: req.Namespace}}
+	return middlewarepackage.HandleSecret(ctx, r.Client, missing, consts.HandleActionDelete)
 }
 
 func (r *MiddlewarePackageReconciler) isOpenSaolaSecret(object client.Object) bool {
-	if object == nil {
-		return false
-	}
-	return consts.IsOpenSaolaProject(object.GetLabels()[v1.LabelProject])
+	return object != nil && consts.IsOpenSaolaProject(object.GetLabels()[v1.LabelProject])
 }
 
 func (r *MiddlewarePackageReconciler) secretPredicate() predicate.Predicate {
 	annotationChanged := func(oldSecret, newSecret *corev1.Secret, key string) bool {
 		oldVal, oldOk := oldSecret.Annotations[key]
 		newVal, newOk := newSecret.Annotations[key]
-		if oldOk != newOk {
-			return true
-		}
-		return oldVal != newVal
+		return oldOk != newOk || oldVal != newVal
 	}
 
 	return predicate.Funcs{
@@ -186,24 +162,12 @@ func (r *MiddlewarePackageReconciler) secretPredicate() predicate.Predicate {
 			}
 			oldSecret, okOld := e.ObjectOld.(*corev1.Secret)
 			newSecret, okNew := e.ObjectNew.(*corev1.Secret)
-			if !okOld || !okNew {
-				return true
-			}
-			if (oldSecret.GetDeletionTimestamp() == nil) != (newSecret.GetDeletionTimestamp() == nil) {
-				return true
-			}
-
-			// Only enqueue on meaningful content changes (checking recorded Data digests when Transform stripped Secret.Data); skip metadata-only updates
-			if packages.SecretDataDigestChanged(oldSecret, newSecret) {
-				return true
-			}
-			if annotationChanged(oldSecret, newSecret, v1.LabelInstall) {
-				return true
-			}
-			if annotationChanged(oldSecret, newSecret, v1.LabelUnInstall) {
-				return true
-			}
-			return false
+			// Secret data may have been stripped by the cache transform.
+			return !okOld || !okNew ||
+				(oldSecret.GetDeletionTimestamp() == nil) != (newSecret.GetDeletionTimestamp() == nil) ||
+				packages.SecretDataDigestChanged(oldSecret, newSecret) ||
+				annotationChanged(oldSecret, newSecret, v1.LabelInstall) ||
+				annotationChanged(oldSecret, newSecret, v1.LabelUnInstall)
 		},
 	}
 }

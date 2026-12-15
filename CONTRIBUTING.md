@@ -93,10 +93,7 @@ Controllers in this project:
 | `middlewareoperator_runtime_controller.go` | MiddlewareOperator (runtime reconciliation) |
 | `middlewareaction_controller.go` | MiddlewareAction |
 | `middlewarepackage_controller.go` | MiddlewarePackage |
-| `middlewarebaseline_controller.go` | MiddlewareBaseline |
-| `middlewareoperatorbaseline_controller.go` | MiddlewareOperatorBaseline |
-| `middlewareactionbaseline_controller.go` | MiddlewareActionBaseline |
-| `middlewareconfiguration_controller.go` | MiddlewareConfiguration |
+| `definition_controller.go` | MiddlewareBaseline, MiddlewareOperatorBaseline, MiddlewareActionBaseline, MiddlewareConfiguration |
 
 ### Service Layer (`internal/service/`)
 

@@ -20,7 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,22 +59,11 @@ func nextSyncRetryDelay(attempt int) time.Duration {
 		}
 		delay *= 2
 	}
-	if delay > syncRetryMaxDelay {
-		return syncRetryMaxDelay
-	}
-	return delay
+	return min(delay, syncRetryMaxDelay)
 }
 
 func hasOwnerUID(ownerReferences []metav1.OwnerReference, ownerUID types.UID) bool {
-	if ownerUID == "" {
-		return false
-	}
-	for _, ownerReference := range ownerReferences {
-		if ownerReference.UID == ownerUID {
-			return true
-		}
-	}
-	return false
+	return ownerUID != "" && slices.ContainsFunc(ownerReferences, func(ref metav1.OwnerReference) bool { return ref.UID == ownerUID })
 }
 
 type ownerCandidate struct {
@@ -113,78 +102,69 @@ func collectOwnedReplicaSets(replicaSetList []appsv1.ReplicaSet, candidates []ow
 	return replicaSets
 }
 
-func collectOwnedPods(podList []corev1.Pod, candidates []ownerCandidate, middlewareName string) map[string]corev1.Pod {
-	pods := make(map[string]corev1.Pod)
-	for _, pod := range podList {
-		matched, conflicted := ownerReferencesMatch(pod.OwnerReferences, candidates...)
-		if matched {
-			pods[pod.Name] = pod
-			continue
-		}
-		if conflicted {
-			continue
-		}
-		for _, key := range GeneralLabelKeys {
-			if pod.GetLabels()[key] == middlewareName {
-				pods[pod.Name] = pod
-				break
-			}
+// A matching UID wins. A stale owner of the same identity must block
+// label-based adoption, even when a replacement has the same name.
+func matchesMiddlewareLabel(labels map[string]string, name string) bool {
+	return slices.ContainsFunc(GeneralLabelKeys, func(key string) bool { return labels[key] == name })
+}
+
+type cachedObject[T any] interface {
+	*T
+	metav1.Object
+}
+
+// Keep any primary workload already decoded directly from the API.
+func collectOwned[T any, P cachedObject[T]](out map[string]T, items []T, candidates []ownerCandidate, name string) {
+	for i := range items {
+		obj := P(&items[i])
+		matched, conflict := ownerReferencesMatch(obj.GetOwnerReferences(), candidates...)
+		if matched || (!conflict && matchesMiddlewareLabel(obj.GetLabels(), name)) {
+			out[obj.GetName()] = items[i]
 		}
 	}
+}
+
+func collectOwnedPods(items []corev1.Pod, candidates []ownerCandidate, name string) map[string]corev1.Pod {
+	pods := make(map[string]corev1.Pod)
+	collectOwned(pods, items, candidates, name)
 	return pods
 }
 
-func pvcBelongsToStatefulSet(pvc corev1.PersistentVolumeClaim, sts appsv1.StatefulSet) bool {
-	if !pvcNameMatchesStatefulSetClaimTemplate(pvc.Name, sts) {
-		return false
+func appendOwners[T any, P cachedObject[T]](owners []ownerCandidate, kind string, items map[string]T) []ownerCandidate {
+	for _, item := range items {
+		obj := P(&item)
+		owners = append(owners, ownerCandidate{APIVersion: appsv1.SchemeGroupVersion.String(), Kind: kind, Name: obj.GetName(), UID: obj.GetUID()})
 	}
-	pvcLabels := pvc.GetLabels()
-	if len(pvcLabels) == 0 {
-		return false
-	}
-	for _, labelSet := range statefulSetPVCLabelSets(sts) {
-		if labelsContainAll(pvcLabels, labelSet) {
-			return true
-		}
-	}
-	return false
+	return owners
 }
 
-func pvcNameMatchesStatefulSetClaimTemplate(pvcName string, sts appsv1.StatefulSet) bool {
-	if pvcName == "" || sts.Name == "" {
+func includeNames[T any](items map[string]T) []v1.IncludeModel {
+	names := make([]v1.IncludeModel, 0, len(items))
+	for name := range items {
+		names = append(names, v1.IncludeModel{Name: name})
+	}
+	return names
+}
+
+func pvcBelongsToStatefulSet(pvc corev1.PersistentVolumeClaim, sts appsv1.StatefulSet) bool {
+	if sts.Name == "" || len(pvc.Labels) == 0 {
 		return false
 	}
 	for _, template := range sts.Spec.VolumeClaimTemplates {
 		if template.Name == "" {
 			continue
 		}
-		prefix := fmt.Sprintf("%s-%s-", template.Name, sts.Name)
-		ordinal := strings.TrimPrefix(pvcName, prefix)
-		if ordinal != pvcName && isStatefulSetPodOrdinal(ordinal) {
-			return true
+		suffix, ok := strings.CutPrefix(pvc.Name, template.Name+"-"+sts.Name+"-")
+		if !ok {
+			continue
+		}
+		if ordinal, err := strconv.Atoi(suffix); err == nil && ordinal >= 0 {
+			// The controller may use either selector or pod template labels.
+			selector := sts.Spec.Selector
+			return selector != nil && labelsContainAll(pvc.Labels, selector.MatchLabels) || labelsContainAll(pvc.Labels, sts.Spec.Template.Labels)
 		}
 	}
 	return false
-}
-
-func isStatefulSetPodOrdinal(value string) bool {
-	if value == "" {
-		return false
-	}
-	ordinal, err := strconv.Atoi(value)
-	return err == nil && ordinal >= 0
-}
-
-func statefulSetPVCLabelSets(sts appsv1.StatefulSet) []map[string]string {
-	var labelSets []map[string]string
-	// StatefulSet-created PVCs inherit selector matchLabels from the StatefulSet controller.
-	if sts.Spec.Selector != nil && len(sts.Spec.Selector.MatchLabels) > 0 {
-		labelSets = append(labelSets, maps.Clone(sts.Spec.Selector.MatchLabels))
-	}
-	if len(sts.Spec.Template.Labels) > 0 {
-		labelSets = append(labelSets, maps.Clone(sts.Spec.Template.Labels))
-	}
-	return labelSets
 }
 
 func labelsContainAll(labels map[string]string, expected map[string]string) bool {
@@ -233,12 +213,9 @@ func isEMQXV2beta1(gvk schema.GroupVersionKind) bool {
 // state. In particular, a historical CoreNodesProgressing=True must not
 // override a later Ready=True.
 func latestTrueEMQXCondition(status []byte) (gjson.Result, bool) {
-	var (
-		latest        gjson.Result
-		latestTime    time.Time
-		found         bool
-		latestHasTime bool
-	)
+	var latest gjson.Result
+	var latestTime time.Time
+	var found, latestHasTime bool
 
 	for _, condition := range gjson.GetBytes(status, "conditions").Array() {
 		if condition.Get("status").String() != string(metav1.ConditionTrue) {
@@ -247,9 +224,7 @@ func latestTrueEMQXCondition(status []byte) (gjson.Result, bool) {
 
 		conditionTime, err := time.Parse(time.RFC3339Nano, condition.Get("lastTransitionTime").String())
 		conditionHasTime := err == nil
-		if !found ||
-			(!latestHasTime && conditionHasTime) ||
-			(conditionHasTime && latestHasTime && conditionTime.After(latestTime)) {
+		if !found || conditionHasTime && (!latestHasTime || conditionTime.After(latestTime)) {
 			latest = condition
 			latestTime = conditionTime
 			latestHasTime = conditionHasTime
@@ -279,19 +254,10 @@ func projectEMQXV2beta1Status(status []byte, previous v1.Phase, target *v1.Custo
 
 	// The generic synchronizer only recognizes top-level replicas/size. EMQX
 	// reports core and optional replicant replica groups separately.
-	totalReplicas := int64(0)
-	hasReplicaStatus := false
-	for _, key := range []string{
-		"coreNodesStatus.replicas",
-		"replicantNodesStatus.replicas",
-	} {
-		if replicas := gjson.GetBytes(status, key); replicas.Exists() {
-			totalReplicas += replicas.Int()
-			hasReplicaStatus = true
-		}
-	}
-	if hasReplicaStatus {
-		target.Replicas = int(totalReplicas)
+	core := gjson.GetBytes(status, "coreNodesStatus.replicas")
+	replicants := gjson.GetBytes(status, "replicantNodesStatus.replicas")
+	if core.Exists() || replicants.Exists() {
+		target.Replicas = int(core.Int() + replicants.Int())
 	}
 
 	condition, ok := latestTrueEMQXCondition(status)
@@ -355,12 +321,113 @@ func applyLocalReadinessDiagnostic(
 	}
 }
 
+func readSyncer(ctx context.Context, cli client.Client, ns, reference, description string) ([]byte, error) {
+	parts := strings.Split(reference, "/")
+	if len(parts) != 4 {
+		return nil, nil
+	}
+	gvk := schema.GroupVersionKind{Group: parts[0], Version: parts[1], Kind: parts[2]}
+	obj, err := k8s.GetCustomResource(ctx, cli, parts[3], ns, gvk)
+	if err != nil && !apiErrors.IsNotFound(err) {
+		log.FromContext(ctx).Error(err, "recomputeAndUpdateStatus: get "+description+" syncer error")
+		return nil, err
+	}
+	if obj == nil {
+		return nil, nil
+	}
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "recomputeAndUpdateStatus: marshal "+description+" syncer error")
+	}
+	return raw, err
+}
+
+func disasterStatus(ctx context.Context, cli client.Client, mid *v1.Middleware) (*v1.Disaster, error) {
+	result := new(v1.Disaster)
+	ref, ok := mid.Annotations[v1.AnnotationDisasterSyncer]
+	if !ok {
+		return result, nil
+	}
+	gossip, err := readSyncer(ctx, cli, mid.Namespace, ref, "disaster")
+	if err != nil {
+		return nil, err
+	}
+	if gossip != nil {
+		result.Gossip = &v1.Gossip{
+			AdvertiseAddress: gjson.GetBytes(gossip, "spec.config.advertiseAddr").String(),
+			AdvertisePort:    gjson.GetBytes(gossip, "spec.config.advertisePort").Int(),
+			Phase:            gjson.GetBytes(gossip, "status.Phase").String(),
+			ClusterRole:      gjson.GetBytes(gossip, "status.localClusterStatus.clusterRole").String(),
+			ClusterPhase:     gjson.GetBytes(gossip, "status.localClusterStatus.clusterPhase").String(),
+			Role:             gjson.GetBytes(gossip, "spec.DRCluster.role").String(),
+			GossipPhase:      gjson.GetBytes(gossip, "status.GossipPhase").String(),
+		}
+	}
+	data, err := readSyncer(ctx, cli, mid.Namespace, mid.Annotations[v1.AnnotationDataSyncer], "data")
+	if err != nil {
+		return nil, err
+	}
+	if data != nil {
+		// A present helmvalues field wins even when explicitly empty or null.
+		config := func(path string) string {
+			if v := gjson.GetBytes(data, "spec.helmvalues.config."+path); v.Exists() {
+				return v.String()
+			}
+			return gjson.GetBytes(data, "spec.config."+path).String()
+		}
+		result.Data = &v1.Data{
+			Address:                  config("target.address"),
+			OppositeAddress:          config("source.address"),
+			OppositeClusterName:      config("source.clusterName"),
+			OppositeClusterNamespace: config("source.clusterNamespace"),
+			Phase:                    gjson.GetBytes(data, "status.phase").String(),
+		}
+	}
+	if id, ok := mid.Annotations[v1.AnnotationOppositeClusterId]; ok {
+		if result.Data == nil {
+			result.Data = new(v1.Data)
+		}
+		result.Data.OppositeClusterId = id
+	}
+	return result, nil
+}
+
+// Read the primary even if the namespace cache has not observed it yet.
+func primaryWorkload[T any, P cachedObject[T]](cr *unstructured.Unstructured, items map[string]T, status *v1.CustomResources, previous v1.Phase, derive func(P, v1.Phase) v1.Phase) error {
+	item := new(T)
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(cr.Object, item); err != nil {
+		return err
+	}
+	status.Phase = derive(item, previous)
+	items[P(item).GetName()] = *item
+	return nil
+}
+
+// A condition can list two names. Append each new name, but stop after
+// updating the first already known pod, in the original name/podName order.
+func applyPodRoles(pods []v1.IncludeModel, raw []byte) []v1.IncludeModel {
+	for _, key := range ConditionKeys {
+		for _, cond := range gjson.GetBytes(raw, key).Array() {
+			role := cond.Get("type").String()
+			for _, field := range []string{"name", "podName"} {
+				name := cond.Get(field).String()
+				if i := slices.IndexFunc(pods, func(p v1.IncludeModel) bool { return p.Name == name }); i >= 0 {
+					pods[i].Type = role
+					break
+				}
+				if name != "" {
+					pods = append(pods, v1.IncludeModel{Name: name, Type: role})
+				}
+			}
+		}
+	}
+	return pods
+}
+
 // recomputeAndUpdateStatus reads the latest Middleware and CR state, rebuilds
 // the full include list from the local informer cache, and writes the result back
 // to Middleware.status if anything changed.
 func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstructured.Unstructured, mid *v1.Middleware, mgr *NsInformerManager, registrationKey string) error {
-	var err error
-
 	readStarted := time.Now()
 	nowMid, err := k8s.GetMiddlewareFresh(ctx, cli, mid.Name, mid.Namespace)
 	if err != nil {
@@ -372,8 +439,8 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 		log.FromContext(ctx).Error(err, "recomputeAndUpdateStatus: get middleware error")
 		return err
 	}
-	previousPhase := nowMid.Status.CustomResources.Phase
-	previousCustomResources := *nowMid.Status.CustomResources.DeepCopy()
+	status := &nowMid.Status.CustomResources
+	previous := *status.DeepCopy()
 
 	nowCr, err := k8s.GetCustomResource(ctx, cli, cr.GetName(), cr.GetNamespace(), cr.GroupVersionKind())
 	if err != nil {
@@ -404,34 +471,26 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 		return err
 	}
 
-	nowMid.Status.CustomResources, err = customResourcesFromStatus(nowCrStatusBytes)
+	*status, err = customResourcesFromStatus(nowCrStatusBytes)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "recomputeAndUpdateStatus: unmarshal cr status error")
 		return err
 	}
 
-	// Replicas extraction
-	var CRReplicasKeys = []string{"replicas", "size"}
-	for _, key := range CRReplicasKeys {
-		if gjson.GetBytes(nowCrStatusBytes, key).Exists() {
-			nowMid.Status.CustomResources.Replicas = int(gjson.GetBytes(nowCrStatusBytes, key).Int())
+	// For CRs providing both fields, size takes precedence over replicas.
+	for _, key := range []string{"replicas", "size"} {
+		if value := gjson.GetBytes(nowCrStatusBytes, key); value.Exists() {
+			status.Replicas = int(value.Int())
 		}
 	}
-
-	// Reason extraction
-	var CRReasonKeys = []string{"reason"}
-	for _, key := range CRReasonKeys {
-		if gjson.GetBytes(nowCrStatusBytes, key).Exists() {
-			nowMid.Status.CustomResources.Reason = gjson.GetBytes(nowCrStatusBytes, key).String()
-		}
+	if value := gjson.GetBytes(nowCrStatusBytes, "reason"); value.Exists() {
+		status.Reason = value.String()
 	}
 
 	var (
 		statefulsets = make(map[string]appsv1.StatefulSet)
 		deployments  = make(map[string]appsv1.Deployment)
 		daemonsets   = make(map[string]appsv1.DaemonSet)
-		replicaSets  = make(map[string]appsv1.ReplicaSet)
-		pods         = make(map[string]corev1.Pod)
 		services     = make(map[string]corev1.Service)
 		pvcs         = make(map[string]corev1.PersistentVolumeClaim)
 	)
@@ -450,59 +509,35 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 			operatorOwnsStatus = true
 		}
 	}
+	gvk := nowCr.GroupVersionKind()
 	rulesDeclared := false
 	if operatorOwnsStatus {
-		nowMid.Status.CustomResources.Phase = phaseFromGenericStatus(nowCrStatusBytes, previousPhase)
-		var ruleErr error
-		rulesDeclared, ruleErr = applyDeclaredStatusRules(
-			ctx,
-			cli,
-			nowMid,
-			nowCr,
-			previousCustomResources,
-			&nowMid.Status.CustomResources,
-		)
-		if ruleErr != nil {
-			log.FromContext(ctx).Error(ruleErr, "recomputeAndUpdateStatus: evaluate declared status rules", "middleware", nowMid.Name)
+		status.Phase = phaseFromGenericStatus(nowCrStatusBytes, previous.Phase)
+		rulesDeclared, err = applyDeclaredStatusRules(ctx, cli, nowMid, nowCr, previous, status)
+		if err != nil {
+			log.FromContext(ctx).Error(err, "recomputeAndUpdateStatus: evaluate declared status rules", "middleware", nowMid.Name)
 		}
 	}
-	if rulesDeclared {
-		// A declaration is authoritative even when it returns null or fails. The
-		// generic value above remains intact; do not combine it with a legacy
-		// GVK-specific projector.
-	} else if isEMQXV2beta1(nowCr.GroupVersionKind()) {
-		projectEMQXV2beta1Status(nowCrStatusBytes, previousPhase, &nowMid.Status.CustomResources)
-	} else if operatorOwnsStatus {
-		// The generic operator-managed projection was set above.
-	} else {
-		switch nowCr.GroupVersionKind() {
+	// A declared rule suppresses legacy projection even on a null result or evaluation error.
+	if !rulesDeclared && isEMQXV2beta1(gvk) {
+		projectEMQXV2beta1Status(nowCrStatusBytes, previous.Phase, status)
+	} else if !operatorOwnsStatus {
+		switch gvk {
 		case appsv1.SchemeGroupVersion.WithKind("Deployment"):
-			dep := new(appsv1.Deployment)
-			if convErr := runtime.DefaultUnstructuredConverter.FromUnstructured(nowCr.Object, dep); convErr != nil {
-				log.FromContext(ctx).Error(convErr, "recomputeAndUpdateStatus: decode deployment error")
-				return convErr
-			}
-			nowMid.Status.CustomResources.Phase = k8s.DeriveDeploymentPhase(dep, previousPhase)
-			deployments[dep.Name] = *dep
+			err = primaryWorkload(nowCr, deployments, status, previous.Phase, k8s.DeriveDeploymentPhase)
 		case appsv1.SchemeGroupVersion.WithKind("StatefulSet"):
-			sts := new(appsv1.StatefulSet)
-			if convErr := runtime.DefaultUnstructuredConverter.FromUnstructured(nowCr.Object, sts); convErr != nil {
-				log.FromContext(ctx).Error(convErr, "recomputeAndUpdateStatus: decode statefulset error")
-				return convErr
-			}
-			nowMid.Status.CustomResources.Phase = k8s.DeriveStatefulSetPhase(sts, previousPhase)
-			statefulsets[sts.Name] = *sts
+			err = primaryWorkload(nowCr, statefulsets, status, previous.Phase, k8s.DeriveStatefulSetPhase)
 		case appsv1.SchemeGroupVersion.WithKind("DaemonSet"):
-			ds := new(appsv1.DaemonSet)
-			if convErr := runtime.DefaultUnstructuredConverter.FromUnstructured(nowCr.Object, ds); convErr != nil {
-				log.FromContext(ctx).Error(convErr, "recomputeAndUpdateStatus: decode daemonset error")
-				return convErr
+			err = primaryWorkload(nowCr, daemonsets, status, previous.Phase, k8s.DeriveDaemonSetPhase)
+			if err == nil {
+				status.Replicas = int(daemonsets[nowCr.GetName()].Status.DesiredNumberScheduled)
 			}
-			nowMid.Status.CustomResources.Phase = k8s.DeriveDaemonSetPhase(ds, previousPhase)
-			nowMid.Status.CustomResources.Replicas = int(ds.Status.DesiredNumberScheduled)
-			daemonsets[ds.Name] = *ds
 		default:
-			nowMid.Status.CustomResources.Phase = phaseFromGenericStatus(nowCrStatusBytes, previousPhase)
+			status.Phase = phaseFromGenericStatus(nowCrStatusBytes, previous.Phase)
+		}
+		if err != nil {
+			log.FromContext(ctx).Error(err, "recomputeAndUpdateStatus: decode "+strings.ToLower(gvk.Kind)+" error")
+			return err
 		}
 	}
 
@@ -519,382 +554,82 @@ func recomputeAndUpdateStatus(ctx context.Context, cli client.Client, cr *unstru
 		return nil
 	}
 
-	// StatefulSets — list from local cache, filter by ownerRef or label.
-	//
-	// Must full-list then filter locally: some middleware operators do not set
-	// middleware.cn/app labels, so pre-filtering by label would miss resources.
-	statefulsetList := cache.ListStatefulSets(nowMid.Namespace)
-	for _, statefulset := range statefulsetList {
-		matched, conflicted := ownerReferencesMatch(statefulset.OwnerReferences, baseOwnerCandidates...)
-		if matched {
-			statefulsets[statefulset.Name] = statefulset
-			continue
-		}
-		if conflicted {
-			continue
-		}
-		for _, key := range GeneralLabelKeys {
-			if statefulset.GetLabels()[key] == nowMid.Name {
-				statefulsets[statefulset.Name] = statefulset
-				continue
-			}
-		}
-	}
-	nowMid.Status.CustomResources.Include.Statefulsets = []v1.IncludeModel{}
-	for key := range statefulsets {
-		nowMid.Status.CustomResources.Include.Statefulsets = append(nowMid.Status.CustomResources.Include.Statefulsets, v1.IncludeModel{
-			Name: key,
-		})
-	}
+	// Full lists retain unlabeled resources owned by the primary CR or MID.
+	ns, name := nowMid.Namespace, nowMid.Name
+	collectOwned(statefulsets, cache.ListStatefulSets(ns), baseOwnerCandidates, name)
+	collectOwned(deployments, cache.ListDeployments(ns), baseOwnerCandidates, name)
+	collectOwned(daemonsets, cache.ListDaemonSets(ns), baseOwnerCandidates, name)
+	include := &status.Include
+	include.Statefulsets = includeNames(statefulsets)
+	include.Deployments = includeNames(deployments)
+	include.Daemonsets = includeNames(daemonsets)
 
-	// Deployments — list from local cache, filter by ownerRef or label.
-	deploymentList := cache.ListDeployments(nowMid.Namespace)
-	for _, deployment := range deploymentList {
-		matched, conflicted := ownerReferencesMatch(deployment.OwnerReferences, baseOwnerCandidates...)
-		if matched {
-			deployments[deployment.Name] = deployment
-			continue
-		}
-		if conflicted {
-			continue
-		}
-		for _, key := range GeneralLabelKeys {
-			if deployment.GetLabels()[key] == nowMid.Name {
-				deployments[deployment.Name] = deployment
-				continue
-			}
-		}
-	}
-	nowMid.Status.CustomResources.Include.Deployments = []v1.IncludeModel{}
-	for key := range deployments {
-		nowMid.Status.CustomResources.Include.Deployments = append(nowMid.Status.CustomResources.Include.Deployments, v1.IncludeModel{
-			Name: key,
-		})
-	}
-
-	// DaemonSets — list from local cache, filter by ownerRef or label.
-	daemonsetList := cache.ListDaemonSets(nowMid.Namespace)
-	for _, daemonset := range daemonsetList {
-		matched, conflicted := ownerReferencesMatch(daemonset.OwnerReferences, baseOwnerCandidates...)
-		if matched {
-			daemonsets[daemonset.Name] = daemonset
-			continue
-		}
-		if conflicted {
-			continue
-		}
-		for _, key := range GeneralLabelKeys {
-			if daemonset.GetLabels()[key] == nowMid.Name {
-				daemonsets[daemonset.Name] = daemonset
-				continue
-			}
-		}
-	}
-	nowMid.Status.CustomResources.Include.Daemonsets = []v1.IncludeModel{}
-	for key := range daemonsets {
-		nowMid.Status.CustomResources.Include.Daemonsets = append(nowMid.Status.CustomResources.Include.Daemonsets, v1.IncludeModel{
-			Name: key,
-		})
-	}
-
-	// ReplicaSets — list from local cache, filter by ownerRef to known deployments.
-	deploymentOwnerCandidates := make([]ownerCandidate, 0, len(deployments))
-	for _, deployment := range deployments {
-		deploymentOwnerCandidates = append(deploymentOwnerCandidates, ownerCandidate{
-			APIVersion: appsv1.SchemeGroupVersion.String(),
-			Kind:       "Deployment",
-			Name:       deployment.Name,
-			UID:        deployment.UID,
-		})
-	}
-	replicaSetList := cache.ListReplicaSets(nowMid.Namespace)
-	for name, replicaSet := range collectOwnedReplicaSets(replicaSetList, deploymentOwnerCandidates) {
-		replicaSets[name] = replicaSet
-	}
-
-	// Pods — list from local cache, filter by ownerRef or label.
-	podOwnerCandidates := append([]ownerCandidate{}, baseOwnerCandidates...)
-	for _, replicaSet := range replicaSets {
-		podOwnerCandidates = append(podOwnerCandidates, ownerCandidate{
-			APIVersion: appsv1.SchemeGroupVersion.String(),
-			Kind:       "ReplicaSet",
-			Name:       replicaSet.Name,
-			UID:        replicaSet.UID,
-		})
-	}
-	for _, statefulset := range statefulsets {
-		podOwnerCandidates = append(podOwnerCandidates, ownerCandidate{
-			APIVersion: appsv1.SchemeGroupVersion.String(),
-			Kind:       "StatefulSet",
-			Name:       statefulset.Name,
-			UID:        statefulset.UID,
-		})
-	}
-	for _, daemonset := range daemonsets {
-		podOwnerCandidates = append(podOwnerCandidates, ownerCandidate{
-			APIVersion: appsv1.SchemeGroupVersion.String(),
-			Kind:       "DaemonSet",
-			Name:       daemonset.Name,
-			UID:        daemonset.UID,
-		})
-	}
-	podList := cache.ListPods(nowMid.Namespace)
-	for name, pod := range collectOwnedPods(podList, podOwnerCandidates, nowMid.Name) {
-		pods[name] = pod
-	}
-	var podsPvcNameList []string
-	nowMid.Status.CustomResources.Include.Pods = []v1.IncludeModel{}
-	for key, value := range pods {
-		nowMid.Status.CustomResources.Include.Pods = append(nowMid.Status.CustomResources.Include.Pods, v1.IncludeModel{
-			Name: key,
-		})
-		for _, volume := range value.Spec.Volumes {
-			if volume.PersistentVolumeClaim != nil && volume.PersistentVolumeClaim.ClaimName != "" {
-				podsPvcNameList = append(podsPvcNameList, volume.PersistentVolumeClaim.ClaimName)
+	deploymentOwners := appendOwners(nil, "Deployment", deployments)
+	replicaSets := collectOwnedReplicaSets(cache.ListReplicaSets(ns), deploymentOwners)
+	podOwners := appendOwners(baseOwnerCandidates, "ReplicaSet", replicaSets)
+	podOwners = appendOwners(podOwners, "StatefulSet", statefulsets)
+	podOwners = appendOwners(podOwners, "DaemonSet", daemonsets)
+	pods := collectOwnedPods(cache.ListPods(ns), podOwners, name)
+	include.Pods = includeNames(pods)
+	claims := make(map[string]bool)
+	for _, pod := range pods {
+		for _, vol := range pod.Spec.Volumes {
+			if claim := vol.PersistentVolumeClaim; claim != nil && claim.ClaimName != "" {
+				claims[claim.ClaimName] = true
 			}
 		}
 	}
 
-	// Services — list from local cache, filter by ownerRef or label.
-	serviceList := cache.ListServices(nowMid.Namespace)
-	for _, service := range serviceList {
-		matched, conflicted := ownerReferencesMatch(service.OwnerReferences, baseOwnerCandidates...)
-		if matched {
-			services[service.Name] = service
-			continue
-		}
-		if conflicted {
-			continue
-		}
-		for _, key := range GeneralLabelKeys {
-			if service.GetLabels()[key] == nowMid.Name {
-				services[service.Name] = service
-				continue
-			}
-		}
-	}
-	nowMid.Status.CustomResources.Include.Services = []v1.IncludeModel{}
-	for key, value := range services {
-		svc := v1.IncludeModel{
-			Name: key,
-		}
-		if value.GetLabels() != nil {
-			svc.Source = value.GetLabels()[v1.LabelSource]
-			svc.SourceName = value.GetLabels()[v1.LabelSourceName]
-		}
-		nowMid.Status.CustomResources.Include.Services = append(nowMid.Status.CustomResources.Include.Services, svc)
+	collectOwned(services, cache.ListServices(ns), baseOwnerCandidates, name)
+	include.Services = []v1.IncludeModel{}
+	for key, svc := range services {
+		include.Services = append(include.Services, v1.IncludeModel{Name: key, Source: svc.Labels[v1.LabelSource], SourceName: svc.Labels[v1.LabelSourceName]})
 	}
 
-	// PVCs — list from local cache, filter by ownerRef, label, StatefulSet claim template labels, or pod volume claim name.
-	pvcList := cache.ListPVCs(nowMid.Namespace)
-	for _, pvc := range pvcList {
+	for _, pvc := range cache.ListPVCs(ns) {
 		matched, conflicted := ownerReferencesMatch(pvc.OwnerReferences, baseOwnerCandidates...)
-		if matched {
+		if conflicted {
+			continue
+		}
+		if matched || matchesMiddlewareLabel(pvc.Labels, name) || claims[pvc.Name] {
 			pvcs[pvc.Name] = pvc
 			continue
 		}
-		if conflicted {
-			continue
-		}
-		for _, key := range GeneralLabelKeys {
-			if pvc.GetLabels()[key] == nowMid.Name {
-				pvcs[pvc.Name] = pvc
-				continue
-			}
-		}
-		for _, statefulset := range statefulsets {
-			if pvcBelongsToStatefulSet(pvc, statefulset) {
-				pvcs[pvc.Name] = pvc
-				break
-			}
-		}
-		for _, podPvcName := range podsPvcNameList {
-			if pvc.Name == podPvcName {
+		for _, sts := range statefulsets {
+			if pvcBelongsToStatefulSet(pvc, sts) {
 				pvcs[pvc.Name] = pvc
 				break
 			}
 		}
 	}
-	nowMid.Status.CustomResources.Include.Pvcs = []v1.IncludeModel{}
-	for key := range pvcs {
-		nowMid.Status.CustomResources.Include.Pvcs = append(nowMid.Status.CustomResources.Include.Pvcs, v1.IncludeModel{
-			Name: key,
-		})
-	}
+	include.Pvcs = includeNames(pvcs)
 	if !operatorOwnsStatus {
 		applyLocalReadinessDiagnostic(nowMid, nowCr, pods, pvcs)
 	}
 
-	// Disaster sync — unchanged from V1, still reads from API server via k8s helpers.
-	nowMid.Status.CustomResources.Disaster = new(v1.Disaster)
-	if _, ok := nowMid.GetAnnotations()[v1.AnnotationDisasterSyncer]; ok {
-		split := strings.Split(nowMid.GetAnnotations()[v1.AnnotationDisasterSyncer], "/")
-		if len(split) == 4 {
-			group := split[0]
-			version := split[1]
-			kind := split[2]
-			name := split[3]
-			disasterSyncer, dsErr := k8s.GetCustomResource(ctx, cli, name, nowMid.Namespace, schema.GroupVersionKind{
-				Group:   group,
-				Version: version,
-				Kind:    kind,
-			})
-			if dsErr != nil && !apiErrors.IsNotFound(dsErr) {
-				log.FromContext(ctx).Error(dsErr, "recomputeAndUpdateStatus: get disaster syncer error")
-				return dsErr
-			}
-			if disasterSyncer != nil {
-				disasterSyncerBytes, marshalErr := json.Marshal(disasterSyncer)
-				if marshalErr != nil {
-					log.FromContext(ctx).Error(marshalErr, "recomputeAndUpdateStatus: marshal disaster syncer error")
-					return marshalErr
-				}
-				nowMid.Status.CustomResources.Disaster.Gossip = new(v1.Gossip)
-				if gjson.GetBytes(disasterSyncerBytes, "spec.config.advertiseAddr").Exists() {
-					nowMid.Status.CustomResources.Disaster.Gossip.AdvertiseAddress = gjson.GetBytes(disasterSyncerBytes, "spec.config.advertiseAddr").String()
-				}
-				if gjson.GetBytes(disasterSyncerBytes, "spec.config.advertisePort").Exists() {
-					nowMid.Status.CustomResources.Disaster.Gossip.AdvertisePort = gjson.GetBytes(disasterSyncerBytes, "spec.config.advertisePort").Int()
-				}
-				if gjson.GetBytes(disasterSyncerBytes, "status.Phase").Exists() {
-					nowMid.Status.CustomResources.Disaster.Gossip.Phase = gjson.GetBytes(disasterSyncerBytes, "status.Phase").String()
-				}
-				if gjson.GetBytes(disasterSyncerBytes, "status.localClusterStatus.clusterRole").Exists() {
-					nowMid.Status.CustomResources.Disaster.Gossip.ClusterRole = gjson.GetBytes(disasterSyncerBytes, "status.localClusterStatus.clusterRole").String()
-				}
-				if gjson.GetBytes(disasterSyncerBytes, "status.localClusterStatus.clusterPhase").Exists() {
-					nowMid.Status.CustomResources.Disaster.Gossip.ClusterPhase = gjson.GetBytes(disasterSyncerBytes, "status.localClusterStatus.clusterPhase").String()
-				}
-				if gjson.GetBytes(disasterSyncerBytes, "spec.DRCluster.role").Exists() {
-					nowMid.Status.CustomResources.Disaster.Gossip.Role = gjson.GetBytes(disasterSyncerBytes, "spec.DRCluster.role").String()
-				}
-				if gjson.GetBytes(disasterSyncerBytes, "status.GossipPhase").Exists() {
-					nowMid.Status.CustomResources.Disaster.Gossip.GossipPhase = gjson.GetBytes(disasterSyncerBytes, "status.GossipPhase").String()
-				}
-			}
-		}
-
-		// DataSyncer annotation — unchanged from V1.
-		if _, ok := nowMid.GetAnnotations()[v1.AnnotationDataSyncer]; ok {
-			split := strings.Split(nowMid.GetAnnotations()[v1.AnnotationDataSyncer], "/")
-			if len(split) == 4 {
-				group := split[0]
-				version := split[1]
-				kind := split[2]
-				name := split[3]
-				dataSyncer, dtErr := k8s.GetCustomResource(ctx, cli, name, nowMid.Namespace, schema.GroupVersionKind{
-					Group:   group,
-					Version: version,
-					Kind:    kind,
-				})
-				if dtErr != nil && !apiErrors.IsNotFound(dtErr) {
-					log.FromContext(ctx).Error(dtErr, "recomputeAndUpdateStatus: get data syncer error")
-					return dtErr
-				}
-				if dataSyncer != nil {
-					dataSyncerBytes, marshalErr := json.Marshal(dataSyncer)
-					if marshalErr != nil {
-						log.FromContext(ctx).Error(marshalErr, "recomputeAndUpdateStatus: marshal data syncer error")
-						return marshalErr
-					}
-					nowMid.Status.CustomResources.Disaster.Data = new(v1.Data)
-					var AddressKeys = []string{"spec.config.target.address", "spec.helmvalues.config.target.address"}
-					for _, key := range AddressKeys {
-						if gjson.GetBytes(dataSyncerBytes, key).Exists() {
-							nowMid.Status.CustomResources.Disaster.Data.Address = gjson.GetBytes(dataSyncerBytes, key).String()
-						}
-					}
-					var OppositeAddress = []string{"spec.config.source.address", "spec.helmvalues.config.source.address"}
-					for _, key := range OppositeAddress {
-						if gjson.GetBytes(dataSyncerBytes, key).Exists() {
-							nowMid.Status.CustomResources.Disaster.Data.OppositeAddress = gjson.GetBytes(dataSyncerBytes, key).String()
-						}
-					}
-					var PhaseKeys = []string{"status.phase"}
-					for _, key := range PhaseKeys {
-						if gjson.GetBytes(dataSyncerBytes, key).Exists() {
-							nowMid.Status.CustomResources.Disaster.Data.Phase = gjson.GetBytes(dataSyncerBytes, key).String()
-						}
-					}
-					var OppositeClusterNameKeys = []string{"spec.config.source.clusterName", "spec.helmvalues.config.source.clusterName"}
-					for _, key := range OppositeClusterNameKeys {
-						if gjson.GetBytes(dataSyncerBytes, key).Exists() {
-							nowMid.Status.CustomResources.Disaster.Data.OppositeClusterName = gjson.GetBytes(dataSyncerBytes, key).String()
-						}
-					}
-					var OppositeClusterNamespaceKeys = []string{"spec.config.source.clusterNamespace", "spec.helmvalues.config.source.clusterNamespace"}
-					for _, key := range OppositeClusterNamespaceKeys {
-						if gjson.GetBytes(dataSyncerBytes, key).Exists() {
-							nowMid.Status.CustomResources.Disaster.Data.OppositeClusterNamespace = gjson.GetBytes(dataSyncerBytes, key).String()
-						}
-					}
-				}
-			}
-		}
-
-		if oppID, ok := nowMid.GetAnnotations()[v1.AnnotationOppositeClusterId]; ok {
-			if nowMid.Status.CustomResources.Disaster.Data == nil {
-				nowMid.Status.CustomResources.Disaster.Data = new(v1.Data)
-			}
-			nowMid.Status.CustomResources.Disaster.Data.OppositeClusterId = oppID
-		}
+	disaster, err := disasterStatus(ctx, cli, nowMid)
+	if err != nil {
+		return err
 	}
+	status.Disaster = disaster
 
-	// Conditions — enrich pod list with role/type from CR status conditions.
-	var PodNameKeys = []string{"name", "podName"}
-	for _, key := range ConditionKeys {
-		if gjson.GetBytes(nowCrStatusBytes, key).Exists() {
-		loop1:
-			for _, condition := range gjson.GetBytes(nowCrStatusBytes, key).Array() {
-				for _, nameKey := range PodNameKeys {
-					for idx, pod := range nowMid.Status.CustomResources.Include.Pods {
-						if condition.Get(nameKey).String() == pod.Name {
-							nowMid.Status.CustomResources.Include.Pods[idx].Type = condition.Get("type").String()
-							continue loop1
-						}
-					}
-					if condition.Get(nameKey).String() != "" {
-						nowMid.Status.CustomResources.Include.Pods = append(nowMid.Status.CustomResources.Include.Pods, v1.IncludeModel{
-							Name: condition.Get(nameKey).String(),
-							Type: condition.Get("type").String(),
-						})
-					}
-				}
-			}
-		}
-	}
-
-	nowMid.Status.CustomResources.CreationTimestamp = nowCr.GetCreationTimestamp()
+	include.Pods = applyPodRoles(include.Pods, nowCrStatusBytes)
+	status.CreationTimestamp = nowCr.GetCreationTimestamp()
 
 	// Sort all include lists for deterministic comparison.
-	sort.Slice(nowMid.Status.CustomResources.Include.Statefulsets, func(i, j int) bool {
-		return nowMid.Status.CustomResources.Include.Statefulsets[i].Name < nowMid.Status.CustomResources.Include.Statefulsets[j].Name
-	})
-	sort.Slice(nowMid.Status.CustomResources.Include.Deployments, func(i, j int) bool {
-		return nowMid.Status.CustomResources.Include.Deployments[i].Name < nowMid.Status.CustomResources.Include.Deployments[j].Name
-	})
-	sort.Slice(nowMid.Status.CustomResources.Include.Daemonsets, func(i, j int) bool {
-		return nowMid.Status.CustomResources.Include.Daemonsets[i].Name < nowMid.Status.CustomResources.Include.Daemonsets[j].Name
-	})
-	sort.Slice(nowMid.Status.CustomResources.Include.Pods, func(i, j int) bool {
-		return nowMid.Status.CustomResources.Include.Pods[i].Name < nowMid.Status.CustomResources.Include.Pods[j].Name
-	})
-	sort.Slice(nowMid.Status.CustomResources.Include.Services, func(i, j int) bool {
-		return nowMid.Status.CustomResources.Include.Services[i].Name < nowMid.Status.CustomResources.Include.Services[j].Name
-	})
-	sort.Slice(nowMid.Status.CustomResources.Include.Pvcs, func(i, j int) bool {
-		return nowMid.Status.CustomResources.Include.Pvcs[i].Name < nowMid.Status.CustomResources.Include.Pvcs[j].Name
-	})
+	for _, list := range [][]v1.IncludeModel{include.Statefulsets, include.Deployments, include.Daemonsets, include.Pods, include.Services, include.Pvcs} {
+		sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	}
 
 	// Skip update if status is unchanged.
-	if equality.Semantic.DeepEqual(previousCustomResources, nowMid.Status.CustomResources) {
+	if equality.Semantic.DeepEqual(previous, *status) {
 		return nil
 	}
 
 	// Only patch customResources field, not full status replacement.
 	// SyncV2 runs in a separate goroutine — full replacement would overwrite
 	// state/conditions written by the controller's sequential defers.
-	computedCR := nowMid.Status.CustomResources
+	computedCR := *status
 	if updateErr := k8s.PatchMiddlewareStatusFields(ctx, cli, nowMid.Name, nowMid.Namespace, func(s *v1.MiddlewareStatus) {
 		s.CustomResources = computedCR
 	}); updateErr != nil {
@@ -972,8 +707,7 @@ func SyncCustomResourceV2(ctx context.Context, cli client.Client, cr *unstructur
 	}
 
 	ns := mid.Namespace
-	midKey := SyncCustomResourceSessionKey(ns, mid.Name)
-	key := midKey
+	key := SyncCustomResourceSessionKey(ns, mid.Name)
 	session, owner, err := acquireSyncCustomResourceSession(ctx, key, cr.GroupVersionKind(), cr.GetName())
 	if err != nil {
 		return err
@@ -992,7 +726,7 @@ func SyncCustomResourceV2(ctx context.Context, cli client.Client, cr *unstructur
 
 	// 2. Register namespace informers. The session lease makes an old cleanup
 	// distinct from a replacement session for the same Middleware.
-	registrationKey := fmt.Sprintf("%s#%d", midKey, session.lease)
+	registrationKey := fmt.Sprintf("%s#%d", key, session.lease)
 	if err := mgr.Register(session.ctx, ns, registrationKey); err != nil {
 		if session.ctx.Err() != nil {
 			return nil

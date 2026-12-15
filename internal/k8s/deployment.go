@@ -22,7 +22,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/harmonycloud/opensaola/api/v1"
+	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/pkg/tools"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -36,18 +36,6 @@ import (
 File: deploy.go defines Deployment-related operations
 including but not limited to: resource creation, update, and deletion.
 */
-
-// CreateOrUpdateDeployment creates or updates a Deployment.
-func CreateOrUpdateDeployment(ctx context.Context, cli client.Client, deployment *appsv1.Deployment) error {
-	old, err := GetDeployment(ctx, cli, deployment.Name, deployment.Namespace)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	if old == nil {
-		return CreateDeployment(ctx, cli, deployment)
-	}
-	return UpdateDeployment(ctx, cli, deployment)
-}
 
 // CreateOrPatchDeployment creates or patches a Deployment.
 func CreateOrPatchDeployment(ctx context.Context, cli client.Client, deployment *appsv1.Deployment) error {
@@ -107,44 +95,9 @@ func CreateDeployment(ctx context.Context, cli client.Client, deployment *appsv1
 	return nil
 }
 
-// UpdateDeployment updates a Deployment.
-func UpdateDeployment(ctx context.Context, cli client.Client, deployment *appsv1.Deployment) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		// Get the Deployment
-		newDeployment, err := GetDeployment(ctx, cli, deployment.Name, deployment.Namespace)
-		if err != nil {
-			return err
-		}
-		newDeployment.Spec = deployment.Spec
-		// Retry updating the Deployment
-		err = cli.Update(ctx, newDeployment)
-		if err != nil {
-			return err
-		}
-		log.FromContext(ctx).Info("Update Deployment succeeded", "name", deployment.Name, "namespace", deployment.Namespace)
-		return nil
-	})
-}
-
 // GetDeployment retrieves a Deployment.
 func GetDeployment(ctx context.Context, cli client.Client, name, namespace string) (*appsv1.Deployment, error) {
-	deployment := new(appsv1.Deployment)
-	err := cli.Get(ctx, client.ObjectKey{
-		Namespace: namespace,
-		Name:      name,
-	}, deployment)
-	if err != nil {
-		return nil, err
-	}
-	return deployment, nil
-}
-
-func GetDeployments(ctx context.Context, clusterClient client.Client, namespace string, labels client.MatchingLabels) (*appsv1.DeploymentList, error) {
-	var deployments appsv1.DeploymentList
-	if err := clusterClient.List(ctx, &deployments, client.InNamespace(namespace), labels); err != nil {
-		return nil, fmt.Errorf("list deployments error: %w", err)
-	}
-	return &deployments, nil
+	return getObject[appsv1.Deployment](ctx, cli, client.ObjectKey{Name: name, Namespace: namespace})
 }
 
 // DeleteDeployment deletes a Deployment.

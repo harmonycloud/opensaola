@@ -93,15 +93,16 @@ func retireConfigurationResource(ctx context.Context, cli client.Client, owner m
 		}
 		return deleteByNameSkipped, nil
 	}
-	uid, rv := live.GetUID(), live.GetResourceVersion()
-	if err := cli.Delete(ctx, live, client.Preconditions{UID: &uid, ResourceVersion: &rv}, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
-		if apierrors.IsNotFound(err) {
-			// The observed target is already gone. Do not broaden this into a list cleanup.
-			return deleteByNameDeleted, nil
-		}
+	if err := deleteObservedConfiguration(ctx, cli, live); err != nil {
 		return "", err
 	}
 	return deleteByNameDeleted, nil
+}
+
+// An already removed target is success. Never turn it into a broader list cleanup.
+func deleteObservedConfiguration(ctx context.Context, cli client.Client, live *unstructured.Unstructured) error {
+	uid, rv := live.GetUID(), live.GetResourceVersion()
+	return client.IgnoreNotFound(cli.Delete(ctx, live, client.Preconditions{UID: &uid, ResourceVersion: &rv}, client.PropagationPolicy(metav1.DeletePropagationBackground)))
 }
 
 // An old target can still carry a garbage-collection reference at deletion
@@ -121,25 +122,8 @@ func canDetachConfigurationOwner(owner metav1.Object, live *unstructured.Unstruc
 	if marked := live.GetAnnotations()[v1.AnnotationConfigurationOwnerUID]; marked != "" && marked != string(owner.GetUID()) {
 		return false
 	}
-	var inventory []v1.RenderedConfigurationResource
-	switch m := owner.(type) {
-	case *v1.Middleware:
-		inventory = m.Status.RenderedConfigurationResources
-	case *v1.MiddlewareOperator:
-		inventory = m.Status.RenderedConfigurationResources
-	default:
-		return false
-	}
-	found := false
-	for _, prior := range inventory {
-		if atRecordedAddress(prior, live) {
-			found = true
-			if matchesRecordedConfiguration(prior, owner, live, configurationName) {
-				return true
-			}
-		}
-	}
-	return !found
+	entries, _ := configurationInventory(owner)
+	return entries != nil && !inventoryConflict(*entries, owner, live, configurationName, false)
 }
 
 // Resolve only the identity when cleaning up an object. Re-rendering can
@@ -296,7 +280,7 @@ func deleteConfigurationTargets(ctx context.Context, cli client.Client, owner me
 		return err
 	}
 	mapping, err := cli.RESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version)
-	missingKind := meta.IsNoMatchError(err) || k8s.IsCRDNotInstalled(err)
+	missingKind := configurationVersionUnavailable(err)
 	if err != nil && !missingKind {
 		return fmt.Errorf("resolve scope for %s: %w", gvk, err)
 	}

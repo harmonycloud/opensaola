@@ -165,6 +165,16 @@ kubectl apply -f my-redis-instance.yaml
 kubectl get mid my-redis -w
 ```
 
+### Check an instance upgrade
+
+OpenSaola v1.7.0 retains one `Updating` condition in `status.conditions` for each Middleware (MID) and MiddlewareOperator (MO). Select it by type and match the target package version in `message`. To check an MO, replace `mid my-redis` with `mo my-redis-op`.
+
+```bash
+kubectl get mid my-redis -n my-ns -o jsonpath='{range .status.conditions[?(@.type=="Updating")]}{.status}{"  "}{.reason}{"  "}{.message}{"\n"}{end}'
+```
+
+`True` confirms publication of the target resources, `False` reports a failed attempt, and `Unknown` means work is in progress. Empty output means there is no recorded result. **An upgrade can fail while the old version remains `Available`.** See the [upgrade guide](docs/upgrade-guide.md#upgrade-results) to distinguish retries from completed requests and verify application readiness.
+
 ## Configuration
 
 OpenSaola is configured via Helm values. Key settings:

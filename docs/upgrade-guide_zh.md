@@ -4,6 +4,8 @@
 
 本指南介绍如何升级 OpenSaola operator 和中间件软件包。有关详细的架构信息，请参阅[技术文档](opensaola-technical.md)。
 
+> **只查最近一次实例升级？** 直接看[升级结果](#升级结果)。OpenSaola 从 v1.7.0 起保留 `Updating` 结果，旧版本的判断方法见同一节。
+
 ## 目录
 
 - [升级前检查清单](#升级前检查清单)
@@ -137,9 +139,9 @@ kubectl get crd middlewares.middleware.cn -o json | jq '.spec.versions[] | selec
 saola install "$target_dir" --pkg-namespace "$pkg_ns" --wait 5m
 ```
 
-省略 `--name` 会创建目标自己的 Secret，名称为小写的 `<name>-<version>`。源包保持启用，由控制器发布目标定义、启用目标包并停用源包。源归档仍供引用它的实例使用。若目标包已启用且内容符合预期，可直接检查发布结果。
+省略 `--name` 时，CLI 使用小写的 `<name>-<version>` 作为目标 Secret 名。让控制器发布目标定义、启用目标包并停用源包。保留源归档，仍引用源包的实例需要它。若目标包已启用且内容符合预期，直接进入步骤 2。
 
-正式 saola-cli v1.1.0 的 `saola upgrade <目录>` 也会创建尚不存在的目标 Secret；目标名称已存在时，它会删除并重建该 Secret。跨版本发布需保留源归档，勿将源 Secret 名作为目标的 `--name`。
+需要重试发布时先运行 `saola version`。Saola CLI v1.2.0 的 `saola upgrade <目录>` 可复用同名同内容的包，遇到同名异内容时拒绝覆盖。v1.1.0 会删除并重建已存在的目标 Secret。跨版本发布时，为每个版本使用独立的 Secret 名。
 
 ### 步骤 2：验证新软件包已发布
 
@@ -156,12 +158,20 @@ kubectl get mp,mb,mob -l "middleware.cn/component=$component,middleware.cn/packa
 
 设置实例命名空间 `ns`、原 MO 名 `mo` 和原 MID 名 `mid`。对于 Operator 模式，MID 的 `spec.operatorBaseline.name` 对应 MO 的 `spec.baseline`。若需要改选基线，在相应命令添加 `--baseline` 和目标基线名。
 
+**先记录实例覆盖值。** `--to-version` 使用包的 `metadata.yaml.version`，例如 `1.16.2-1.0.0`。应用版本由实例和基线决定。直接指定 GVK 的 MID 可跳过 MO 命令。
+
+| 对象 | 切包时如何处理 `spec` |
+|---|---|
+| MO | 选择目标 `baseline`，保留 `globe` 和 `preActions`。原有 `deployment`、`permissionScope`、`permissions`、`configurations` 覆盖会清除。先评估目标基线的权限与部署配置，升级后按需重新声明并核实。 |
+| MID | 切包只改 `spec.baseline`，沿用同名基线时它可以不变。`necessary`、`parameters`、`operatorBaseline`、`preActions` 和 `configurations` 保留原声明。核对这些值是否适配新基线，特别是显式设置的应用版本。 |
+
 ```bash
 # 仅 Operator 模式执行
 saola upgrade operator "$mo" -n "$ns" --to-version "$target_version" --wait 5m
+kubectl get mo "$mo" -n "$ns" -o json | jq '.status.conditions[]? | select(.type == "Updating")'
 ```
 
-核实原 MO 已选定目标包和基线，主 Deployment 完成目标镜像的滚动更新，源版本 MID 仍能提供原业务结果。MO 切包保留 `globe` 和 `preActions`，其余字段从目标基线重新生成。升级前记录需要继续使用的 Deployment、权限及附加配置覆盖，按实际需要重新声明并核实。
+确认原 MO 已发布目标版本和基线，主 Deployment 已完成目标镜像的滚动更新，且源版本 MID 仍能读回原数据，再升级 MID。
 
 ```bash
 saola upgrade middleware "$mid" -n "$ns" --to-version "$target_version" --wait 5m
@@ -169,16 +179,45 @@ kubectl get mid "$mid" -n "$ns" -o json | jq '{
   uid: .metadata.uid, package: .metadata.labels["middleware.cn/packagename"],
   version: .metadata.labels["middleware.cn/packageversion"], baseline: .spec.baseline,
   generation: .metadata.generation, observed: .status.observedGeneration,
-  state: .status.state, conditions: .status.conditions}'
+  state: .status.state, updating: [.status.conditions[]? | select(.type == "Updating")]}'
 ```
 
-直接 GVK 模式从原 MID 这一步开始升级实例。核对目标版本、基线、当前代对应的状态和下层目标字段，确认原 MID、主资源和保留卷的身份，并从业务 Service 和相关后端读回升级前的数据。同名基线升级可能保持同一 generation。若目标发布或 MO 因镜像拉取受阻，记录实际事件和未执行的后续阶段。
+核对原 MID、主资源和保留卷的 UID，检查下层资源的目标字段和运行状态。通过业务 Service 及相关后端读回升级前的数据。
 
-### 步骤 4：区分切包前失败与切包后重试
+### 升级结果
 
-切包前，目标包安装失败可能使旧 MID 回到 Available；正式 saola-cli v1.1.0 的 `--wait` 可能报成功。核对目标包 Secret 的安装错误、原 MID 的版本和实际工作负载后再判定本次升级。
+MID 和 MO 使用同一条 `Updating` 条件。先核对 `message` 里的目标版本与实际包标签、`spec.baseline`。普通协调会保留上一次结果。仅更新注解或切换同名基线时，`generation` 可能不变。
 
-切包后，v1.5.2 同名基线的主资源写入失败可能在故障解除后仍未继续。自 v1.6.0 起新增 `middleware.cn/pending-upgrade` 注解，记录 MID 与 MO 切包后的目标包、基线和发布进度。临时错误时对象保持未收敛状态，故障解除后在同一 generation 接续，确认发布完成后自动清除记录。
+| `Updating.status` | `reason` | 如何判断 |
+|---|---|---|
+| `Unknown` | `Initing`、`PackageNotReady` 或 `PublishingResources` | 正在检查目标、等包启用或发布资源。 |
+| `False` | `UpdatingFailed` | 本次尝试失败。先读 `message`，再按下文判断是否仍会重试。 |
+| `True` | `UpdatingSuccess` | 目标资源已发布。还要检查 MO 主 Deployment、MID 实际工作负载和业务读回。 |
+| 没有这条条件 | — | 没有可读的升级记录。核对当前版本、基线和下层资源。 |
+
+例如，目标包安装失败后，旧实例仍可用。下面是保留关键字段的示例。
+
+```yaml
+metadata:
+  labels:
+    middleware.cn/packageversion: "1.0.0"
+status:
+  state: Available
+  conditions:
+    - type: Updating
+      status: "False"
+      reason: UpdatingFailed
+      message: "Failed to upgrade package from 1.0.0 to 1.1.0: middleware package installation failed …"
+```
+
+[查看成功时 MID 和 MO 的完整 status YAML](examples/upgrade-status.yaml) · [按注解排查失败与重试](troubleshooting_zh.md#mid-和-mo-升级排障)
+
+- `middleware.cn/update` 仍在时，新请求待处理，条件可能仍属于上一次升级。目标包安装被拒后，控制器先记录失败，再清除请求。若已无待处理记录，修复包问题后重新提交。
+- 已切包且 `middleware.cn/pending-upgrade` 仍在时，目标版本标签已经写入，资源发布仍待确认。若当前代为 `Updating=False`，先修复 `message` 指出的原因。控制器可接续发布，成功后改为 `True`。保留该注解供控制器恢复。
+
+**混合版本。** OpenSaola v1.6.0 可能不保留升级条件。saola-cli v1.1.0 的 `upgrade --wait` 在目标安装被拒、旧版本仍可用时，MID 和 MO 都可能返回 0。OpenSaola v1.7.0 镜像已内置 Saola CLI v1.2.0。依赖退出码的外部脚本也应将所用 CLI 升级至 v1.2.0。使用旧 CLI 时还要核对原对象 UID、目标版本、基线、请求和发布标记，以及 `status.observedGeneration` 与 `metadata.generation` 是否一致。
+
+**恢复范围。** v1.5.2 的 MID 在同名基线切包后主资源写入失败时，解除故障后仍可能无法继续。v1.6.0 引入的发布记录可让 MID 和 MO 在同一代接续未完成的发布，包括控制器重启后。
 
 在带上述进度记录的版本，前置命令的执行结果和 CUE 输出保存在 MID 所在命名空间的专用 Secret 中。每个 MID 只保留最近一次有前置动作的升级记录。若控制器在命令执行与保存结果之间中断，MID 的原因会显示 `unconfirmed`。此时应先核对命令对外部系统的实际影响，再决定是否重新发起升级。
 
@@ -309,7 +348,7 @@ kubectl annotate secret "$previous_archive" -n "$pkg_ns" middleware.cn/install=t
 
 ## 升级故障排查
 
-有关通用故障排查，请参阅[故障排查指南](troubleshooting.md)。
+有关通用故障排查，请参阅[故障排查指南](troubleshooting_zh.md)。
 
 ### Operator 升级问题
 
@@ -323,12 +362,12 @@ kubectl annotate secret "$previous_archive" -n "$pkg_ns" middleware.cn/install=t
 
 | 症状 | 可能原因 | 解决方案 |
 |-----|---------|---------|
-| Middleware 卡在 `Updating` 状态 | 新 Baseline 未找到或模板错误 | 检查 `Updating` Condition 消息 |
-| 升级 Annotation 被忽略 | 资源因先前尝试已处于 `Updating` 状态 | 先检查并解决当前状态 |
+| 旧版本 `Available`，目标升级失败 | 目标包安装被拒 | 核对 `Updating.message`、目标 Secret 的 `middleware.cn/installError` 和实际版本 |
+| 版本已变，`Updating=False` | 发布步骤失败 | 检查 `middleware.cn/pending-upgrade` 和失败步骤，修复后等待原请求收敛 |
 | 新 Baseline 未创建 | Package Secret 缺少 Label 或已损坏 | 检查目标 Secret 的安装错误和包定义；修正内容后用新包版本发布 |
 
 ### 延伸阅读
 
-- [故障排查指南](troubleshooting.md) -- 常见问题的详细调试方法
+- [故障排查指南](troubleshooting_zh.md) -- 常见问题的详细调试方法
 - [技术文档](opensaola-technical.md) -- 升级触发机制（第 8 节）、删除流程（第 9 节）
 - [软件包文档](opensaola-packaging.md) -- 软件包格式和 Baseline 系统

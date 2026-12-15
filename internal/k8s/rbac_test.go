@@ -17,14 +17,18 @@ limitations under the License.
 package k8s
 
 import (
+	"context"
+	"reflect"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestCreateRoleInTargetNamespace(t *testing.T) {
@@ -129,5 +133,50 @@ func TestUpdateServiceAccount_PreservesClusterManagedFields(t *testing.T) {
 	}
 	if len(stored.Secrets) != 1 || stored.Secrets[0].Name != "op-sa-token-123" {
 		t.Fatalf("Secrets = %v, want preserved token secret", stored.Secrets)
+	}
+}
+
+// The delete helpers have different NotFound contracts. The operator tolerates
+// both, but callers of a namespaced delete still receive the lookup error.
+func TestRBACDeleteMissing(t *testing.T) {
+	cli := fake.NewClientBuilder().Build()
+	if err := DeleteClusterRole(t.Context(), cli, "absent"); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteRole(t.Context(), cli, "absent", "tenant"); !apierrors.IsNotFound(err) {
+		t.Fatalf("role lookup returned %v", err)
+	}
+}
+
+func TestRBACRetryPreservesConcurrentChanges(t *testing.T) {
+	ctx := t.Context()
+	role := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "watcher"}}
+	updates := 0
+	cli := fake.NewClientBuilder().WithObjects(role.DeepCopy()).WithInterceptorFuncs(interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			updates++
+			if updates == 1 {
+				var concurrent rbacv1.ClusterRole
+				if err := c.Get(ctx, client.ObjectKeyFromObject(obj), &concurrent); err != nil {
+					return err
+				}
+				concurrent.Finalizers = []string{"example.com/preserve"}
+				if err := c.Update(ctx, &concurrent); err != nil {
+					return err
+				}
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+	}).Build()
+	role.AggregationRule = &rbacv1.AggregationRule{ClusterRoleSelectors: []metav1.LabelSelector{{MatchLabels: map[string]string{"team": "a"}}}}
+	if err := CreateOrUpdateClusterRole(ctx, cli, role); err != nil {
+		t.Fatal(err)
+	}
+	var got rbacv1.ClusterRole
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(role), &got); err != nil {
+		t.Fatal(err)
+	}
+	if updates != 2 || len(got.Finalizers) != 1 || got.Finalizers[0] != "example.com/preserve" || !reflect.DeepEqual(got.AggregationRule, role.AggregationRule) {
+		t.Fatalf("updates=%d, finalizers=%v, aggregation=%v", updates, got.Finalizers, got.AggregationRule)
 	}
 }

@@ -25,7 +25,6 @@ import (
 	"github.com/harmonycloud/opensaola/internal/apply"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -58,7 +57,7 @@ func readConfigurationCheckpoint(ctx context.Context, cli client.Client, owner c
 	default:
 		return nil, fmt.Errorf("unsupported Configuration owner %T", owner)
 	}
-	if err := apply.NewManagedResourceWriter(cli).Reader.Get(ctx, client.ObjectKeyFromObject(owner), live); err != nil {
+	if err := apply.ManagedResourceReader(cli).Get(ctx, client.ObjectKeyFromObject(owner), live); err != nil {
 		return nil, err
 	}
 	if live.GetUID() == "" || owner.GetUID() != live.GetUID() || owner.GetGeneration() != live.GetGeneration() {
@@ -69,7 +68,12 @@ func readConfigurationCheckpoint(ctx context.Context, cli client.Client, owner c
 
 // Only the inventory, its completion generation and pending entry are changed.
 // Conditions and other unpersisted state in the caller's object remain its own.
-func patchConfigurationCheckpoint(ctx context.Context, cli client.Client, owner, next client.Object) error {
+func patchConfigurationCheckpoint(ctx context.Context, cli client.Client, owner client.Object, edit func(client.Object)) error {
+	next, ok := owner.DeepCopyObject().(client.Object)
+	if !ok {
+		return fmt.Errorf("invalid Configuration owner copy %T", owner)
+	}
+	edit(next)
 	live, err := readConfigurationCheckpoint(ctx, cli, owner)
 	if err != nil {
 		return err
@@ -129,12 +133,9 @@ func beginConfigurationWrite(ctx context.Context, cli client.Client, owner clien
 	}
 	entry.ResourceUID = ""
 	id := string(uuid.NewUUID())
-	next, ok := owner.DeepCopyObject().(client.Object)
-	if !ok {
-		return "", fmt.Errorf("invalid Configuration owner copy %T", owner)
-	}
-	*pendingConfigurationWrite(next) = &v1.PendingConfigurationWrite{ID: id, Resource: entry, ObservedUID: observedUID}
-	if err := patchConfigurationCheckpoint(ctx, cli, owner, next); err != nil {
+	if err := patchConfigurationCheckpoint(ctx, cli, owner, func(next client.Object) {
+		*pendingConfigurationWrite(next) = &v1.PendingConfigurationWrite{ID: id, Resource: entry, ObservedUID: observedUID}
+	}); err != nil {
 		return "", err
 	}
 	return id, nil
@@ -145,24 +146,23 @@ func finishConfigurationWrite(ctx context.Context, cli client.Client, owner clie
 	if pending == nil || *pending == nil {
 		return fmt.Errorf("no pending Configuration write to finish")
 	}
-	next, ok := owner.DeepCopyObject().(client.Object)
-	if !ok {
-		return fmt.Errorf("invalid Configuration owner copy %T", owner)
-	}
 	if confirmed != nil {
 		expected := (*pending).Resource
 		expected.ResourceUID = confirmed.ResourceUID
 		if expected.OwnerUID != owner.GetUID() || !hasPublishedIdentity(*confirmed) || !equality.Semantic.DeepEqual(expected, *confirmed) || (*pending).ObservedUID != "" && (*pending).ObservedUID != confirmed.ResourceUID {
 			return fmt.Errorf("pending Configuration write does not match the published target %s", confirmed.Name)
 		}
-		entries, _ := configurationInventory(next)
-		*entries = slices.DeleteFunc(*entries, func(e v1.RenderedConfigurationResource) bool {
-			return e.Group == confirmed.Group && e.Kind == confirmed.Kind && e.Namespace == confirmed.Namespace && e.Name == confirmed.Name
-		})
-		*entries = append(*entries, *confirmed)
 	}
-	*pendingConfigurationWrite(next) = nil
-	return patchConfigurationCheckpoint(ctx, cli, owner, next)
+	return patchConfigurationCheckpoint(ctx, cli, owner, func(next client.Object) {
+		*pendingConfigurationWrite(next) = nil
+		if confirmed != nil {
+			entries, _ := configurationInventory(next)
+			*entries = slices.DeleteFunc(*entries, func(e v1.RenderedConfigurationResource) bool {
+				return e.Group == confirmed.Group && e.Kind == confirmed.Kind && e.Namespace == confirmed.Namespace && e.Name == confirmed.Name
+			})
+			*entries = append(*entries, *confirmed)
+		}
+	})
 }
 
 func recoverConfigurationWrite(ctx context.Context, cli client.Client, owner client.Object) error {
@@ -180,9 +180,7 @@ func recoverConfigurationWrite(ctx context.Context, cli client.Client, owner cli
 	if p.ID == "" || entry.OwnerUID != owner.GetUID() || owner.GetUID() == "" || entry.ConfigurationName == "" || renderedConfigurationResourceKey(entry) == "" {
 		return fmt.Errorf("invalid pending Configuration record for %s", client.ObjectKeyFromObject(owner))
 	}
-	reader := apply.NewManagedResourceWriter(cli).Reader
-	gvk := schema.GroupVersionKind{Group: entry.Group, Version: entry.Version, Kind: entry.Kind}
-	live, err := getRecordedConfigurationResourceWithReader(ctx, cli, reader, entry, gvk)
+	live, err := getRecordedConfigurationResourceWithReader(ctx, cli, apply.ManagedResourceReader(cli), entry, recordedGVK(entry))
 	if err != nil {
 		return fmt.Errorf("read pending Configuration target: %w", err)
 	}
@@ -214,12 +212,8 @@ func commitConfigurationInventory(ctx context.Context, cli client.Client, owner 
 	if p == nil || *p != nil {
 		return fmt.Errorf("cannot complete inventory with a pending Configuration write")
 	}
-	next, ok := owner.DeepCopyObject().(client.Object)
-	if !ok {
-		return fmt.Errorf("invalid Configuration owner copy %T", owner)
-	}
-	entries, generation := configurationInventory(next)
-	*entries = current
-	*generation = owner.GetGeneration()
-	return patchConfigurationCheckpoint(ctx, cli, owner, next)
+	return patchConfigurationCheckpoint(ctx, cli, owner, func(next client.Object) {
+		entries, generation := configurationInventory(next)
+		*entries, *generation = current, owner.GetGeneration()
+	})
 }

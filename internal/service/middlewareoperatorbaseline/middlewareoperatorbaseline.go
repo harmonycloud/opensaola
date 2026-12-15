@@ -24,12 +24,10 @@ import (
 	"github.com/harmonycloud/opensaola/internal/cache"
 	"github.com/harmonycloud/opensaola/internal/service/packages"
 	"github.com/harmonycloud/opensaola/internal/service/statusrule"
-	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/harmonycloud/opensaola/internal/k8s"
-	"k8s.io/apimachinery/pkg/labels"
 
-	"github.com/harmonycloud/opensaola/api/v1"
+	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/service/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -93,26 +91,4 @@ func Get(ctx context.Context, cli client.Client, name, pkgName string) (v1.Middl
 			return fmt.Errorf("middlewareoperatorbaseline %s not found", n)
 		},
 	}.Get(ctx, cli, name, pkgName)
-}
-
-// Deploy deploys a MiddlewareOperatorBaseline
-func Deploy(ctx context.Context, cli client.Client, component, pkgverison, pkgname string, dryrun bool, m *v1.MiddlewareOperatorBaseline, owner metav1.Object) error {
-	lbs := make(labels.Set)
-	lbs[v1.LabelComponent] = component
-	lbs[v1.LabelPackageVersion] = pkgverison
-	lbs[v1.LabelPackageName] = pkgname
-	m.Labels = lbs
-
-	if owner != nil {
-		// Create MiddlewareOperatorBaseline
-		err := ctrl.SetControllerReference(owner, m, cli.Scheme())
-		if err != nil {
-			return err
-		}
-	}
-
-	if !dryrun {
-		return k8s.CreateMiddlewareOperatorBaseline(ctx, cli, m)
-	}
-	return nil
 }

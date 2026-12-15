@@ -295,3 +295,24 @@ func TestExecuteCmd_TimeoutCancelAndOutputCap(t *testing.T) {
 		}
 	})
 }
+
+func TestCompletedStepRendersWithoutReplayingCommand(t *testing.T) {
+	for _, command := range []string{"already-run", "{{"} {
+		ctx := t.Context()
+		action := &v1.MiddlewareAction{}
+		action.Status.Conditions = []metav1.Condition{{Type: "STEP-done", Status: metav1.ConditionTrue}}
+		step := v1.Step{Name: "done", CMD: v1.CMD{Command: []string{command}}}
+		err := executeCmdWithRunner(&ctx, nil, step, action, func(*exec.Cmd) ([]byte, error) {
+			t.Fatal("replayed completed command")
+			return nil, nil
+		})
+		cond := action.Status.Conditions[0]
+		if command == "{{" {
+			if err == nil || !strings.Contains(err.Error(), "template parse error") || cond.Status != metav1.ConditionFalse {
+				t.Fatalf("template error=%v, condition=%+v", err, cond)
+			}
+		} else if err != nil || cond.Status != metav1.ConditionTrue {
+			t.Fatalf("completed step error=%v, condition=%+v", err, cond)
+		}
+	}
+}

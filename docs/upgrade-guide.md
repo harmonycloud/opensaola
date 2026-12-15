@@ -2,7 +2,9 @@
 
 # Upgrade Guide
 
-This guide covers upgrading the OpenSaola operator and middleware packages. For detailed architecture information, see the [Technical Documentation](opensaola-technical.md).
+This guide covers upgrading the OpenSaola operator and middleware packages. For detailed architecture information, see the [Technical Documentation](opensaola-technical_en.md).
+
+> **Checking the last instance upgrade?** Jump to [Upgrade results](#upgrade-results). OpenSaola retains `Updating` results starting with v1.7.0. That section also covers earlier releases.
 
 ## Table of Contents
 
@@ -137,9 +139,9 @@ Set `target_dir` to the target package directory and `pkg_ns` to the platform's 
 saola install "$target_dir" --pkg-namespace "$pkg_ns" --wait 5m
 ```
 
-Omitting `--name` creates the target's own Secret using the lowercase form of `<name>-<version>`. Leave the source package enabled. The controller publishes the target definitions, enables the target, and disables the source. The source archive remains available to instances that reference it. If the target is already active with the expected contents, proceed to verification.
+Without `--name` the CLI uses the lowercase form of `<name>-<version>` for the target Secret. Let the controller publish the target definitions, enable the target and disable the source. Keep the source archive for existing instances. If the target is already enabled with the expected contents, go to step 2.
 
-With saola-cli v1.1.0, `saola upgrade <directory>` also creates a missing target Secret. If that name already exists, the command deletes and recreates that Secret. A version switch needs both archives. Keep the source Secret name out of the target's `--name` option.
+Check `saola version` before retrying publication. Saola CLI v1.2.0 can reuse the same name and contents with `saola upgrade <directory>` and rejects different contents under the same name. v1.1.0 deletes and recreates an existing target Secret. Use a separate name for each package version.
 
 ### Step 2: Verify the new package is published
 
@@ -156,12 +158,20 @@ Check that the target Secret has its enabled label set to `true`, the source Sec
 
 Set `ns` to the instance namespace, `mo` to the existing MO name, and `mid` to the existing MID name. For an Operator-backed MID, match its `spec.operatorBaseline.name` to the MO's `spec.baseline`. If a baseline changes, add `--baseline` and the target baseline name to the corresponding command.
 
+**Record instance overrides first.** Use the package's `metadata.yaml.version` for `--to-version`, for example `1.16.2-1.0.0`. The instance and baseline determine the application version. Skip the MO command for a direct-GVK MID.
+
+| Object | What happens to `spec` during the switch |
+|---|---|
+| MO | Selects the target `baseline` and retains `globe` and `preActions`. The switch clears overrides in `deployment`, `permissionScope`, `permissions` and `configurations`. Review the target baseline's permissions and deployment settings first. Reapply and verify any required overrides afterwards. |
+| MID | The switch writes only `spec.baseline`, which can stay the same. It keeps the declared `necessary`, `parameters`, `operatorBaseline`, `preActions` and `configurations`. Check their compatibility with the new baseline, especially any explicit application version. |
+
 ```bash
 # Operator-backed packages only
 saola upgrade operator "$mo" -n "$ns" --to-version "$target_version" --wait 5m
+kubectl get mo "$mo" -n "$ns" -o json | jq '.status.conditions[]? | select(.type == "Updating")'
 ```
 
-Verify that the original MO selects the target package and baseline, its primary Deployment has rolled out the target image, and the source-version MID still serves the expected result. An MO upgrade preserves `globe` and `preActions` and rebuilds the other fields from the target baseline. Record the Deployment, permission and Configuration overrides you need before the switch, then re-declare and verify them as needed.
+Before upgrading the MID, check that the original MO has published the target package and baseline, its primary Deployment has rolled out the target image, and the source-version MID can still read the original data.
 
 ```bash
 saola upgrade middleware "$mid" -n "$ns" --to-version "$target_version" --wait 5m
@@ -169,16 +179,45 @@ kubectl get mid "$mid" -n "$ns" -o json | jq '{
   uid: .metadata.uid, package: .metadata.labels["middleware.cn/packagename"],
   version: .metadata.labels["middleware.cn/packageversion"], baseline: .spec.baseline,
   generation: .metadata.generation, observed: .status.observedGeneration,
-  state: .status.state, conditions: .status.conditions}'
+  state: .status.state, updating: [.status.conditions[]? | select(.type == "Updating")]}'
 ```
 
-For a direct-GVK instance, start the instance upgrade at this MID step. Verify the target version and baseline, current-generation status and actual target fields. Check the UIDs of the original MID, primary resource and retained volumes. Read the initial data through the Service and relevant backends. Keeping the same baseline name can also keep the same generation. If an image pull blocks publication or the MO rollout, record the event and which later stages were not run.
+Check the UIDs of the original MID, primary resource and retained volumes. Verify the desired fields and runtime status on the underlying resource. Read the original data through the Service and relevant backends.
 
-### Step 4: Diagnose failures before and after the package switch
+### Upgrade results
 
-A failed target installation can leave the old MID Available. In that case saola-cli v1.1.0 can report a successful `--wait`. Check the installation error on the target Secret, the MID's selected version and the running workload to determine the outcome.
+Both MID and MO use a single `Updating` condition. Compare the target version in `message` with the package labels and `spec.baseline`. Ordinary reconciliation preserves the last result. Annotation-only requests and same-baseline upgrades can keep the same `generation`.
 
-On v1.5.2 a same-baseline upgrade can stop retrying a failed primary-resource write after the temporary fault clears. OpenSaola v1.6.0 and later persist the selected package, baseline, and publication progress for both MID and MO upgrades in `middleware.cn/pending-upgrade`. A transient write failure preserves the receipt until the fault clears, resuming at the same generation and clearing the annotation once publication is confirmed.
+| `Updating.status` | `reason` | Interpretation |
+|---|---|---|
+| `Unknown` | `Initing`, `PackageNotReady` or `PublishingResources` | Checking the target, waiting for package activation or publishing resources. |
+| `False` | `UpdatingFailed` | The attempt failed. Read `message` and check below whether retries are still pending. |
+| `True` | `UpdatingSuccess` | Target resources are published. Check the MO primary Deployment, the actual MID workload and an application read. |
+| No such condition | — | No recorded upgrade result. Verify the selected version, baseline and underlying resources. |
+
+The previous instance can remain available after target installation fails. This example shows the relevant fields.
+
+```yaml
+metadata:
+  labels:
+    middleware.cn/packageversion: "1.0.0"
+status:
+  state: Available
+  conditions:
+    - type: Updating
+      status: "False"
+      reason: UpdatingFailed
+      message: "Failed to upgrade package from 1.0.0 to 1.1.0: middleware package installation failed …"
+```
+
+[Full MID and MO status YAML after publication](examples/upgrade-status.yaml) · [Troubleshoot failures and retries](troubleshooting.md#troubleshoot-mid-and-mo-upgrades)
+
+- While `middleware.cn/update` is present, the new request is outstanding and the condition can still describe an earlier attempt. On rejection of a target installation, the controller records the failure before clearing the request. If no work remains pending, correct the package problem and submit the upgrade again.
+- After the switch, `middleware.cn/pending-upgrade` means the labels already select the target but publication still awaits confirmation. If `Updating=False` for the current generation, fix the cause in `message`. The controller can resume publication and replace the failure with `True`. Leave the annotation in place for recovery.
+
+**Mixed versions.** OpenSaola v1.7.0 includes Saola CLI v1.2.0 in its image. Upgrade any external CLI used by automation to v1.2.0 as well. OpenSaola v1.6.0 may drop the condition. With saola-cli v1.1.0, `upgrade --wait` can exit 0 for both MID and MO when target installation fails and the old version remains available. With the older CLI, also verify the original UID, target version and baseline, cleared request and publication markers, and equality of `status.observedGeneration` and `metadata.generation`.
+
+**Recovery across versions.** On v1.5.2, a failed primary write after a same-baseline MID switch can remain stuck after the cause is fixed. Publication records introduced in v1.6.0 let MID and MO resume unfinished work in the same generation, including after a controller restart.
 
 On versions with this progress record, the controller saves command results and CUE output in a Secret in the MID namespace. Each MID keeps the most recent upgrade with recorded PreActions. If the controller stops between executing a command and recording its result, the MID reports an `unconfirmed` outcome. Check the command’s effect on the external system before requesting another upgrade.
 
@@ -323,12 +362,12 @@ For general troubleshooting, see the [Troubleshooting Guide](troubleshooting.md)
 
 | Symptom | Likely cause | Solution |
 |---------|-------------|----------|
-| Middleware stuck in `Updating` | New baseline not found or template error | Check `Updating` condition message |
-| Upgrade annotation ignored | Resource already in `Updating` state from a previous attempt | Check and resolve the current state first |
+| Old version `Available` after target upgrade fails | Target installation rejected | Check `Updating.message`, `middleware.cn/installError` on the target Secret and the actual version |
+| Version changed but `Updating=False` | Publication step failed | Check `middleware.cn/pending-upgrade` and the failing step. Correct the cause and monitor the original request. |
 | New baseline not created | Package Secret missing labels or corrupted | Check the installation error on the target Secret and inspect its package definitions. Publish corrections under a new package version. |
 
 ### Further reading
 
 - [Troubleshooting Guide](troubleshooting.md) -- Detailed debugging for common issues
-- [Technical Documentation](opensaola-technical.md) -- Upgrade trigger mechanism (Section 8), deletion flow (Section 9)
-- [Package Documentation](opensaola-packaging.md) -- Package format and baseline system
+- [Technical Documentation](opensaola-technical_en.md) -- Upgrade trigger mechanism (Section 8), deletion flow (Section 9)
+- [Package Documentation](opensaola-packaging_en.md) -- Package format and baseline system

@@ -32,13 +32,13 @@ package controller
 //+kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 
-// K8s layer: pod.go — pod listing for sync; k8s.go — exec commands in containers
+// Synchronizer: resource_cache_informer.go lists pods. Action steps execute commands in containers.
 //+kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
 //+kubebuilder:rbac:groups=core,resources=pods/exec,verbs=create
 // Controller/runtime diagnostics — read Kubernetes events for describe/status diagnostics
 //+kubebuilder:rbac:groups=core,resources=events,verbs=get;list;watch;create;patch
 
-// K8s layer: pvc.go, sts.go, daemonsets.go, replica_set.go — read workload resources for state sync
+// Synchronizer: resource_cache_informer.go watches PVCs and workloads for state sync.
 //+kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch
 //+kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch
 //+kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list;watch

@@ -73,6 +73,34 @@ func Get(ctx context.Context, cli client.Client, name, pkgName string) (v1.Middl
 	}.Get(ctx, cli, name, pkgName)
 }
 
+type configurationOwner interface {
+	metav1.Object
+	tools.Quoter
+}
+
+// PublishExtraResources records the owner's condition after template parsing
+// and inventory reconciliation. Deletion uses the owner's separate cleanup path.
+func PublishExtraResources(ctx context.Context, cli client.Client, act consts.HandleAction, owner configurationOwner, condition *status.Condition) (err error) {
+	defer func() {
+		if err != nil {
+			log.FromContext(ctx).Error(err, "extra resource error", "action", act)
+			condition.Failed(ctx, err.Error(), owner.GetGeneration())
+		} else {
+			log.FromContext(ctx).Info("extra resource finished", "action", act)
+			condition.Success(ctx, owner.GetGeneration())
+		}
+	}()
+	if act != consts.HandleActionPublish && act != consts.HandleActionUpdate {
+		return nil
+	}
+	configs, err := GetTemplateParsedMiddlewareConfigurations(ctx, cli, act, owner)
+	if err != nil {
+		return err
+	}
+	_, err = ReconcileRenderedConfigurationResources(ctx, cli, owner, act, configs)
+	return err
+}
+
 func GetTemplateParsedMiddlewareConfigurations(ctx context.Context, cli client.Client, act consts.HandleAction, quoter tools.Quoter) ([]*v1.MiddlewareConfiguration, error) {
 	var middlewareConfigurations []*v1.MiddlewareConfiguration
 	baseValues, err := tools.GetTemplateValues(ctx, quoter)

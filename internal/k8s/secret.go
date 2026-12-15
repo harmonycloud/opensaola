@@ -22,54 +22,10 @@ import (
 
 	"k8s.io/client-go/util/retry"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	corev1 "k8s.io/api/core/v1"
 )
-
-// CreateSecret creates a Secret resource.
-func CreateSecret(ctx context.Context, cli client.Client, s *corev1.Secret) error {
-	existSecret := new(corev1.Secret)
-	// Check if the CR already exists
-	err := cli.Get(ctx, client.ObjectKey{
-		Name:      s.GetName(),
-		Namespace: s.GetNamespace(),
-	}, existSecret)
-	if err != nil && apierrors.IsNotFound(err) {
-		if err = cli.Create(ctx, s); err != nil {
-			return err
-		}
-		log.FromContext(ctx).Info(fmt.Sprintf("Create %s succeeded", s.Kind), "name", s.GetName(), "namespace", s.GetNamespace())
-		return nil
-	} else if err != nil {
-		return fmt.Errorf("get %s error: %w", s.Kind, err)
-	}
-	return nil
-}
-
-// DeleteSecret deletes a Secret resource.
-func DeleteSecret(ctx context.Context, cli client.Client, name, namespace string) error {
-	existSecret := new(corev1.Secret)
-	// Check if the CR exists
-	err := cli.Get(ctx, client.ObjectKey{
-		Name:      name,
-		Namespace: namespace,
-	}, existSecret)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return err
-	}
-	err = cli.Delete(ctx, existSecret)
-	if err != nil {
-		return err
-	}
-	log.FromContext(ctx).Info(fmt.Sprintf("Delete %s succeeded", existSecret.Kind), "name", existSecret.GetName(), "namespace", existSecret.GetNamespace())
-	return nil
-}
 
 // UpdateSecret updates only the metadata (labels/annotations) of a Secret
 // using MergePatch. This avoids sending the data field, which would fail
@@ -78,11 +34,7 @@ func DeleteSecret(ctx context.Context, cli client.Client, name, namespace string
 // (see English comment above)
 func UpdateSecret(ctx context.Context, cli client.Client, s *corev1.Secret) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		now := new(corev1.Secret)
-		err := cli.Get(ctx, client.ObjectKey{
-			Name:      s.GetName(),
-			Namespace: s.GetNamespace(),
-		}, now)
+		now, err := getObject[corev1.Secret](ctx, cli, client.ObjectKeyFromObject(s))
 		if err != nil {
 			return err
 		}
@@ -96,15 +48,7 @@ func UpdateSecret(ctx context.Context, cli client.Client, s *corev1.Secret) erro
 
 // GetSecret retrieves a Secret resource.
 func GetSecret(ctx context.Context, cli client.Client, name, namespace string) (*corev1.Secret, error) {
-	s := new(corev1.Secret)
-	err := cli.Get(ctx, client.ObjectKey{
-		Name:      name,
-		Namespace: namespace,
-	}, s)
-	if err != nil {
-		return nil, err
-	}
-	return s, nil
+	return getObject[corev1.Secret](ctx, cli, client.ObjectKey{Name: name, Namespace: namespace})
 }
 
 // GetSecrets retrieves a list of Secret resources.

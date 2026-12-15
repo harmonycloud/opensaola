@@ -166,6 +166,7 @@ func TestMiddlewareOperatorUpgradePublicationRecoversSameGenerationFailure(t *te
 	if err := cli.Get(t.Context(), client.ObjectKeyFromObject(mo), &afterFail); err != nil {
 		t.Fatal(err)
 	}
+	checkUpdating(t, afterFail.Status.Conditions, afterFail.Generation, metav1.ConditionFalse, v1.CondReasonUpdatingFailed, "from 1.0.0 to 2.0.0", "transient deployment patch error")
 	if afterFail.Status.State != v1.StateUnavailable {
 		t.Fatalf("State after failure = %q, want Unavailable", afterFail.Status.State)
 	}
@@ -184,6 +185,7 @@ func TestMiddlewareOperatorUpgradePublicationRecoversSameGenerationFailure(t *te
 	if err := cli.Get(t.Context(), client.ObjectKeyFromObject(mo), &converged); err != nil {
 		t.Fatal(err)
 	}
+	checkUpdating(t, converged.Status.Conditions, converged.Generation, metav1.ConditionTrue, v1.CondReasonUpdatingSuccess, "from 1.0.0 to 2.0.0")
 	if converged.Status.State != v1.StateAvailable || converged.Annotations[v1.AnnotationPendingUpgrade] != "" {
 		t.Fatalf("expected Available with cleared receipt, state=%q annotations=%v", converged.Status.State, converged.Annotations)
 	}

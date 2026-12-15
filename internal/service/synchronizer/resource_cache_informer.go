@@ -87,10 +87,7 @@ func StartNsInformerManager(ctx context.Context, cfg *rest.Config) (*NsInformerM
 		return nil, fmt.Errorf("NsInformerManager: build clientset: %w", err)
 	}
 
-	m := &NsInformerManager{
-		clientset: cs,
-		entries:   sync.Map{},
-	}
+	m := &NsInformerManager{clientset: cs}
 	m.UseStatusDebouncers()
 	m.rootCtx, m.rootCancel = context.WithCancel(ctx)
 	globalManager = m
@@ -111,28 +108,22 @@ func watchRestConfig(cfg *rest.Config) *rest.Config {
 // StopNsInformerManager shuts down the global NsInformerManager and all its
 // namespace-level informers.
 func StopNsInformerManager() {
-	globalManagerMu.Lock()
-	defer globalManagerMu.Unlock()
-
-	if globalManager == nil {
-		return
-	}
-	globalManager.stopAll()
-	globalManager = nil
-	ctrl.Log.WithName("synchronizer").Info("NsInformerManager stopped")
+	stopNsInformerManager(nil)
 }
 
 // StopNsInformerManagerIfCurrent stops the manager only when it is still the
 // caller's instance. This prevents an old leader cleanup from stopping a newer
 // leader's replacement manager.
 func StopNsInformerManagerIfCurrent(want *NsInformerManager) {
-	if want == nil {
-		return
+	if want != nil {
+		stopNsInformerManager(want)
 	}
+}
+
+func stopNsInformerManager(want *NsInformerManager) {
 	globalManagerMu.Lock()
 	defer globalManagerMu.Unlock()
-
-	if globalManager != want {
+	if globalManager == nil || (want != nil && globalManager != want) {
 		return
 	}
 	globalManager.stopAll()
@@ -286,91 +277,75 @@ func (m *NsInformerManager) Register(ctx context.Context, ns, midKey string) err
 		return m.rootCtx.Err()
 	}
 	for {
-		// Fast path: join a live entry. addRegistration and final teardown share
-		// nsEntry.mu, so a caller never attaches to an entry being canceled.
-		if raw, ok := m.entries.Load(ns); ok {
-			e, ok := raw.(*nsEntry)
-			if !ok {
-				return fmt.Errorf("NsInformerManager: entry %s has unexpected type %T", ns, raw)
+		raw, hit := m.entries.Load(ns)
+		if !hit {
+			// Publish a fully claimed entry. A concurrent winner owns the namespace.
+			nsCtx, cancel := context.WithCancel(m.rootCtx)
+			entry := &nsEntry{
+				cancel: cancel, refCount: 1, midKeys: map[string]routeSources{midKey: {}},
+				factory: informers.NewSharedInformerFactoryWithOptions(m.clientset, 0, informers.WithNamespace(ns)),
 			}
-			added, active, refCount := e.addRegistration(midKey)
-			if active {
-				if added {
-					log.FromContext(ctx).Info("NsInformerManager: registered", "ns", ns, "midKey", midKey, "refCount", refCount)
-				}
+			var loaded bool
+			raw, loaded = m.entries.LoadOrStore(ns, entry)
+			if !loaded {
+				m.startNamespace(ctx, nsCtx, ns, entry)
 				return nil
 			}
+			cancel()
+		}
+		// Hits and concurrent winners share the lock with final teardown.
+		e, ok := raw.(*nsEntry)
+		if !ok {
+			if !hit {
+				return fmt.Errorf("NsInformerManager: raced entry %s has unexpected type %T", ns, raw)
+			}
+			return fmt.Errorf("NsInformerManager: entry %s has unexpected type %T", ns, raw)
+		}
+		added, active, count := e.addRegistration(midKey)
+		if !active {
 			m.entries.CompareAndDelete(ns, e)
 			continue
 		}
-
-		// Slow path: create a fresh entry and claim its first registration before
-		// publishing it to the map.
-		nsCtx, nsCancel := context.WithCancel(m.rootCtx)
-		factory := informers.NewSharedInformerFactoryWithOptions(
-			m.clientset,
-			0, // resyncPeriod=0: pure watch, no periodic resync
-			informers.WithNamespace(ns),
-			informers.WithTweakListOptions(nil),
-		)
-		entry := &nsEntry{
-			cancel:   nsCancel,
-			factory:  factory,
-			refCount: 1,
-			midKeys:  map[string]routeSources{midKey: {}},
+		if added {
+			msg := "NsInformerManager: registered"
+			if !hit {
+				msg += " (raced)"
+			}
+			log.FromContext(ctx).Info(msg, "ns", ns, "midKey", midKey, "refCount", count)
 		}
-
-		actual, loaded := m.entries.LoadOrStore(ns, entry)
-		if loaded {
-			nsCancel() // discard our factory
-			e, ok := actual.(*nsEntry)
-			if !ok {
-				return fmt.Errorf("NsInformerManager: raced entry %s has unexpected type %T", ns, actual)
-			}
-			added, active, refCount := e.addRegistration(midKey)
-			if active {
-				if added {
-					log.FromContext(ctx).Info("NsInformerManager: registered (raced)", "ns", ns, "midKey", midKey, "refCount", refCount)
-				}
-				return nil
-			}
-			m.entries.CompareAndDelete(ns, e)
-			continue
-		}
-
-		// Register event handlers for all 7 resource types.
-		m.registerHandlers(ns, entry)
-
-		// Start the factory and all registered informers.
-		factory.Start(nsCtx.Done())
-
-		log.FromContext(ctx).Info("NsInformerManager: started informers, waiting for cache sync...", "ns", ns)
-
-		// The cache belongs to the namespace, even if the first MID leaves.
-		go func() {
-			for _, synced := range factory.WaitForCacheSync(nsCtx.Done()) {
-				if !synced {
-					return
-				}
-			}
-			if nsCtx.Err() == nil {
-				entry.synced.Store(true)
-				m.notifyNamespace(ns)
-			}
-		}()
 		return nil
 	}
+}
+
+func (m *NsInformerManager) startNamespace(ctx, nsCtx context.Context, ns string, entry *nsEntry) {
+	m.registerHandlers(ns, entry)
+	entry.factory.Start(nsCtx.Done())
+	log.FromContext(ctx).Info("NsInformerManager: started informers, waiting for cache sync...", "ns", ns)
+	// The cache belongs to the namespace even if the first MID leaves.
+	go func() {
+		for _, synced := range entry.factory.WaitForCacheSync(nsCtx.Done()) {
+			if !synced {
+				return
+			}
+		}
+		if nsCtx.Err() == nil {
+			entry.synced.Store(true)
+			m.notifyNamespace(ns)
+		}
+	}()
+}
+
+func (m *NsInformerManager) entry(ns string) *nsEntry {
+	raw, _ := m.entries.Load(ns)
+	entry, _ := raw.(*nsEntry)
+	return entry
 }
 
 // Unregister decrements the reference count for midKey in ns. When the count
 // reaches zero all informers for ns are stopped and the entry is removed.
 func (m *NsInformerManager) Unregister(ns, midKey string) {
-	raw, ok := m.entries.Load(ns)
-	if !ok {
-		return
-	}
-	e, ok := raw.(*nsEntry)
-	if !ok {
+	e := m.entry(ns)
+	if e == nil {
 		return
 	}
 
@@ -391,15 +366,8 @@ func (m *NsInformerManager) Unregister(ns, midKey string) {
 // GetCache returns the NsResourceCache for ns. Returns nil if ns is not registered
 // or its cache has not yet synced.
 func (m *NsInformerManager) GetCache(ns string) NsResourceCache {
-	raw, ok := m.entries.Load(ns)
-	if !ok {
-		return nil
-	}
-	e, ok := raw.(*nsEntry)
-	if !ok {
-		return nil
-	}
-	if e.isStopped() || !e.synced.Load() {
+	e := m.entry(ns)
+	if e == nil || e.isStopped() || !e.synced.Load() {
 		return nil
 	}
 	return &nsCache{factory: e.factory, ns: ns}
@@ -472,100 +440,44 @@ type nsCache struct {
 	ns      string
 }
 
-// ListStatefulSets returns all StatefulSets in ns from the local cache.
+// Keep the lister order and return a non-nil empty slice on a successful empty list.
+func listCached[T any](ns, method string, list func(labels.Selector) ([]*T, error)) []T {
+	items, err := list(labels.Everything())
+	if err != nil {
+		ctrl.Log.WithName("synchronizer").Info("nsCache."+method+" error", "warning", true, "ns", ns, "error", err)
+		return nil
+	}
+	result := make([]T, len(items))
+	for i, item := range items {
+		result[i] = *item
+	}
+	return result
+}
+
 func (c *nsCache) ListStatefulSets(ns string) []appsv1.StatefulSet {
-	items, err := c.factory.Apps().V1().StatefulSets().Lister().StatefulSets(ns).List(labels.Everything())
-	if err != nil {
-		ctrl.Log.WithName("synchronizer").Info("nsCache.ListStatefulSets error", "warning", true, "ns", ns, "error", err)
-		return nil
-	}
-	result := make([]appsv1.StatefulSet, 0, len(items))
-	for _, p := range items {
-		result = append(result, *p)
-	}
-	return result
+	return listCached(ns, "ListStatefulSets", c.factory.Apps().V1().StatefulSets().Lister().StatefulSets(ns).List)
 }
 
-// ListDeployments returns all Deployments in ns from the local cache.
 func (c *nsCache) ListDeployments(ns string) []appsv1.Deployment {
-	items, err := c.factory.Apps().V1().Deployments().Lister().Deployments(ns).List(labels.Everything())
-	if err != nil {
-		ctrl.Log.WithName("synchronizer").Info("nsCache.ListDeployments error", "warning", true, "ns", ns, "error", err)
-		return nil
-	}
-	result := make([]appsv1.Deployment, 0, len(items))
-	for _, p := range items {
-		result = append(result, *p)
-	}
-	return result
+	return listCached(ns, "ListDeployments", c.factory.Apps().V1().Deployments().Lister().Deployments(ns).List)
 }
 
-// ListDaemonSets returns all DaemonSets in ns from the local cache.
 func (c *nsCache) ListDaemonSets(ns string) []appsv1.DaemonSet {
-	items, err := c.factory.Apps().V1().DaemonSets().Lister().DaemonSets(ns).List(labels.Everything())
-	if err != nil {
-		ctrl.Log.WithName("synchronizer").Info("nsCache.ListDaemonSets error", "warning", true, "ns", ns, "error", err)
-		return nil
-	}
-	result := make([]appsv1.DaemonSet, 0, len(items))
-	for _, p := range items {
-		result = append(result, *p)
-	}
-	return result
+	return listCached(ns, "ListDaemonSets", c.factory.Apps().V1().DaemonSets().Lister().DaemonSets(ns).List)
 }
 
-// ListReplicaSets returns all ReplicaSets in ns from the local cache.
 func (c *nsCache) ListReplicaSets(ns string) []appsv1.ReplicaSet {
-	items, err := c.factory.Apps().V1().ReplicaSets().Lister().ReplicaSets(ns).List(labels.Everything())
-	if err != nil {
-		ctrl.Log.WithName("synchronizer").Info("nsCache.ListReplicaSets error", "warning", true, "ns", ns, "error", err)
-		return nil
-	}
-	result := make([]appsv1.ReplicaSet, 0, len(items))
-	for _, p := range items {
-		result = append(result, *p)
-	}
-	return result
+	return listCached(ns, "ListReplicaSets", c.factory.Apps().V1().ReplicaSets().Lister().ReplicaSets(ns).List)
 }
 
-// ListPods returns all Pods in ns from the local cache.
 func (c *nsCache) ListPods(ns string) []corev1.Pod {
-	items, err := c.factory.Core().V1().Pods().Lister().Pods(ns).List(labels.Everything())
-	if err != nil {
-		ctrl.Log.WithName("synchronizer").Info("nsCache.ListPods error", "warning", true, "ns", ns, "error", err)
-		return nil
-	}
-	result := make([]corev1.Pod, 0, len(items))
-	for _, p := range items {
-		result = append(result, *p)
-	}
-	return result
+	return listCached(ns, "ListPods", c.factory.Core().V1().Pods().Lister().Pods(ns).List)
 }
 
-// ListServices returns all Services in ns from the local cache.
 func (c *nsCache) ListServices(ns string) []corev1.Service {
-	items, err := c.factory.Core().V1().Services().Lister().Services(ns).List(labels.Everything())
-	if err != nil {
-		ctrl.Log.WithName("synchronizer").Info("nsCache.ListServices error", "warning", true, "ns", ns, "error", err)
-		return nil
-	}
-	result := make([]corev1.Service, 0, len(items))
-	for _, p := range items {
-		result = append(result, *p)
-	}
-	return result
+	return listCached(ns, "ListServices", c.factory.Core().V1().Services().Lister().Services(ns).List)
 }
 
-// ListPVCs returns all PersistentVolumeClaims in ns from the local cache.
 func (c *nsCache) ListPVCs(ns string) []corev1.PersistentVolumeClaim {
-	items, err := c.factory.Core().V1().PersistentVolumeClaims().Lister().PersistentVolumeClaims(ns).List(labels.Everything())
-	if err != nil {
-		ctrl.Log.WithName("synchronizer").Info("nsCache.ListPVCs error", "warning", true, "ns", ns, "error", err)
-		return nil
-	}
-	result := make([]corev1.PersistentVolumeClaim, 0, len(items))
-	for _, p := range items {
-		result = append(result, *p)
-	}
-	return result
+	return listCached(ns, "ListPVCs", c.factory.Core().V1().PersistentVolumeClaims().Lister().PersistentVolumeClaims(ns).List)
 }

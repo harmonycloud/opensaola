@@ -1,5 +1,5 @@
 repository=harmonycloud/saola-cli
-version=v1.1.0
-commit=9bfad7365a95b7b369aad1fd98bd093c95fe7ecd
+version=v1.2.0
+commit=0a7a89848825a4b73c645ea613e3a88aef692b19
 channel=stable
-source_date_epoch=1792839566
+source_date_epoch=1797290996

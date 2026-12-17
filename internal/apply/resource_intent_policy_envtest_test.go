@@ -232,6 +232,55 @@ func TestDeclaredIntentWriterAPI(t *testing.T) {
 			t.Fatalf("setting did not converge: value=%q err=%v", actual, err)
 		}
 	}
+	t.Run("first_post_metadata", func(t *testing.T) {
+		f := newDeletionAPIFixture(t, ctx, cli, resolver, gvk, ns.Name)
+		f.desired.SetAnnotations(map[string]string{"existing": ""})
+		f.set(f.desired, false, "spec", "enabled")
+		f.writer.Client = &intentPolicyFaultClient{Client: cli, afterTargetCreate: func(ctx context.Context, created *unstructured.Unstructured) error {
+			// A downstream controller serializes false as absent before the
+			// history pointer can be installed on the newly created object.
+			x := created.DeepCopy()
+			unstructured.RemoveNestedField(x.Object, "spec", "enabled")
+			f.set(x, "keep", "spec", "external")
+			return cli.Update(ctx, x)
+		}}
+		if err := f.apply(); err == nil || !strings.Contains(err.Error(), ".spec.enabled") {
+			t.Fatalf("expected lost field, got %v", err)
+		}
+		before := f.get()
+		f.writer = &ManagedResourceWriter{Client: cli, Reader: cli, IntentSchemas: resolver}
+		f.desired.SetLabels(map[string]string{"extra": "new"})
+		f.desired.SetAnnotations(map[string]string{"existing": "", "ticket": "next"})
+		want := f.desired.DeepCopy()
+		for _, change := range []func(){
+			func() { f.set(f.desired, "different", "spec", "setting") },
+			func() { f.desired.SetAnnotations(map[string]string{"ticket": "next"}) },
+			func() { f.desired.SetAnnotations(map[string]string{"existing": "changed"}) },
+		} {
+			change()
+			if err := f.apply(); err == nil || !strings.Contains(err.Error(), "only partially verified") {
+				t.Fatalf("unsafe retry: %v", err)
+			}
+			if f.get().GetResourceVersion() != before.GetResourceVersion() {
+				t.Fatal("blocked retry wrote target")
+			}
+			f.desired = want.DeepCopy()
+		}
+		f.publish()
+		got := f.get()
+		spec := got.Object["spec"].(map[string]any)
+		if got.GetUID() != before.GetUID() || spec["enabled"] != false || spec["external"] != "keep" || got.GetLabels()["extra"] != "new" || got.GetAnnotations()["ticket"] != "next" {
+			t.Fatal("retry lost the original target, declaration or external data")
+		}
+		h, err := f.writer.loadResourceHistory(ctx, f.owner, got, "", false)
+		if err != nil || h.pending != nil || h.confirmed == nil {
+			t.Fatalf("history not confirmed: %v", err)
+		}
+		f.publish()
+		if f.get().GetResourceVersion() != got.GetResourceVersion() {
+			t.Fatal("confirmed retry was not idempotent")
+		}
+	})
 	for _, keepReceipt := range []bool{true, false} {
 		name := "first_post_timeout_verified"
 		if !keepReceipt {

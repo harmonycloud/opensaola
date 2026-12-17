@@ -167,7 +167,7 @@ kubectl get mid my-redis -w
 
 ### 怎么看实例升级结果
 
-OpenSaola v1.7.0 在 Middleware（MID）和 MiddlewareOperator（MO）的 `status.conditions` 中保留一条 `Updating`。按类型查找，核对 `message` 中的目标包版本。以下示例查看 MID，查看 MO 时将 `mid my-redis` 换成 `mo my-redis-op`。
+OpenSaola v1.8.0 在 Middleware（MID）和 MiddlewareOperator（MO）的 `status.conditions` 中保留一条 `Updating`。按类型查找，核对 `message` 中的目标包版本。以下示例查看 MID，查看 MO 时将 `mid my-redis` 换成 `mo my-redis-op`。
 
 ```bash
 kubectl get mid my-redis -n my-ns -o jsonpath='{range .status.conditions[?(@.type=="Updating")]}{.status}{"  "}{.reason}{"  "}{.message}{"\n"}{end}'

@@ -4,6 +4,8 @@
 
 This guide covers upgrading the OpenSaola operator and middleware packages. For detailed architecture information, see the [Technical Documentation](opensaola-technical_en.md).
 
+> **Upgrading from v1.7.0 to v1.8.0** — Legacy packages remain supported. Upgrade OpenSaola to v1.8.0 and external Saola CLI tools to v1.3.0 or later before adopting nested YAML forms. The image includes Saola CLI v1.3.0. Before switching packages, check the business values against the target baseline, including hidden repository fields and array items. The controller does not fill missing values from form defaults. Use the reported field path to correct invalid inputs. Restore compatible packages and instance values before rolling back to v1.7.0. See the [packaging guide](opensaola-packaging_en.md).
+
 > **Checking the last instance upgrade?** Jump to [Upgrade results](#upgrade-results). OpenSaola retains `Updating` results starting with v1.7.0. That section also covers earlier releases.
 
 ## Table of Contents

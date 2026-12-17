@@ -141,7 +141,7 @@ make benchstat BENCH_OLD=/tmp/old.txt BENCH_NEW=/tmp/new.txt
 
 ## 使用 saola-cli 进行 E2E 验证
 
-使用 [Saola CLI v1.2.0](https://github.com/harmonycloud/saola-cli/tree/v1.2.0) 源码中的 `make test-e2e`。它会在当前集群安装包并创建实例，使用可丢弃的独立集群。
+使用 [Saola CLI v1.3.0](https://github.com/harmonycloud/saola-cli/tree/v1.3.0) 源码中的 `make test-e2e`。它会在当前集群安装包并创建实例，使用可丢弃的独立集群。
 
 ### 前置条件
 - 部署本次测试的 OpenSaola，并准备 Bash、kubectl、jq、Go、Make 和 ClickHouse 包目录。

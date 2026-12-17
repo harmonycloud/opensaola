@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-17
+
+### Added
+- Declare nested forms in `MiddlewareBaseline.spec.necessary` with JSON Schema and UI metadata. Validate business values before publication and check retained values against the target baseline before switching packages. Legacy definitions keep their existing validation.
+- The controller image includes [Saola CLI v1.3.0](https://github.com/harmonycloud/saola-cli/releases/tag/v1.3.0) for nested forms, offline package validation, builds and image discovery. Update external CLIs used with new packages.
+
+### Fixed
+- Recover interrupted initial publication when the declaration only adds labels or annotations. Continue to reject changes to the declared business fields during recovery.
+- A `KubectlEdit` step can retry once after a status-only update. Recompute the patch and check UID and resourceVersion on both attempts without replaying earlier steps.
+
 ## [1.7.0] - 2026-12-15
 
 ### Changed

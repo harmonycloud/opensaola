@@ -167,7 +167,7 @@ kubectl get mid my-redis -w
 
 ### Check an instance upgrade
 
-OpenSaola v1.7.0 retains one `Updating` condition in `status.conditions` for each Middleware (MID) and MiddlewareOperator (MO). Select it by type and match the target package version in `message`. To check an MO, replace `mid my-redis` with `mo my-redis-op`.
+OpenSaola v1.8.0 retains one `Updating` condition in `status.conditions` for each Middleware (MID) and MiddlewareOperator (MO). Select it by type and match the target package version in `message`. To check an MO, replace `mid my-redis` with `mo my-redis-op`.
 
 ```bash
 kubectl get mid my-redis -n my-ns -o jsonpath='{range .status.conditions[?(@.type=="Updating")]}{.status}{"  "}{.reason}{"  "}{.message}{"\n"}{end}'

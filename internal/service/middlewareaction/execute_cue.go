@@ -190,18 +190,12 @@ func execCueCommand(ctx *context.Context, step v1.Step, resource cue.Value, kind
 	return msg, nil
 }
 
-// editActionResource applies a one-off CUE overlay to exactly the object read.
+// Retry only the edit, never the action or its preceding steps.
 func editActionResource(ctx context.Context, cli client.Client, target *unstructured.Unstructured, labels, annotations map[string]string, output map[string]any) error {
 	live, getErr := k8s.GetCustomResource(ctx, cli, target.GetName(), target.GetNamespace(), target.GroupVersionKind())
 	if getErr != nil && !apiErrors.IsNotFound(getErr) {
 		return getErr
 	}
-	create := apiErrors.IsNotFound(getErr)
-	source := target
-	if !create {
-		source = live
-	}
-	after := source.DeepCopy()
 	mergeMetadata := func(current, additions map[string]string) map[string]string {
 		if current == nil {
 			return additions
@@ -209,25 +203,22 @@ func editActionResource(ctx context.Context, cli client.Client, target *unstruct
 		maps.Copy(current, additions)
 		return current
 	}
-	if len(labels) > 0 {
-		after.SetLabels(mergeMetadata(after.GetLabels(), labels))
-	}
-	if len(annotations) > 0 {
-		after.SetAnnotations(mergeMetadata(after.GetAnnotations(), annotations))
-	}
-	if create {
-		after.Object = tools.MergeMap(after.Object, output)
-	} else {
-		var err error
-		after, err = mergeActionOutput(ctx, apply.NewManagedResourceWriter(cli).IntentSchemas, after, output)
-		if err != nil {
-			return err
+	withMetadata := func(obj *unstructured.Unstructured) *unstructured.Unstructured {
+		after := obj.DeepCopy()
+		if len(labels) > 0 {
+			after.SetLabels(mergeMetadata(after.GetLabels(), labels))
 		}
+		if len(annotations) > 0 {
+			after.SetAnnotations(mergeMetadata(after.GetAnnotations(), annotations))
+		}
+		return after
 	}
-	if after.GroupVersionKind() != target.GroupVersionKind() || client.ObjectKeyFromObject(after) != client.ObjectKeyFromObject(target) {
-		return fmt.Errorf("action output changed the target identity")
-	}
-	if create {
+	if getErr != nil {
+		after := withMetadata(target)
+		after.Object = tools.MergeMap(after.Object, output)
+		if after.GroupVersionKind() != target.GroupVersionKind() || client.ObjectKeyFromObject(after) != client.ObjectKeyFromObject(target) {
+			return fmt.Errorf("action output changed the target identity")
+		}
 		if err := apply.ValidateActionMetadata(nil, after); err != nil {
 			return err
 		}
@@ -242,7 +233,43 @@ func editActionResource(ctx context.Context, cli client.Client, target *unstruct
 		}
 		return getErr
 	}
-	return apply.PatchActionResource(ctx, cli, live, after)
+	patch := func(current *unstructured.Unstructured) error {
+		after, err := mergeActionOutput(ctx, apply.NewManagedResourceWriter(cli).IntentSchemas, withMetadata(current), output)
+		if err != nil {
+			return err
+		}
+		return apply.PatchActionResource(ctx, cli, current, after)
+	}
+	err := patch(live)
+	// JSON Patch resourceVersion tests can fail with 422 instead of 409.
+	if _, editsStatus := output["status"]; editsStatus || (!apiErrors.IsConflict(err) && !apiErrors.IsInvalid(err)) {
+		return err
+	}
+	fresh := &unstructured.Unstructured{}
+	fresh.SetGroupVersionKind(live.GroupVersionKind())
+	if readErr := apply.ManagedResourceReader(cli).Get(ctx, client.ObjectKeyFromObject(live), fresh); readErr != nil {
+		return readErr
+	}
+	if !onlyActionStatusChanged(live, fresh) {
+		return err
+	}
+	return patch(fresh)
+}
+
+func onlyActionStatusChanged(live, fresh *unstructured.Unstructured) bool {
+	if fresh.GetDeletionTimestamp() != nil || fresh.GetResourceVersion() == live.GetResourceVersion() ||
+		reflect.DeepEqual(live.Object["status"], fresh.Object["status"]) {
+		return false
+	}
+	// Keep identity, generation, ownership and all business fields in the comparison.
+	withoutStatus := func(obj *unstructured.Unstructured) map[string]any {
+		copy := obj.DeepCopy()
+		copy.SetResourceVersion("")
+		copy.SetManagedFields(nil)
+		delete(copy.Object, "status")
+		return copy.Object
+	}
+	return reflect.DeepEqual(withoutStatus(live), withoutStatus(fresh))
 }
 
 // Resource fields include spec, data, stringData and custom root fields.

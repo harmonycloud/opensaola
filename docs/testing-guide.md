@@ -141,7 +141,7 @@ make benchstat BENCH_OLD=/tmp/old.txt BENCH_NEW=/tmp/new.txt
 
 ## Using saola-cli for E2E Validation
 
-Use `make test-e2e` from [Saola CLI v1.2.0](https://github.com/harmonycloud/saola-cli/tree/v1.2.0). It installs a package and creates instances on the current cluster. Use a disposable cluster.
+Use `make test-e2e` from [Saola CLI v1.3.0](https://github.com/harmonycloud/saola-cli/tree/v1.3.0). It installs a package and creates instances on the current cluster. Use a disposable cluster.
 
 ### Prerequisites
 - Deploy the OpenSaola build under test. Prepare Bash, kubectl, jq, Go, Make and a ClickHouse package directory.

@@ -19,10 +19,12 @@ package middlewareaction
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"testing"
 
 	"github.com/harmonycloud/opensaola/internal/apply"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -163,5 +165,63 @@ func TestActionProtectsHistorySecretAndAllowsBusinessSecret(t *testing.T) {
 				t.Fatal("action stripped history labels")
 			}
 		}
+	}
+}
+
+func TestActionEditRetry(t *testing.T) {
+	conflict := apierrors.NewConflict(schema.GroupResource{Resource: "fixtures"}, "one", errors.New("stale"))
+	for _, tc := range []struct {
+		name         string
+		change       func(*unstructured.Unstructured)
+		writesStatus bool
+		want         int
+	}{
+		{name: "second conflict stops", want: 2},
+		{name: "status edit", writesStatus: true, want: 1},
+		{name: "replaced", change: func(x *unstructured.Unstructured) { x.SetUID("other") }, want: 1},
+		{name: "business change", change: func(x *unstructured.Unstructured) { x.Object["spec"] = map[string]any{"count": int64(3)} }, want: 1},
+		{name: "metadata change", change: func(x *unstructured.Unstructured) { x.SetAnnotations(map[string]string{"ticket": "changed"}) }, want: 1},
+		{name: "no status change", change: func(x *unstructured.Unstructured) { delete(x.Object, "status") }, want: 1},
+		{name: "no new version", change: func(x *unstructured.Unstructured) { x.SetResourceVersion("1") }, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "example.org/v1", "kind": "Fixture", "metadata": map[string]any{"name": "one"}}}
+			reads, writes := 0, 0
+			cli := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, o client.Object, _ ...client.GetOption) error {
+					reads++
+					x, ok := o.(*unstructured.Unstructured)
+					if !ok {
+						t.Fatalf("unexpected edit target %T", o)
+					}
+					*x = *target.DeepCopy()
+					x.SetUID("same")
+					x.SetResourceVersion("1")
+					if reads > 1 {
+						x.SetResourceVersion("2")
+						x.Object["status"] = map[string]any{"ready": true}
+						if tc.change != nil {
+							tc.change(x)
+						}
+					}
+					return nil
+				},
+				Patch: func(_ context.Context, _ client.WithWatch, o client.Object, _ client.Patch, _ ...client.PatchOption) error {
+					writes++
+					if writes == 2 && o.GetResourceVersion() != "2" {
+						t.Fatal("stale retry")
+					}
+					return conflict
+				},
+			}).Build()
+			out := map[string]any{}
+			if tc.writesStatus {
+				out["status"] = map[string]any{"ready": false}
+			}
+			err := editActionResource(t.Context(), cli, target, map[string]string{"edited": "yes"}, nil, out)
+			if !apierrors.IsConflict(err) || writes != tc.want {
+				t.Fatalf("got %d submissions and %v, want %d and conflict", writes, err, tc.want)
+			}
+		})
 	}
 }

@@ -181,8 +181,13 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			log.FromContext(ctx).Info("middleware package not ready, requeuing", "namespace", mid.Namespace, "name", mid.Name, "requeueAfter", 5*time.Second)
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 		}
-		if errors.Is(err, consts.ErrPackageInstallFailed) {
-			log.FromContext(ctx).Info("middleware package install failed, aborting", "warning", true, "namespace", mid.Namespace, "name", mid.Name, "err", err)
+		if middleware.IsUpgradeRejected(err) {
+			log.FromContext(ctx).Info("middleware upgrade rejected", "namespace", mid.Namespace, "name", mid.Name, "err", err)
+			// A spec edit submitted with the request still needs publication
+			// against the source baseline. Do not mark it observed here.
+			if mid.Generation > observedGeneration {
+				return ctrl.Result{Requeue: true}, nil
+			}
 			return ctrl.Result{}, nil
 		}
 		r.Recorder.Event(mid, "Warning", "UpgradeFailed", err.Error())

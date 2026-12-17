@@ -39,7 +39,6 @@ import (
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -129,6 +128,13 @@ func missingNecessaryFieldPath(required, actual map[string]any, prefix string) (
 	return "", "", "", false
 }
 
+var errInvalidUpgradeNecessary = errors.New("target baseline rejected necessary")
+
+// IsUpgradeRejected distinguishes a terminal request from a retryable read or publication failure.
+func IsUpgradeRejected(err error) bool {
+	return errors.Is(err, consts.ErrPackageInstallFailed) || errors.Is(err, errInvalidUpgradeNecessary)
+}
+
 func ReplacePackage(ctx context.Context, cli client.Client, m *v1.Middleware) (retErr error) {
 	if _, ok := m.Annotations[v1.LabelUpdate]; !ok {
 		return nil
@@ -162,7 +168,7 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.Middleware) (r
 			return
 		}
 		// Consume a rejected request only after its failure is durable.
-		if errors.Is(retErr, consts.ErrPackageInstallFailed) {
+		if IsUpgradeRejected(retErr) {
 			if err := patchUpgradeOwner(ctx, cli, m, func(live *v1.Middleware) {
 				delete(live.Annotations, v1.LabelUpdate)
 				delete(live.Annotations, v1.LabelBaseline)
@@ -211,6 +217,21 @@ func ReplacePackage(ctx context.Context, cli client.Client, m *v1.Middleware) (r
 	if pkgErr != nil || pkg == nil || !pkg.Enabled {
 		return consts.ErrPackageNotReady
 	}
+	// After checking package membership, resolve the same definition as the
+	// renderer. A live baseline can override the packaged form.
+	selected, err := middlewarebaseline.Get(ctx, cli, baseline.Name, packageName)
+	if err != nil {
+		return err
+	}
+	fields, err := necessaryFields(selected.Spec.Necessary)
+	if err != nil {
+		return err
+	}
+	if isRJSFNecessary(fields) {
+		if err := validateRJSFNecessary(m, &selected, fields); err != nil {
+			return fmt.Errorf("%w %s/%s: %w", errInvalidUpgradeNecessary, packageName, baseline.Name, err)
+		}
+	}
 	target := status.UpgradeTarget{Package: packageName, Version: m.Annotations[v1.LabelUpdate], Baseline: baseline.Name}
 	if err := startUpgradePublication(ctx, cli, m, status.UpgradePublication{SourceVersion: m.Labels[v1.LabelPackageVersion], Target: target}); err != nil {
 		return err
@@ -253,18 +274,6 @@ func TemplateParseWithBaseline(ctx context.Context, cli client.Client, m *v1.Mid
 	return renderMiddlewareWithBaseline(ctx, cli, m)
 }
 
-func necessaryFields(raw runtime.RawExtension) (map[string]any, error) {
-	data, err := raw.MarshalJSON()
-	if err != nil {
-		return nil, fmt.Errorf("marshal necessary error: %w", err)
-	}
-	fields, err := tools.JsonToMap(data)
-	if err != nil {
-		return nil, fmt.Errorf("unmarshal necessary error: %w", err)
-	}
-	return fields, nil
-}
-
 // Publication and deletion inherit the same references and metadata.
 // Return the failing field for the more specific deletion diagnostic.
 func mergeBaselineReferences(base *v1.MiddlewareBaseline, m *v1.Middleware) (string, error) {
@@ -301,16 +310,8 @@ func renderMiddlewareWithBaseline(ctx context.Context, cli client.Client, m *v1.
 		return err
 	}
 
-	necessaryMap, err := necessaryFields(m.Spec.Necessary)
-	if err != nil {
+	if err := validateMiddlewareNecessary(m, &baseline); err != nil {
 		return err
-	}
-	necessaryBaselineMap, err := necessaryFields(baseline.Spec.Necessary)
-	if err != nil {
-		return err
-	}
-	if fieldPath, expected, actual, missing := missingNecessaryFieldPath(necessaryBaselineMap, necessaryMap, "spec.necessary"); missing {
-		return missingNecessaryDiagnostic(m, baseline, fieldPath, expected, actual)
 	}
 
 	templateValues, err := tools.GetTemplateValues(ctx, m)

@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
@@ -45,7 +46,7 @@ func TestOneOffActionPreservesFieldOwnersAndRejectsStaleEdit(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	cli, err := client.New(cfg, client.Options{})
+	cli, err := client.NewWithWatch(cfg, client.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,6 +109,41 @@ func TestOneOffActionPreservesFieldOwnersAndRejectsStaleEdit(t *testing.T) {
 	if !actionFound || !foreignFound {
 		t.Fatalf("lost ownership: action=%v external=%v", actionFound, foreignFound)
 	}
+	t.Run("status_race", func(t *testing.T) {
+		target := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": "race", "namespace": ns.Name},
+			"spec": map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "race"}}, "template": map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": "race"}}, "spec": map[string]any{"containers": []any{map[string]any{"name": "app", "image": "busybox"}}}}},
+		}}
+		if err := cli.Create(ctx, target); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		race := interceptor.NewClient(cli, interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+			calls++
+			if calls == 1 {
+				d := &appsv1.Deployment{}
+				if err := c.Get(ctx, client.ObjectKeyFromObject(target), d); err != nil {
+					t.Fatal(err)
+				}
+				d.Status.Replicas = 1
+				d.Status.ReadyReplicas = 1
+				if err := c.Status().Update(ctx, d); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return c.Patch(ctx, obj, p, opts...)
+		}})
+		if err := editActionResource(ctx, race, target, nil, nil, map[string]any{"spec": map[string]any{"replicas": int64(2)}}); err != nil {
+			t.Fatal(err)
+		}
+		got := &appsv1.Deployment{}
+		if err := cli.Get(ctx, client.ObjectKeyFromObject(target), got); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 2 || got.UID != target.GetUID() || *got.Spec.Replicas != 2 || got.Status.ReadyReplicas != 1 {
+			t.Fatal("edit did not preserve concurrent status")
+		}
+	})
 	t.Run("one volume mounted at two paths", func(t *testing.T) {
 		deploy := &unstructured.Unstructured{}
 		if err := json.Unmarshal([]byte(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"broker"},"spec":{"selector":{"matchLabels":{"app":"broker"}},"template":{"metadata":{"labels":{"app":"broker"}},"spec":{"volumes":[{"name":"logs","emptyDir":{}}],"containers":[{"name":"broker","image":"busybox","args":["existing"],"volumeMounts":[{"name":"logs","mountPath":"/logs"},{"name":"logs","mountPath":"/audit"}]}]}}}}`), &deploy.Object); err != nil {

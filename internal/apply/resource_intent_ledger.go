@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"reflect"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -319,7 +320,8 @@ func (w *ManagedResourceWriter) resolvePendingIntent(ctx context.Context, owner 
 	// No target receipt and the RV was fenced by our own recovery, or a
 	// competing write expired the original RV before any business write.
 	fenced := live.GetLabels()[LabelResourceIntentGCFence] == pending.Attempt.ID
-	sameDeclaration := reflect.DeepEqual(intentObject(desired).Object, pending.Desired.Object)
+	next := intentObject(desired)
+	sameDeclaration := reflect.DeepEqual(next.Object, pending.Desired.Object)
 	if base != nil && sameDeclaration && identityOK && pending.Attempt.AtomicReleaseOperation != "" &&
 		(operation == pending.Attempt.ID || operation == pending.Attempt.AtomicReleaseOperation) {
 		// Only the released atomic keys may use this receipt on retry. Keep the
@@ -329,11 +331,40 @@ func (w *ManagedResourceWriter) resolvePendingIntent(ctx context.Context, owner 
 		return &retryBase, nil
 	}
 	if !fenced && !sameDeclaration {
+		// The POST succeeded, but the first pointer patch lost its RV race.
+		// There is no confirmed history to withdraw. Replan from live without
+		// promoting the unverified candidate or replaying its old patch.
+		if base == nil && identityOK && pending.Configuration == "" && pending.versionSource == nil &&
+			len(checks) == 0 && pending.Attempt.AtomicReleaseOperation == "" &&
+			strings.HasPrefix(operation, "create-") && live.GetAnnotations()[AnnotationResourceIntent] == "" &&
+			onlyAddsIntentMetadata(pending.Desired, next) {
+			return nil, nil
+		}
 		if !previousProjectionSatisfied(converter, base, pending, live) {
 			return nil, managedWriteBlocked("pending field transaction only partially verified; restore the previous or pending declaration before retrying")
 		}
 	}
 	return base, nil
+}
+
+// Compare the entire declared surface except for newly added metadata keys.
+// In particular, dropping a key with an empty value is still a withdrawal.
+func onlyAddsIntentMetadata(previous, next *unstructured.Unstructured) bool {
+	contains := func(old, current map[string]string) bool {
+		for key, value := range old {
+			if got, ok := current[key]; !ok || got != value {
+				return false
+			}
+		}
+		return true
+	}
+	if !contains(previous.GetLabels(), next.GetLabels()) || !contains(previous.GetAnnotations(), next.GetAnnotations()) {
+		return false
+	}
+	extended := previous.DeepCopy()
+	extended.SetLabels(next.GetLabels())
+	extended.SetAnnotations(next.GetAnnotations())
+	return reflect.DeepEqual(extended.Object, next.Object)
 }
 
 // Accept a changed declaration after a failed mixed write only if even the

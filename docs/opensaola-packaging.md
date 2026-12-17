@@ -225,6 +225,43 @@ spec:
   configurations: []         # 引用的配置模板及注入值
 ```
 
+#### 用 RJSF 描述实例表单
+
+当 `MiddlewareBaseline.spec.necessary` 的根节点同时声明 `schema.type: object` 和对象类型的 `uiSchema` 时，控制器按 JSON Schema 校验实例。每层的业务字段写在 `schema`、`uiSchema` 旁边。控制器把它们组装到该层的 `properties`，保留数组的 `items` 和条件规则。已在 `schema.properties` 中声明的字段不能再写一次。
+
+```yaml
+# MiddlewareBaseline.spec
+necessary:
+  schema: {type: object, required: [version, resource]}
+  uiSchema:
+    ui:order: [version, resource, repository]
+  version:
+    schema: {type: string, enum: ["8.19.9", "9.2.3"], default: "8.19.9"}
+    uiSchema: {ui:widget: select}
+  resource:
+    schema: {type: object, required: [replicas]}
+    replicas:
+      schema: {type: integer, minimum: 3}
+  repository:
+    schema: {type: string}
+    uiSchema: {ui:widget: hidden}
+```
+
+将表单提交的业务值直接写入实例。模板仍通过 `.Necessary.version` 和 `.Necessary.resource.replicas` 取值。
+
+```yaml
+# Middleware.spec
+necessary:
+  version: "8.19.9"
+  resource: {replicas: 3}
+  repository: registry.example.com/middleware
+```
+
+- 控制器默认使用 JSON Schema Draft-07，仅解析文档内部引用。`uiSchema` 只用于渲染表单。
+- 基线中的 `required` 只供前端判断表单必填项。控制器逐层要求提交所有已声明的业务字段，包括数组元素中的字段。`schema` 和 `uiSchema` 无需提交。
+- 控制器不填充 `default`。上例必须提交 `version`，隐藏的 `repository` 也要由平台或调用方提供。字段值仍须满足类型、枚举、范围等约束。
+- 旧格式仍按字段树递归检查缺失项，继续忽略 `repository`。
+
 ### 3.3 Baseline 值的合并逻辑
 
 Baseline 中各字段的合并优先级详见 [8. 渲染覆盖优先级](#8-渲染覆盖优先级)。
@@ -320,7 +357,7 @@ Configuration 模板中常用的 Go 模板语法：
 用户输入 (Middleware.spec.necessary)
     |
     v
-MiddlewareBaseline.spec.necessary （定义字段和默认值）
+MiddlewareBaseline.spec.necessary （校验实例提交的值）
     |
     +---> .Necessary.* （用于 parameters 和 configurations[].values）
     |

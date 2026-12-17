@@ -225,6 +225,43 @@ spec:
   configurations: []         # Referenced configuration templates and injected values
 ```
 
+#### Defining an instance form with RJSF
+
+The controller uses JSON Schema when the root of `MiddlewareBaseline.spec.necessary` declares both `schema.type: object` and an object-valued `uiSchema`. Place business fields alongside `schema` and `uiSchema` at each level. The controller collects the fields into `properties` and preserves array `items` and conditional rules. Define each property once, either in the field tree or in `schema.properties`.
+
+```yaml
+# MiddlewareBaseline.spec
+necessary:
+  schema: {type: object, required: [version, resource]}
+  uiSchema:
+    ui:order: [version, resource, repository]
+  version:
+    schema: {type: string, enum: ["8.19.9", "9.2.3"], default: "8.19.9"}
+    uiSchema: {ui:widget: select}
+  resource:
+    schema: {type: object, required: [replicas]}
+    replicas:
+      schema: {type: integer, minimum: 3}
+  repository:
+    schema: {type: string}
+    uiSchema: {ui:widget: hidden}
+```
+
+Submit the form values directly in the instance. Templates still read `.Necessary.version` and `.Necessary.resource.replicas`.
+
+```yaml
+# Middleware.spec
+necessary:
+  version: "8.19.9"
+  resource: {replicas: 3}
+  repository: registry.example.com/middleware
+```
+
+- The controller defaults to JSON Schema Draft-07 and resolves references within the document only. The form renderer uses `uiSchema` for presentation.
+- Only the form renderer uses the baseline's `required` lists. The controller requires every declared business field at each level, including fields in array items. Omit the `schema` and `uiSchema` descriptors from instance values.
+- The controller does not apply `default`. In this example the caller must submit `version` and supply the hidden `repository` value. Type, enum, range and other constraints still apply.
+- Legacy baselines retain the recursive check for missing keys and the exemption for `repository`.
+
 ### 3.3 Baseline Value Merging Logic
 
 The merging priority of fields within a Baseline is detailed in [8. Rendering Override Priority](#8-rendering-override-priority).
@@ -320,7 +357,7 @@ Common Go template syntax used in Configuration templates:
 User Input (Middleware.spec.necessary)
     |
     v
-MiddlewareBaseline.spec.necessary (Defines fields and default values)
+MiddlewareBaseline.spec.necessary (Validates the submitted values)
     |
     +---> .Necessary.* (Used in parameters and configurations[].values)
     |

@@ -159,6 +159,116 @@ func TestMiddlewareRejectedUpgradeRemainsVisibleOnHealthySource(t *testing.T) {
 	checkUpdating(t, mid.Status.Conditions, mid.Generation, metav1.ConditionFalse, v1.CondReasonUpdatingFailed, "from 1 to 3", "expected 1 package")
 }
 
+func TestMiddlewareUpgradeValidatesTargetFormBeforeSwitch(t *testing.T) {
+	f := newRebuildFixture(t)
+	calls := requestSameBaselineUpgrade(t, f)
+	// Only the live target has the form. The package also contains a baseline
+	// named standard, and the source is a separate legacy baseline.
+	target := new(v1.MiddlewareBaseline)
+	if err := f.cli.Get(f.ctx, client.ObjectKey{Name: "standard"}, target); err != nil {
+		t.Fatal(err)
+	}
+	target.Spec.Necessary.Raw = []byte(`{
+		"schema":{"type":"object","required":["password"]},"uiSchema":{},
+		"password":{"schema":{"type":"string","pattern":"^[a-z]+$"}}
+	}`)
+	if err := f.cli.Update(f.ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	mid := f.current(t)
+	mid.Spec.Baseline = f.baseline.Name
+	mid.Annotations[v1.LabelBaseline] = target.Name
+	mid.Spec.Necessary.Raw = []byte(`{"password":"Secret@123"}`)
+	if err := f.cli.Update(f.ctx, mid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	mid = f.current(t)
+	failed := checkUpdating(t, mid.Status.Conditions, mid.Generation, metav1.ConditionFalse, v1.CondReasonUpdatingFailed,
+		"from 1 to 2", "spec.necessary.password", "pattern")
+	if strings.Contains(failed.Message, "Secret@123") || mid.Status.State != v1.StateAvailable ||
+		mid.Labels[v1.LabelPackageName] != f.mid.Labels[v1.LabelPackageName] || mid.Labels[v1.LabelPackageVersion] != "1" ||
+		mid.Spec.Baseline != f.baseline.Name || mid.Annotations[v1.LabelUpdate] != "" || mid.Annotations[v1.LabelBaseline] != "" ||
+		mid.Annotations[v1.AnnotationPendingUpgrade] != "" || mid.Annotations["user.example/keep"] != "yes" {
+		t.Fatal("rejected upgrade leaked input or changed the source selection")
+	}
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(calls); !os.IsNotExist(err) || f.patches != 0 || f.creates != 0 {
+		t.Fatal("failed preflight ran the target pre-action or wrote the primary")
+	}
+	mid = f.current(t)
+	mid.Spec.Necessary.Raw = []byte(`{"password":"corrected"}`)
+	mid.Annotations[v1.LabelUpdate], mid.Annotations[v1.LabelBaseline] = "2", target.Name
+	if err := f.cli.Update(f.ctx, mid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	assertUpgradedPrimary(t, f, calls)
+	mid = f.current(t)
+	checkUpdating(t, mid.Status.Conditions, mid.Generation, metav1.ConditionTrue, v1.CondReasonUpdatingSuccess, "from 1 to 2")
+}
+
+func TestRejectedFormUpgradeStillPublishesConcurrentSourceEdit(t *testing.T) {
+	f := newRebuildFixture(t)
+	// The live baseline belongs to the source. Only the target archive
+	// declares a form, under the same name.
+	secret := testPackageSecret(t, "upgrade-target-form", map[string]string{
+		"metadata.yaml": "name: Redis\nversion: '2'\n",
+		"baselines/rebuild.yaml": `apiVersion: middleware.cn/v1
+kind: MiddlewareBaseline
+metadata: {name: rebuild}
+spec:
+  necessary:
+    schema: {type: object, required: []}
+    uiSchema: {}
+    version:
+      schema: {type: string}
+`,
+	})
+	secret.Labels = map[string]string{v1.LabelEnabled: "true"}
+	pkg := &v1.MiddlewarePackage{ObjectMeta: metav1.ObjectMeta{Name: secret.Name, Labels: map[string]string{
+		v1.LabelProject: consts.ProjectOpenSaola, v1.LabelComponent: "Redis", v1.LabelPackageVersion: "2"}}}
+	for _, object := range []client.Object{secret, pkg} {
+		if err := f.cli.Create(f.ctx, object); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mid := f.current(t)
+	mid.Labels[v1.LabelComponent], mid.Labels[v1.LabelPackageVersion] = "Redis", "1"
+	mid.Annotations = map[string]string{v1.LabelUpdate: "2"}
+	mid.Generation++
+	mid.Spec.Parameters.Raw = []byte(`{"replicas":2}`)
+	if err := f.cli.Update(f.ctx, mid); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := f.reconcile(t); err != nil || !result.Requeue {
+		t.Fatalf("expected source publication to be rescheduled: %+v, %v", result, err)
+	}
+	mid = f.current(t)
+	if mid.Status.ObservedGeneration == mid.Generation || mid.Labels[v1.LabelPackageVersion] != "1" || f.patches != 0 {
+		t.Fatal("rejected upgrade consumed the source edit")
+	}
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	mid = f.current(t)
+	checkUpdating(t, mid.Status.Conditions, mid.Generation, metav1.ConditionFalse, v1.CondReasonUpdatingFailed, "spec.necessary.version")
+	obj := f.primary.DeepCopy()
+	if err := f.cli.Get(f.ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+		t.Fatal(err)
+	}
+	replicas, _, err := unstructured.NestedInt64(obj.Object, "spec", "replicas")
+	if err != nil || replicas != 2 || mid.Status.ObservedGeneration != mid.Generation || mid.Status.State != v1.StateAvailable {
+		t.Fatalf("source edit was not published: replicas=%d, status=%+v, err=%v", replicas, mid.Status, err)
+	}
+}
+
 func TestSameBaselineUpgradeResumesPrimaryAfterRestart(t *testing.T) {
 	f := newRebuildFixture(t)
 	calls := requestSameBaselineUpgrade(t, f)

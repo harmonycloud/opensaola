@@ -67,7 +67,12 @@ func hydrateDeleteContext(ctx context.Context, cli client.Client, m *v1.Middlewa
 	current.GvkName = cmp.Or(operator.GvkName, baseline.Spec.OperatorBaseline.GvkName)
 	inheritNecessary := len(m.Spec.Necessary.Raw) == 0 && len(baseline.Spec.Necessary.Raw) > 0
 	if inheritNecessary {
-		m.Spec.Necessary = *baseline.Spec.Necessary.DeepCopy()
+		// Deletion may need legacy values, but a form definition is never instance data.
+		fields, decodeErr := necessaryFields(baseline.Spec.Necessary)
+		inheritNecessary = decodeErr == nil && !isRJSFNecessary(fields)
+		if inheritNecessary {
+			m.Spec.Necessary = *baseline.Spec.Necessary.DeepCopy()
+		}
 	}
 
 	logger.Info("finished hydrating Middleware delete context",

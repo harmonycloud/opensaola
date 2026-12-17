@@ -326,7 +326,7 @@ MiddlewareAction (Namespaced) -- 引用 --> MiddlewareActionBaseline
 |--------|------|------|--------|------|----------|
 | operatorBaseline | OperatorBaseline | 否 | 零值 | 关联的 Operator 基线 | 如果为空则取 MiddlewareBaseline 中的值 |
 | baseline | string | 否 | `""` | 关联的 MiddlewareBaseline 名称 | 必须在包中存在 |
-| necessary | runtime.RawExtension | 否 | nil | 必填参数（如 image 等） | JSON 格式；与 Baseline 中的 necessary 对比，缺少则报错（repository 除外） |
+| necessary | runtime.RawExtension | 否 | nil | 实例提交的业务参数 | 按目标基线的 JSON Schema 或旧格式必填键规则校验 |
 | preActions | []PreAction | 否 | nil | 前置操作列表 | 与 Baseline 的 preActions 合并，fixed=true 的不合并 |
 | parameters | runtime.RawExtension | 否 | nil | 自定义参数 | kubebuilder:pruning:PreserveUnknownFields；与 Baseline 深度合并 |
 | reconcileOverrides | *ReconcileOverrides | 否 | nil | 控制器托管的主 CR `spec` 实际状态差异补丁 | 仅由 `resume-policy=merge` 生成；用户通常不应直接编辑 |
@@ -463,7 +463,7 @@ Configuration 管理的资源。
 | 字段名 | 类型 | 必填 | 默认值 | 说明 | 边界条件 |
 |--------|------|------|--------|------|----------|
 | operatorBaseline | OperatorBaseline | 否 | 零值 | 关联的 Operator 基线 | - |
-| necessary | runtime.RawExtension | 否 | nil | 必填参数定义 | 定义 Middleware 需要提供的必填参数 |
+| necessary | runtime.RawExtension | 否 | nil | 实例参数定义 | 支持逐层 RJSF 表单和旧格式字段树 |
 | preActions | []PreAction | 否 | nil | 前置操作定义 | - |
 | parameters | runtime.RawExtension | 否 | nil | 默认参数模板 | kubebuilder:pruning:PreserveUnknownFields |
 | configurations | []Configuration | 否 | nil | 默认配置列表 | - |
@@ -911,6 +911,7 @@ MID 读取主 CR 的实际 `spec`，将其与暂停前 overrides 保存在同命
 
 4. **ReplacePackage 升级检查**：调用 `middleware.ReplacePackage`
    - 检查 `middleware.cn/update` 注解是否存在
+   - 对 RJSF 目标基线，先用当前实例参数校验。若校验失败，写入 `Updating=False` 后清理此次升级请求，保留原包和基线。修正后重新提交升级。
 
 5. **Generation 判断**：
    - `observedGeneration == 0`：调用 `HandleResource(Publish)`
@@ -1066,7 +1067,9 @@ HandleResource(Delete)
 | `handleExtraResource` | 获取并渲染 MiddlewareConfigurations -> 维护渲染资源清单；停用时仅按先前解析为 `configurationDisablePolicy=delete` 的清单清理（CRD 硬保护） |
 | `buildCustomResource` | 通过 GVK 获取 CR 类型 -> 条件式应用 `reconcileOverrides` -> 创建/更新 CR -> 启动 Watcher + Synchronizer |
 
-**NecessaryIgnore**：`["repository"]` - 校验必填参数时忽略的键列表
+旧格式按层检查必填键，`NecessaryIgnore` 只包含 `repository`。[RJSF 表单](opensaola-packaging.md#用-rjsf-描述实例表单)的原始 `required` 只供前端使用。控制器在独立的 JSON Schema 副本上逐层将所有已声明的业务字段设为必填，包括隐藏的 `repository`。只有描述字段 `schema` 和 `uiSchema` 不参与必填检查。切包预检使用相同规则。
+
+控制器在渲染前报告 `config-validation`。实例错误定位到业务值路径，如 `spec.necessary.resource.master.volumes[0].storageClass`。定义错误同时标明 `MiddlewareBaseline` 和出错位置。删除时跳过表单校验，表单定义不会作为实例值传入清理模板。
 
 #### middlewarebaseline（internal/service/middlewarebaseline/）
 

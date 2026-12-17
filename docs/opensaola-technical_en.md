@@ -326,7 +326,7 @@ MiddlewareAction (Namespaced) -- references --> MiddlewareActionBaseline
 |-------|------|----------|---------|-------------|-------------------|
 | operatorBaseline | OperatorBaseline | No | zero value | Associated Operator baseline | If empty, the value from MiddlewareBaseline is used |
 | baseline | string | No | `""` | Associated MiddlewareBaseline name | Must exist in the package |
-| necessary | runtime.RawExtension | No | nil | Required parameters (e.g., image) | JSON format; compared with the baseline's necessary field, missing keys trigger an error (except repository) |
+| necessary | runtime.RawExtension | No | nil | Submitted instance parameters | Validated against the selected baseline's JSON Schema or legacy required keys |
 | preActions | []PreAction | No | nil | Pre-action list | Merged with baseline's preActions; entries with fixed=true are not merged |
 | parameters | runtime.RawExtension | No | nil | Custom parameters | kubebuilder:pruning:PreserveUnknownFields; deep-merged with baseline |
 | reconcileOverrides | *ReconcileOverrides | No | nil | Controller-managed live-state difference patch for the primary CR `spec` | Generated only by `resume-policy=merge`; users normally must not edit it |
@@ -462,7 +462,7 @@ This inventory is shared by Middleware and MiddlewareOperator status and records
 | Field | Type | Required | Default | Description | Boundary Conditions |
 |-------|------|----------|---------|-------------|-------------------|
 | operatorBaseline | OperatorBaseline | No | zero value | Associated Operator baseline | - |
-| necessary | runtime.RawExtension | No | nil | Required parameter definitions | Defines the required parameters that Middleware must provide |
+| necessary | runtime.RawExtension | No | nil | Instance parameter definitions | Supports nested RJSF forms and legacy field trees |
 | preActions | []PreAction | No | nil | Pre-action definitions | - |
 | parameters | runtime.RawExtension | No | nil | Default parameter template | kubebuilder:pruning:PreserveUnknownFields |
 | configurations | []Configuration | No | nil | Default configuration list | - |
@@ -914,6 +914,7 @@ annotation without a valid policy leaves write protection in place.
 
 4. **ReplacePackage upgrade check**: Call `middleware.ReplacePackage`
    - Check whether `middleware.cn/update` annotation exists
+   - Validate the current instance values against the target RJSF form before switching. On rejection, persist `Updating=False`, consume the upgrade request and keep the source package and baseline. Submit a new request after correcting the values.
 
 5. **Generation comparison**:
    - `observedGeneration == 0`: Call `HandleResource(Publish)`
@@ -1069,7 +1070,9 @@ HandleResource(Delete)
 | `handleExtraResource` | Get and render MiddlewareConfigurations -> maintain rendered-resource inventory; prune only entries whose resolved `configurationDisablePolicy=delete` was previously recorded (CRDs are hard-protected) |
 | `buildCustomResource` | Locate CR type via GVK -> conditionally apply `reconcileOverrides` -> create/update CR -> start Watcher + Synchronizer |
 
-**NecessaryIgnore**: `["repository"]` - Key list to ignore during required parameter validation
+Legacy validation checks required keys recursively. Its `NecessaryIgnore` list contains only `repository`. For [RJSF forms](opensaola-packaging_en.md#defining-an-instance-form-with-rjsf), the original `required` lists serve only the frontend. The controller works on a separate schema copy and requires every declared business field at each level, including a hidden `repository`. Only the `schema` and `uiSchema` descriptors are exempt. Upgrade preflight uses the same rules.
+
+The controller reports JSON Schema errors during `config-validation` before rendering. Input errors point to a value such as `spec.necessary.resource.master.volumes[0].storageClass`. Definition errors identify the `MiddlewareBaseline` and the affected field. Deletion skips validation and keeps form definitions out of the instance values used for cleanup.
 
 #### middlewarebaseline (internal/service/middlewarebaseline/)
 

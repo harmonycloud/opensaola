@@ -31,10 +31,14 @@ import (
 	"sigs.k8s.io/structured-merge-diff/v6/schema"
 )
 
-// A history may authorize a withdrawal even when the field is absent from both
-// the new declaration and live. Check its entire recorded surface before planning.
+// A confirmed history with a new schema is rebased by the caller. Only a
+// pending deletion, or an API-version transition, still needs the old topology
+// to be proven before its deletion obligations can be recovered.
 func (w *ManagedResourceWriter) verifyIntentSchema(ctx context.Context, owner client.Object, c managedfields.TypeConverter, hash string, record *resourceIntent, live, desired *unstructured.Unstructured) error {
 	if record == nil || record.matchesSchema(hash) {
+		return nil
+	}
+	if record.Desired.GroupVersionKind() == live.GroupVersionKind() && !intentHasPendingDeletion(record) {
 		return nil
 	}
 	now, ok := c.(*resolvedIntentModel)
@@ -46,6 +50,57 @@ func (w *ManagedResourceWriter) verifyIntentSchema(ctx context.Context, owner cl
 		return err
 	}
 	return compareIntentTopology(old, now, record, live, desired)
+}
+
+// A schema rebase must preserve the old declaration whenever no deletion is
+// waiting for confirmation. Pending withdrawals keep the old topology fence so
+// a retry cannot silently reinterpret a partially completed removal.
+func intentHasPendingDeletion(record *resourceIntent) bool {
+	if record == nil {
+		return false
+	}
+	if record.pendingDeletion {
+		return true
+	}
+	return record.Attempt != nil && (len(record.Attempt.Deletions) > 0 || len(record.Attempt.NamedEmptyLists) > 0 || record.Attempt.AtomicReleaseOperation != "")
+}
+
+// Schema rebases may write new granular fields immediately. Replacing an
+// existing atomic value would also replace fields whose ownership cannot be
+// reconstructed from the old schema, so require an explicit migration when
+// the live atomic value differs from the new declaration.
+func validateSchemaRebasePlan(converter managedfields.TypeConverter, plan *DeclaredIntentMergeResult, live *unstructured.Unstructured) error {
+	if plan == nil || live == nil || len(plan.assertions) == 0 {
+		return nil
+	}
+	if plan.Validate(converter, live) == nil {
+		return nil
+	}
+	parsed, err := parseScopedIntent(converter, live)
+	if err != nil {
+		return err
+	}
+	merger := parsed.merger()
+	root := intentDeclaredType{ref: merger.root}
+	lookup := declaredDeletionLookup{merger: &merger}
+	for _, assertion := range plan.assertions {
+		atom, opaque, err := merger.resolve(assertion.typ, assertion.path)
+		if err != nil {
+			return err
+		}
+		atomic := !opaque && (atom.Map != nil && atom.Map.ElementRelationship == schema.Atomic || atom.List != nil && atom.List.ElementRelationship == schema.Atomic)
+		if !atomic {
+			continue
+		}
+		observed, _, err := lookup.find(parsed.scope.Object, root, assertion.path)
+		if err != nil {
+			return err
+		}
+		if observed.present && !declaredEqual(assertion.wanted, observed.value, assertion.typ.ref) {
+			return managedWriteBlocked("schema rebase requires explicit migration at %s: atomic field would be replaced", safeDeclaredPath(assertion.path))
+		}
+	}
+	return nil
 }
 
 func compareIntentTopology(old, now *resolvedIntentModel, record *resourceIntent, live, desired *unstructured.Unstructured) error {

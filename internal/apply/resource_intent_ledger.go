@@ -121,7 +121,7 @@ func ledgerConflict(name string) error {
 // A CAS guards every change of candidate; a UID/RV guard independently fences
 // the business write. Neither an annotation nor this process's memory is the
 // sole means of recovering an operation after its target request loses a response.
-func (w *ManagedResourceWriter) publishIntent(ctx context.Context, owner client.Object, live, after *unstructured.Unstructured, candidate, base *resourceIntent, previous *corev1.Secret, plan *DeclaredIntentMergeResult, converter managedfields.TypeConverter, check func() error) error {
+func (w *ManagedResourceWriter) publishIntent(ctx context.Context, owner client.Object, live, after *unstructured.Unstructured, candidate, base, deletionBase *resourceIntent, previous *corev1.Secret, plan *DeclaredIntentMergeResult, converter managedfields.TypeConverter, check func() error) error {
 	if live.GetUID() == "" || live.GetResourceVersion() == "" {
 		return managedWriteBlocked("intent publication requires resource UID and resourceVersion")
 	}
@@ -135,10 +135,10 @@ func (w *ManagedResourceWriter) publishIntent(ctx context.Context, owner client.
 	} else if len(plan.atomicReleases) > 0 {
 		candidate.Attempt.AtomicReleaseOperation = candidate.Attempt.ID
 	}
-	candidate.DeletionBase = base
+	candidate.DeletionBase = deletionBase
 	if base != nil {
 		candidate.PreviousSchemas = base.PreviousSchemas
-		if base.versionSource != nil {
+		if deletionBase != nil && base.versionSource != nil {
 			candidate.DeletionBase = base.versionSource
 		}
 	}

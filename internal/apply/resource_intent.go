@@ -382,7 +382,7 @@ func (w *ManagedResourceWriter) initializeResourceIntent(ctx context.Context, ow
 		}
 		if err == nil {
 			candidate := newIntentCandidate(owner, current, input, effective, configuration, hash, nil)
-			err = w.publishIntent(ctx, owner, current, current.DeepCopy(), candidate, base, history.secret, plan, converter, nil)
+			err = w.publishIntent(ctx, owner, current, current.DeepCopy(), candidate, base, base, history.secret, plan, converter, nil)
 		}
 		if !apierrors.IsConflict(err) {
 			return err
@@ -445,6 +445,7 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 	if err != nil {
 		return err
 	}
+	schemaRebase := record != nil && record.Desired.GroupVersionKind() == live.GroupVersionKind() && !record.matchesSchema(schemaHash) && !intentHasPendingDeletion(record)
 	migrating = migrating || record != nil && !record.matchesSchema(schemaHash)
 	if err := w.verifyIntentSchema(ctx, owner, converter, schemaHash, record, live, desired); err != nil {
 		return err
@@ -464,13 +465,15 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 		if err != nil {
 			return err
 		}
-		before = record.Desired
-		if record.Effective != nil {
-			before = record.Effective
-		}
-		effectiveInput, err = CarryResourceIntentDefaults(converter, record.Desired, before, input)
-		if err != nil {
-			return err
+		if !schemaRebase {
+			before = record.Desired
+			if record.Effective != nil {
+				before = record.Effective
+			}
+			effectiveInput, err = CarryResourceIntentDefaults(converter, record.Desired, before, input)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	mode := declaredUpdate
@@ -481,7 +484,7 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 	mergeLive := liveInput
 	var preserved []string
 	var legacyChecks, legacyReleases []DeclaredDeletionCheck
-	if record != nil && record.Version == 1 {
+	if record != nil && record.Version == 1 && !schemaRebase {
 		// Old opaque lists were atomic. A policy upgrade must not retrospectively
 		// invent ownership of their individual members or fields. First apply
 		// only deletions justified by the old policy, then overlay declarations.
@@ -501,6 +504,11 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 	plan, err := planDeclaredResourceIntent(converter, before, mergeLive, effectiveInput, input, protected, mode)
 	if err != nil {
 		return err
+	}
+	if schemaRebase {
+		if err := validateSchemaRebasePlan(converter, plan, mergeLive); err != nil {
+			return err
+		}
 	}
 	if err := plan.DeletionConflictError(); err != nil {
 		return err
@@ -579,7 +587,14 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 		return err
 	}
 	candidate := newIntentCandidate(owner, live, input, effective, configuration, schemaHash, preserved)
-	if err := w.publishIntent(ctx, owner, live, after, candidate, record, previous, plan, converter, check); err != nil {
+	deletionBase := record
+	if schemaRebase {
+		// A changed schema is a new interpretation of the same live object. The
+		// old declaration remains visible in the record, but it cannot authorize
+		// deletion under the new merge topology.
+		deletionBase = nil
+	}
+	if err := w.publishIntent(ctx, owner, live, after, candidate, record, deletionBase, previous, plan, converter, check); err != nil {
 		return err
 	}
 	if record == nil {

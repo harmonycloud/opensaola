@@ -506,7 +506,7 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 		return err
 	}
 	if schemaRebase {
-		if err := validateSchemaRebasePlan(converter, plan, mergeLive); err != nil {
+		if err := validateSchemaRebasePlan(converter, plan, mergeLive, record.Desired); err != nil {
 			return err
 		}
 	}

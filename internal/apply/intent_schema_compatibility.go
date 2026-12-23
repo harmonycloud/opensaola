@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
 	"sigs.k8s.io/structured-merge-diff/v6/schema"
+	"sigs.k8s.io/structured-merge-diff/v6/value"
 )
 
 // A confirmed history with a new schema is rebased by the caller. Only a
@@ -65,11 +66,12 @@ func intentHasPendingDeletion(record *resourceIntent) bool {
 	return record.Attempt != nil && (len(record.Attempt.Deletions) > 0 || len(record.Attempt.NamedEmptyLists) > 0 || record.Attempt.AtomicReleaseOperation != "")
 }
 
-// Schema rebases may write new granular fields immediately. Replacing an
-// existing atomic value would also replace fields whose ownership cannot be
-// reconstructed from the old schema, so require an explicit migration when
-// the live atomic value differs from the new declaration.
-func validateSchemaRebasePlan(converter managedfields.TypeConverter, plan *DeclaredIntentMergeResult, live *unstructured.Unstructured) error {
+// Schema rebases may write new granular fields immediately. A newly claimed
+// atomic value would also replace fields whose ownership cannot be reconstructed
+// from the old declaration, so require an explicit migration in that case.
+// Atomic values already declared by the previous package remain whole-field
+// writes when their topology is compatible.
+func validateSchemaRebasePlan(converter managedfields.TypeConverter, plan *DeclaredIntentMergeResult, live, previous *unstructured.Unstructured) error {
 	if plan == nil || live == nil || len(plan.assertions) == 0 {
 		return nil
 	}
@@ -92,6 +94,15 @@ func validateSchemaRebasePlan(converter managedfields.TypeConverter, plan *Decla
 		if !atomic {
 			continue
 		}
+		// A package upgrade may legitimately replace an atomic field that the
+		// previous package already declared. The old and new topology has
+		// already been checked by verifyIntentSchema, so this is the same
+		// owner continuing its whole-field write. Keep the fence only for a
+		// newly claimed atomic field whose live value has no prior declaration
+		// to establish ownership.
+		if declaredPathPresent(previous, assertion.path) {
+			continue
+		}
 		observed, _, err := lookup.find(parsed.scope.Object, root, assertion.path)
 		if err != nil {
 			return err
@@ -101,6 +112,83 @@ func validateSchemaRebasePlan(converter managedfields.TypeConverter, plan *Decla
 		}
 	}
 	return nil
+}
+
+// declaredPathPresent checks only whether the previous declaration contained
+// an exact JSON path. It deliberately does not use the new schema to interpret
+// an old object, because a schema rebase is precisely the case where that
+// interpretation may have changed. List identity elements are matched by
+// their serialized values, without exposing them in diagnostics.
+func declaredPathPresent(previous *unstructured.Unstructured, path fieldpath.Path) bool {
+	if previous == nil {
+		return false
+	}
+	var current any = previous.Object
+	for _, element := range path {
+		switch {
+		case element.FieldName != nil:
+			object, ok := current.(map[string]any)
+			if !ok {
+				return false
+			}
+			var exists bool
+			current, exists = object[*element.FieldName]
+			if !exists {
+				return false
+			}
+		case element.Index != nil:
+			items, ok := current.([]any)
+			if !ok || *element.Index < 0 || *element.Index >= len(items) {
+				return false
+			}
+			current = items[*element.Index]
+		case element.Key != nil:
+			items, ok := current.([]any)
+			if !ok {
+				return false
+			}
+			found := false
+			for _, item := range items {
+				object, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				matches := true
+				for _, field := range *element.Key {
+					actual, exists := object[field.Name]
+					if !exists || !value.Equals(value.NewValueInterface(actual), field.Value) {
+						matches = false
+						break
+					}
+				}
+				if matches {
+					current, found = item, true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		case element.Value != nil:
+			items, ok := current.([]any)
+			if !ok {
+				return false
+			}
+			found := false
+			for _, item := range items {
+				if value.Equals(value.NewValueInterface(item), *element.Value) {
+					current, found = item, true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func compareIntentTopology(old, now *resolvedIntentModel, record *resourceIntent, live, desired *unstructured.Unstructured) error {

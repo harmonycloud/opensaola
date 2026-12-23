@@ -35,7 +35,33 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
 	smdschema "sigs.k8s.io/structured-merge-diff/v6/schema"
+	"sigs.k8s.io/structured-merge-diff/v6/value"
 )
+
+func TestDeclaredPathPresentUsesPreviousDeclaration(t *testing.T) {
+	previous := &unstructured.Unstructured{Object: map[string]any{
+		"spec": map[string]any{
+			"pod": []any{
+				map[string]any{"name": "redis", "settings": map[string]any{"mode": "sentinel"}},
+			},
+		},
+	}}
+	name := "name"
+	key := value.FieldList{{Name: name, Value: value.NewValueInterface("redis")}}
+	if !declaredPathPresent(previous, fieldpath.Path{
+		{FieldName: testPointer("spec")},
+		{FieldName: testPointer("pod")},
+		{Key: &key},
+		{FieldName: testPointer("settings")},
+	}) {
+		t.Fatal("declared keyed path was not found")
+	}
+	if declaredPathPresent(previous, fieldpath.MakePathOrDie("spec", "pod", "missing")) {
+		t.Fatal("missing path was treated as declared")
+	}
+}
+
+func testPointer[T any](v T) *T { return &v }
 
 func TestDeclaredIntentSchemaPolicyHash(t *testing.T) {
 	legacy := "sha256:legacy-topology"

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Rebase confirmed resource-intent history when a same-GVK CRD schema changes. Current declarations continue to apply without inferring deletions from the old topology, while pending withdrawals retain their strict topology checks.
+- Allow a compatible package upgrade to replace an atomic field already declared by the previous package. Newly claimed atomic fields with a different live value still require explicit migration.
 
 ## [1.8.0] - 2026-12-17
 

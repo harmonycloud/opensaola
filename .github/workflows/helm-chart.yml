@@ -1,8 +1,11 @@
 name: Helm Chart Release
 
 on:
-  push:
-    tags: ['v*']
+  workflow_call:
+    inputs:
+      image_digest:
+        type: string
+        required: true
   workflow_dispatch:
 
 permissions:
@@ -14,7 +17,16 @@ jobs:
     name: Package and Push OCI Chart
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Require the matching image build for release tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+        run: |
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo 'Run the Docker workflow for this tag to publish the image and chart together.' >&2
+            exit 1
+          }
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
       - name: Require the promoted stable Saola CLI for release tags
@@ -64,3 +76,8 @@ jobs:
         run: |
           chart="$(ls dist/charts/opensaola-*.tgz | head -n 1)"
           helm push "$chart" "oci://${{ steps.oci.outputs.registry }}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            helm pull "oci://${{ steps.oci.outputs.registry }}/opensaola" \
+              --version "${GITHUB_REF_NAME#v}" --destination "$RUNNER_TEMP"
+            cmp "$chart" "$RUNNER_TEMP/$(basename "$chart")"
+          fi

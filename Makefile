@@ -225,6 +225,7 @@ test-release-automation:
 	bash hack/manager-version-build_test.sh
 	bash hack/manager-version-workflow_test.sh
 	bash hack/manager-version_test.sh
+	bash hack/release_test.sh
 	bash hack/resolve-saola-cli-release_test.sh
 	bash hack/saola-cli-lock_test.sh
 

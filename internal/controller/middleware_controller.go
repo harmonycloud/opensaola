@@ -34,6 +34,7 @@ import (
 	"github.com/harmonycloud/opensaola/internal/service/watcher"
 	"github.com/harmonycloud/opensaola/pkg/tools/ctxkeys"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -109,7 +110,7 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	if !mid.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.deleteMiddleware(ctx, mid)
+		return ctrl.Result{}, r.deleteMiddleware(apply.WithResourceIntentEvents(ctx, r.Recorder), mid)
 	}
 	if !controllerutil.ContainsFinalizer(mid, v1.FinalizerMiddleware) {
 		if err := addOwnerFinalizer(ctx, r.Client, mid, v1.FinalizerMiddleware, "Middleware"); err != nil {
@@ -123,7 +124,14 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	if err := apply.SyncMiddlewareReconcileOverrides(ctx, r.Client, mid); err != nil {
 		r.Recorder.Event(mid, "Warning", "ReconcileOverridesUnavailable", err.Error())
-		return ctrl.Result{}, err
+		// A prior successful generation must not make a missing adoption
+		// record look like a completed publication. Never advance its receipt.
+		mid.Status.State, mid.Status.Reason = v1.StateUnavailable, err.Error()
+		if mid.Annotations[v1.LabelUpdate] != "" || mid.Annotations[v1.AnnotationPendingUpgrade] != "" {
+			status.FailUpgrade(mid, &mid.Status.Conditions, err)
+			ctx = apply.WithMiddlewareUpgrade(ctx, mid)
+		}
+		return ctrl.Result{}, errors.Join(err, k8s.UpdateMiddlewareStatus(ctx, r.Client, mid))
 	}
 	if handled, pauseResult, pauseErr := r.handleMiddlewareReconcilePause(ctx, mid); handled {
 		return pauseResult, pauseErr
@@ -132,8 +140,14 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	observedGeneration := mid.Status.ObservedGeneration
 	trackUpgrade := mid.Annotations[v1.LabelUpdate] != "" || mid.Annotations[v1.AnnotationPendingUpgrade] != ""
 	wasReconcilePaused := hasReconcilePaused(mid.Status.Conditions)
+	var resumeFinalizationFailed bool
 
 	defer func() {
+		// Finalization may have committed even when the response was lost.
+		// A stale deferred status write must not reinstate or discard a pause.
+		if resumeFinalizationFailed {
+			return
+		}
 		state, reason := publicationState(mid, &mid.Status.Conditions, retErr)
 		if state != mid.Status.State {
 			log.FromContext(ctx).Info("state transition", "from", string(mid.Status.State), "to", string(state), "reason", reason)
@@ -151,7 +165,11 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		if trackUpgrade {
 			statusCtx = apply.WithMiddlewareUpgrade(ctx, mid)
 		}
+		review := updateFieldReview(mid, &mid.Status.Conditions, retErr, r.Recorder)
 		statusErr := k8s.UpdateMiddlewareStatus(statusCtx, r.Client, mid)
+		if statusErr == nil && (retErr == nil || review) {
+			statusErr = clearFieldChoice(ctx, r.Client, mid)
+		}
 		if statusErr != nil {
 			log.FromContext(ctx).Error(statusErr, "failed to update middleware status", "namespace", mid.Namespace, "name", mid.Name)
 			if retErr == nil {
@@ -200,7 +218,7 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	pendingUpgrade := mid.Annotations[v1.AnnotationPendingUpgrade] != ""
 	trackUpgrade = trackUpgrade || pendingUpgrade
 	ctx = apply.WithResourceIntentEvents(ctx, r.Recorder)
-	needsPublication := observedGeneration == 0 || mid.Generation > observedGeneration || pendingUpgrade ||
+	needsPublication := meta.IsStatusConditionTrue(mid.Status.Conditions, apply.FieldConflictCondition) || observedGeneration == 0 || mid.Generation > observedGeneration || pendingUpgrade ||
 		wasReconcilePaused || mid.Status.PendingConfigurationWrite != nil || needsFieldTopologyRetry(mid.Status.Conditions, mid.Generation, true)
 	if !needsPublication {
 		recovered, rebuildErr := middleware.RebuildMissingPrimaryCustomResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, mid)
@@ -228,6 +246,7 @@ func (r *MiddlewareReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	if wasReconcilePaused {
 		if err := r.finalizeMiddlewareReconcileResume(ctx, mid); err != nil {
+			resumeFinalizationFailed = true
 			return ctrl.Result{}, err
 		}
 	}

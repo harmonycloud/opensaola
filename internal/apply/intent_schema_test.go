@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -38,7 +39,7 @@ import (
 	"sigs.k8s.io/structured-merge-diff/v6/value"
 )
 
-func TestDeclaredPathPresentUsesPreviousDeclaration(t *testing.T) {
+func TestDeclaredPathValueUsesPreviousDeclaration(t *testing.T) {
 	previous := &unstructured.Unstructured{Object: map[string]any{
 		"spec": map[string]any{
 			"pod": []any{
@@ -48,16 +49,23 @@ func TestDeclaredPathPresentUsesPreviousDeclaration(t *testing.T) {
 	}}
 	name := "name"
 	key := value.FieldList{{Name: name, Value: value.NewValueInterface("redis")}}
-	if !declaredPathPresent(previous, fieldpath.Path{
+	if got, ok := declaredPathValue(previous, fieldpath.Path{
 		{FieldName: testPointer("spec")},
 		{FieldName: testPointer("pod")},
 		{Key: &key},
 		{FieldName: testPointer("settings")},
-	}) {
-		t.Fatal("declared keyed path was not found")
+	}); !ok || !reflect.DeepEqual(got, map[string]any{"mode": "sentinel"}) {
+		t.Fatalf("wrong declaration for keyed path: %v", got)
 	}
-	if declaredPathPresent(previous, fieldpath.MakePathOrDie("spec", "pod", "missing")) {
+	if _, ok := declaredPathValue(previous, fieldpath.MakePathOrDie("spec", "pod", "missing")); ok {
 		t.Fatal("missing path was treated as declared")
+	}
+	previous.Object["spec"] = map[string]any{"pod": []any{
+		map[string]any{"name": "redis", "zone": "a"},
+		map[string]any{"name": "redis", "zone": "b"},
+	}}
+	if _, ok := declaredPathValue(previous, fieldpath.MakePathOrDie("spec", "pod", &key)); ok {
+		t.Fatal("ambiguous list identity was treated as a previous declaration")
 	}
 }
 

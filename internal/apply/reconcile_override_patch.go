@@ -23,6 +23,7 @@ import (
 	"sync"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
 	smd "sigs.k8s.io/structured-merge-diff/v6/schema"
@@ -89,6 +90,9 @@ func filterOverridePatch(base, current, patch map[string]any, path fieldpath.Pat
 			}
 			node, associative := overrideListAt(node, childPath)
 			if !associative {
+				if combined, ok := composeListAdditions(before, edit, now); ok && !reflect.DeepEqual(combined, now) {
+					out[key] = combined
+				}
 				continue
 			}
 			// The stored array is the complete adopted list, including values
@@ -149,4 +153,65 @@ func (m *intentDeclaredMerger) replayOverride(base, current, adopted intentDecla
 		}
 	}
 	return current, nil
+}
+
+// When a list became atomic, an earlier adoption can contain the old
+// image alongside a new annotation. Only compose provably additive changes
+// on the same objects. Never infer a move, deletion or positional match.
+func composeListAdditions(base, adopted, render any) ([]any, bool) {
+	b, _ := base.([]any)
+	a, _ := adopted.([]any)
+	d, _ := render.([]any)
+	if len(b) == 0 || len(b) != len(a) || len(b) != len(d) {
+		return nil, false
+	}
+	if len(b) != 1 || !unnamedObject(b[0]) || !unnamedObject(a[0]) || !unnamedObject(d[0]) {
+		bi, bok := uniqueMembers(b)
+		ai, aok := uniqueMembers(a)
+		di, dok := uniqueMembers(d)
+		if !bok || !aok || !dok || !reflect.DeepEqual(bi, ai) || !reflect.DeepEqual(bi, di) {
+			return nil, false
+		}
+	}
+	out, ok := runtime.DeepCopyJSONValue(d).([]any)
+	if !ok {
+		return nil, false
+	}
+	for i := range b {
+		if !composeAdditions(b[i], a[i], out[i]) {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+func composeAdditions(before, after, destination any) bool {
+	if reflect.DeepEqual(before, after) {
+		return true
+	}
+	b, bok := before.(map[string]any)
+	a, aok := after.(map[string]any)
+	target, tok := destination.(map[string]any)
+	if !bok || !aok || !tok {
+		return false
+	}
+	for k, v := range b {
+		next, present := a[k]
+		if !present || !composeAdditions(v, next, target[k]) {
+			return false
+		}
+	}
+	for k, v := range a {
+		if _, exists := b[k]; exists {
+			continue
+		}
+		if current, exists := target[k]; !exists {
+			target[k] = runtime.DeepCopyJSONValue(v)
+		} else if _, ok := v.(map[string]any); ok {
+			if !composeAdditions(map[string]any{}, v, current) {
+				return false
+			}
+		}
+	}
+	return true
 }

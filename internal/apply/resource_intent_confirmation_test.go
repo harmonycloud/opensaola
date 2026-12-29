@@ -310,7 +310,7 @@ func TestAtomicReleaseRetriesAfterInvalidCommittedReceipt(t *testing.T) {
 			after.Object["spec"] = plan.Object.Object["spec"]
 			base := newIntentCandidate(owner, live, before, nil, "", hash, nil)
 			pending := newIntentCandidate(owner, live, raw, nil, "", hash, nil)
-			err = writer.publishIntent(ctx, owner, live, after, pending, base, base, nil, plan, converter, nil)
+			err = writer.publishIntent(ctx, owner, live, after, pending, base, nil, plan, converter, nil)
 			if err == nil || !strings.Contains(err.Error(), "declared fields") {
 				t.Fatalf("invalid committed max was not rejected: %v", err)
 			}

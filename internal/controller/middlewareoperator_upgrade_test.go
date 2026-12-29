@@ -143,30 +143,32 @@ func TestMiddlewareOperatorUpgradePublicationRecoversSameGenerationFailure(t *te
 		},
 	}
 
-	var failDepPatch atomic.Bool
-	failDepPatch.Store(true)
+	dep.UID = "operator-deployment"
+	dep.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(mo, v1.GroupVersion.WithKind("MiddlewareOperator"))}
+	var failDepUpdate atomic.Bool
+	failDepUpdate.Store(true)
 	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret, mp, dep, mo).WithStatusSubresource(mo).
 		WithInterceptorFuncs(interceptor.Funcs{
-			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
-				if _, isDep := obj.(*appsv1.Deployment); isDep && failDepPatch.Load() {
-					return errors.New("transient deployment patch error")
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, isDep := obj.(*appsv1.Deployment); isDep && failDepUpdate.Load() {
+					return errors.New("transient deployment update error")
 				}
-				return c.Patch(ctx, obj, p, opts...)
+				return c.Update(ctx, obj, opts...)
 			},
 		}).Build()
 
 	r := &MiddlewareOperatorReconciler{Client: cli, Scheme: scheme, Recorder: record.NewFakeRecorder(16)}
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(mo)}
 
-	// First reconcile switches package, records AnnotationPendingUpgrade, then fails Deployment patch -> StateUnavailable.
+	// First reconcile switches package, records AnnotationPendingUpgrade, then fails Deployment update -> StateUnavailable.
 	if _, err := r.Reconcile(t.Context(), req); err == nil {
-		t.Fatal("expected injected deployment patch failure")
+		t.Fatal("expected injected deployment update failure")
 	}
 	var afterFail v1.MiddlewareOperator
 	if err := cli.Get(t.Context(), client.ObjectKeyFromObject(mo), &afterFail); err != nil {
 		t.Fatal(err)
 	}
-	checkUpdating(t, afterFail.Status.Conditions, afterFail.Generation, metav1.ConditionFalse, v1.CondReasonUpdatingFailed, "from 1.0.0 to 2.0.0", "transient deployment patch error")
+	checkUpdating(t, afterFail.Status.Conditions, afterFail.Generation, metav1.ConditionFalse, v1.CondReasonUpdatingFailed, "from 1.0.0 to 2.0.0", "transient deployment update error")
 	if afterFail.Status.State != v1.StateUnavailable {
 		t.Fatalf("State after failure = %q, want Unavailable", afterFail.Status.State)
 	}
@@ -176,7 +178,7 @@ func TestMiddlewareOperatorUpgradePublicationRecoversSameGenerationFailure(t *te
 
 	// Second reconcile has same generation (3 == ObservedGeneration), no LabelUpdate, and StateUnavailable,
 	// yet must still replay HandleResource because AnnotationPendingUpgrade is active.
-	failDepPatch.Store(false)
+	failDepUpdate.Store(false)
 	if _, err := r.Reconcile(t.Context(), req); err != nil {
 		t.Fatalf("recovery Reconcile() error = %v", err)
 	}

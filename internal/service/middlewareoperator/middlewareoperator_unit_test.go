@@ -40,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -587,7 +588,7 @@ func TestOperatorUpgradeLocksPerObjectAndDeferPreservesPrimaryError(t *testing.T
 
 	t.Run("handleRBAC preserves primary error on status update failure", func(t *testing.T) {
 		mo := &v1.MiddlewareOperator{
-			ObjectMeta: metav1.ObjectMeta{Name: "bad-rbac", Namespace: "ns"},
+			ObjectMeta: metav1.ObjectMeta{Name: "bad-rbac", Namespace: "ns", UID: "bad-rbac-owner"},
 			Spec: v1.MiddlewareOperatorSpec{
 				Permissions: []v1.Permission{{ServiceAccountName: "op-sa"}},
 			},
@@ -663,6 +664,12 @@ func TestHandleRBACAndDeployment(t *testing.T) {
 				WithScheme(scheme).
 				WithObjects(mob, mo).
 				WithStatusSubresource(mo).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						obj.SetUID(uuid.NewUUID())
+						return c.Create(ctx, obj, opts...)
+					},
+				}).
 				Build()
 
 			if err := handleRBAC(ctx, cli, consts.HandleActionPublish, mo); err != nil {
@@ -701,6 +708,11 @@ func TestHandleRBACAndDeployment(t *testing.T) {
 				}
 			}
 
+			// Fake clients do not assign Kubernetes UIDs.
+			dep.UID = "operator-deployment"
+			if err := cli.Update(ctx, &dep); err != nil {
+				t.Fatal(err)
+			}
 			// Verify Update path.
 			if err := handleRBAC(ctx, cli, consts.HandleActionUpdate, mo); err != nil {
 				t.Fatalf("handleRBAC(Update) error = %v", err)
@@ -875,7 +887,7 @@ func TestHandleRBACAndDeployment(t *testing.T) {
 		}
 		mo := &v1.MiddlewareOperator{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "mo-cmp",
+				Name: "mo-cmp", UID: "operator-uid",
 				Namespace: "op-ns",
 				Labels:    map[string]string{v1.LabelPackageName: "pkg-cmp"},
 			},
@@ -886,10 +898,10 @@ func TestHandleRBACAndDeployment(t *testing.T) {
 			},
 		}
 		liveDep := &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{Name: "mo-cmp", Namespace: "op-ns"},
+			ObjectMeta: metav1.ObjectMeta{Name: "mo-cmp", Namespace: "op-ns", UID: "deployment-uid", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(mo, v1.GroupVersion.WithKind("MiddlewareOperator"))}},
 			Spec:       appsv1.DeploymentSpec{Replicas: new(int32(1)), Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "op"}}, Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "op"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "mgr", Image: "op:1"}}}}},
 		}
-		existingCR := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "op-sa"}}
+		existingCR := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "op-sa", UID: "test-role", Annotations: map[string]string{operatorRBACOwner: string(mo.UID)}}}
 		deleteErr := errors.New("clusterrole delete denied")
 		cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mob, mo, liveDep, existingCR).
 			WithInterceptorFuncs(interceptor.Funcs{
@@ -982,5 +994,122 @@ func TestRenderOperatorBaselinePreActions(t *testing.T) {
 	if len(got) != 3 || got[0].Name != "prepare" || !got[0].Fixed || got[1].Name != "configure" ||
 		!got[1].Exposed || string(got[1].Parameters.Raw) != `{"name":"demo"}` || got[2].Name != "extra" {
 		t.Fatalf("expected merged baseline followed by the operator's extra action, got %+v", got)
+	}
+}
+
+func TestOperatorPrimaryOwnership(t *testing.T) {
+	scheme := newOperatorTestScheme(t)
+	ctx := ctxkeys.WithScheme(t.Context(), scheme)
+	mo := &v1.MiddlewareOperator{ObjectMeta: metav1.ObjectMeta{Name: "operator", Namespace: "team", UID: "mo"},
+		Spec: v1.MiddlewareOperatorSpec{Deployment: &runtime.RawExtension{Raw: []byte(`{"spec":{"replicas":3,"template":{"spec":{"containers":[{"name":"op","image":"op:v2"}]}}}}`)}}}
+	refs := []metav1.OwnerReference{*metav1.NewControllerRef(mo, v1.GroupVersion.WithKind("MiddlewareOperator"))}
+	for _, tc := range []struct {
+		name  string
+		refs  []metav1.OwnerReference
+		owned bool
+	}{
+		{"uncontrolled", nil, false},
+		{"other UID", []metav1.OwnerReference{{Controller: new(true), Kind: "MiddlewareOperator", APIVersion: v1.GroupVersion.String(), Name: mo.Name, UID: "other"}}, false},
+		{"other kind", []metav1.OwnerReference{*metav1.NewControllerRef(mo, v1.GroupVersion.WithKind("Middleware"))}, false},
+		{"ours", refs, true},
+	} {
+		for _, action := range []consts.HandleAction{consts.HandleActionPublish, consts.HandleActionUpdate} {
+			t.Run(fmt.Sprint(tc.name, "/", action), func(t *testing.T) {
+				live := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: mo.Name, Namespace: mo.Namespace, UID: "live", OwnerReferences: tc.refs}, Spec: appsv1.DeploymentSpec{Replicas: new(int32(9)), Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "op", Image: "op:v1"}, {Name: "injected", Image: "proxy:v1"}}}}}}
+				cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(live, mo).Build()
+				err := buildDeployment(ctx, cli, action, mo.DeepCopy())
+				if (err == nil) != tc.owned {
+					t.Errorf("unexpected publish result for owned=%t: %v", tc.owned, err)
+				}
+				var got appsv1.Deployment
+				if err := cli.Get(ctx, client.ObjectKeyFromObject(live), &got); err != nil {
+					t.Fatal(err)
+				}
+				if got.UID != live.UID || len(got.Spec.Template.Spec.Containers) != 2 || got.Spec.Template.Spec.Containers[1].Name != "injected" {
+					t.Fatal("replaced object or lost injected sidecar")
+				}
+				wantReplicas, wantImage := int32(9), "op:v1"
+				if tc.owned {
+					wantReplicas, wantImage = 3, "op:v2"
+				}
+				if *got.Spec.Replicas != wantReplicas || got.Spec.Template.Spec.Containers[0].Image != wantImage {
+					t.Fatalf("unexpected deployment: %#v", got.Spec)
+				}
+			})
+		}
+	}
+}
+
+// A failed publish, a retry after a same-name replacement and teardown
+// must never acquire an unrelated account, role or binding.
+func TestOperatorDoesNotManageForeignPermissions(t *testing.T) {
+	scheme := newOperatorTestScheme(t)
+	for _, scope := range []v1.PermissionScope{v1.PermissionScopeCluster, v1.PermissionScopeNamespace} {
+		t.Run(string(scope), func(t *testing.T) {
+			ctx := ctxkeys.WithScheme(t.Context(), scheme)
+			mo := &v1.MiddlewareOperator{ObjectMeta: metav1.ObjectMeta{Name: "operator", Namespace: "ns", UID: "owner"}, Spec: v1.MiddlewareOperatorSpec{PermissionScope: scope, Permissions: []v1.Permission{{ServiceAccountName: "account"}}}}
+			meta := metav1.ObjectMeta{Name: "account", Namespace: "ns", UID: "existing"}
+			account := &corev1.ServiceAccount{ObjectMeta: meta}
+			var role client.Object = &rbacv1.Role{ObjectMeta: meta}
+			if scope == v1.PermissionScopeCluster {
+				meta.Namespace = ""
+				role = &rbacv1.ClusterRole{ObjectMeta: meta}
+			}
+			for _, foreign := range []client.Object{account, role} {
+				cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(foreign).Build()
+				key := client.ObjectKeyFromObject(foreign)
+				if err := cli.Get(ctx, key, foreign); err != nil {
+					t.Fatal(err)
+				}
+				rv := foreign.GetResourceVersion()
+				for _, act := range []consts.HandleAction{consts.HandleActionPublish, consts.HandleActionUpdate, consts.HandleActionDelete} {
+					if err := handleRBAC(ctx, cli, act, mo); err == nil {
+						t.Fatalf("%s accepted foreign %T", act, foreign)
+					}
+					if err := cli.Get(ctx, key, foreign); err != nil || foreign.GetUID() != "existing" || foreign.GetResourceVersion() != rv {
+						t.Fatalf("%s changed foreign %T: %v", act, foreign, err)
+					}
+				}
+			}
+		})
+	}
+}
+func TestLegacyClusterRolesFollowOwnedDeploymentDuringPackageSwitch(t *testing.T) {
+	m := &v1.MiddlewareOperator{ObjectMeta: metav1.ObjectMeta{Name: "operator", Namespace: "apps", UID: "owner", Labels: map[string]string{v1.LabelPackageName: "target", v1.LabelPackageVersion: "2.0.0"}}}
+	m.Status.ObservedGeneration = 1
+	ref := *metav1.NewControllerRef(m, v1.GroupVersion.WithKind("MiddlewareOperator"))
+	old := metav1.ObjectMeta{Name: "worker", Labels: map[string]string{v1.LabelPackageName: "source", v1.LabelPackageVersion: "1.0.0"}}
+	for _, tc := range []string{"matching", "other owner", "other package", "other version", "other binding", "missing deployment", "unowned account", "unpublished"} {
+		t.Run(tc, func(t *testing.T) {
+			owner := m.DeepCopy()
+			sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps", OwnerReferences: []metav1.OwnerReference{ref}}}
+			dep := &appsv1.Deployment{ObjectMeta: *old.DeepCopy()}
+			dep.Name, dep.Namespace, dep.OwnerReferences = owner.Name, owner.Namespace, []metav1.OwnerReference{ref}
+			dep.Spec.Template.Spec.ServiceAccountName = sa.Name
+			role := &rbacv1.ClusterRole{ObjectMeta: *old.DeepCopy()}
+			binding := &rbacv1.ClusterRoleBinding{ObjectMeta: *old.DeepCopy(), Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: "apps", Name: "worker"}}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: role.Name}}
+			switch tc {
+			case "other owner":
+				dep.OwnerReferences[0].UID = "another"
+			case "other package":
+				dep.Labels[v1.LabelPackageName] = "third"
+			case "other version":
+				dep.Labels[v1.LabelPackageVersion] = "0.9.0"
+			case "other binding":
+				binding.Subjects[0].Namespace = "external"
+			case "missing deployment":
+				dep.Name = "another"
+			case "unowned account":
+				sa.OwnerReferences = nil
+			case "unpublished":
+				owner.Status.ObservedGeneration = 0
+			}
+			reader := fake.NewClientBuilder().WithScheme(newOperatorTestScheme(t)).WithObjects(sa, dep, binding, role).Build()
+			for _, obj := range []client.Object{role, binding} {
+				if got := operatorOwnsRBAC(t.Context(), reader, owner, obj); got != (tc == "matching") {
+					t.Fatalf("%T owned=%v", obj, got)
+				}
+			}
+		})
 	}
 }

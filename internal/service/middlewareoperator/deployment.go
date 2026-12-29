@@ -22,15 +22,38 @@ import (
 	"fmt"
 
 	"github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/status"
 	"github.com/harmonycloud/opensaola/pkg/tools/ctxkeys"
 	appsv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
+
+// Check the primary name before provisioning dependencies. The later
+// write performs its own read and identity check to cover concurrent changes.
+func checkPrimaryDeployment(ctx context.Context, cli client.Client, m *v1.MiddlewareOperator) error {
+	if m.Spec.Deployment == nil {
+		return nil
+	}
+	var want appsv1.Deployment
+	if err := json.Unmarshal(m.Spec.Deployment.Raw, &want); err != nil {
+		return fmt.Errorf("unmarshal deployment error: %w", err)
+	}
+	if len(want.Spec.Template.Spec.Containers) == 0 {
+		return nil
+	}
+	live := &appsv1.Deployment{}
+	if err := apply.ManagedResourceReader(cli).Get(ctx, client.ObjectKeyFromObject(m), live); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	live.SetGroupVersionKind(appsv1.SchemeGroupVersion.WithKind("Deployment"))
+	return apply.VerifyManagedIdentity(m, live)
+}
 
 // buildDeployment publishes or updates the rendered operator Deployment.
 func buildDeployment(ctx context.Context, cli client.Client, action consts.HandleAction, m *v1.MiddlewareOperator) (err error) {
@@ -69,17 +92,32 @@ func buildDeployment(ctx context.Context, cli client.Client, action consts.Handl
 		return fmt.Errorf("set controller reference error: %w", err)
 	}
 
-	if action == consts.HandleActionPublish {
-		log.FromContext(ctx).Info("creating deployment", "name", deployment.Name)
-		if err := k8s.CreateDeployment(ctx, cli, deployment); err != nil {
+	live := &appsv1.Deployment{}
+	err = apply.ManagedResourceReader(cli).Get(ctx, client.ObjectKeyFromObject(deployment), live)
+	if apierrors.IsNotFound(err) {
+		if err = cli.Create(ctx, deployment); err != nil {
 			return fmt.Errorf("create deployment error: %w", err)
 		}
 		return nil
 	}
-	if err := k8s.CreateOrPatchDeployment(ctx, cli, deployment); err != nil {
-		return fmt.Errorf("update deployment error: %w", err)
+	if err != nil {
+		return fmt.Errorf("get deployment error: %w", err)
 	}
-	return nil
+	return reconcileOperatorDeployment(ctx, cli, m, live, deployment.Spec)
+}
+
+// Publication, resume and drift repairs use the same ownership and merge rules.
+// The update retains the observed UID and resourceVersion. Never retry by name.
+func reconcileOperatorDeployment(ctx context.Context, cli client.Client, m *v1.MiddlewareOperator, live *appsv1.Deployment, desired appsv1.DeploymentSpec) error {
+	if live == nil || live.Name != m.Name {
+		return fmt.Errorf("unexpected primary deployment for %s", client.ObjectKeyFromObject(m))
+	}
+	live = live.DeepCopy()
+	live.SetGroupVersionKind(appsv1.SchemeGroupVersion.WithKind("Deployment"))
+	if err := apply.VerifyManagedIdentity(m, live); err != nil {
+		return err
+	}
+	return k8s.ReconcileDeploymentSpec(ctx, cli, live, desired)
 }
 
 // CompareDeployment compares the Deployment
@@ -109,5 +147,5 @@ func CompareDeployment(ctx context.Context, cli client.Client, deployment *appsv
 		return fmt.Errorf("unmarshal old deployment error: %w", err)
 	}
 
-	return k8s.ReconcileDeploymentSpec(ctx, cli, deployment, published.Spec)
+	return reconcileOperatorDeployment(ctx, cli, m, deployment, published.Spec)
 }

@@ -19,6 +19,7 @@ package apply
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
@@ -45,6 +46,10 @@ func intentLedgerName(owner client.Object, target *unstructured.Unstructured, co
 }
 
 type intentAttempt struct {
+	// The pre-image ignores status and server metadata. A rejected submit or a
+	// byte-equivalent business object is safe to replan after the RV fence.
+	BeforeDigest      string `json:"beforeDigest,omitempty"`
+	Rejected          bool   `json:"rejected,omitempty"`
 	ID                string `json:"id"`
 	AtomicWithdrawals bool   `json:"atomicWithdrawals,omitempty"`
 	// A matching operation on the target proves the atomic value was submitted
@@ -121,7 +126,7 @@ func ledgerConflict(name string) error {
 // A CAS guards every change of candidate; a UID/RV guard independently fences
 // the business write. Neither an annotation nor this process's memory is the
 // sole means of recovering an operation after its target request loses a response.
-func (w *ManagedResourceWriter) publishIntent(ctx context.Context, owner client.Object, live, after *unstructured.Unstructured, candidate, base, deletionBase *resourceIntent, previous *corev1.Secret, plan *DeclaredIntentMergeResult, converter managedfields.TypeConverter, check func() error) error {
+func (w *ManagedResourceWriter) publishIntent(ctx context.Context, owner client.Object, live, after *unstructured.Unstructured, candidate, base *resourceIntent, previous *corev1.Secret, plan *DeclaredIntentMergeResult, converter managedfields.TypeConverter, check func() error) error {
 	if live.GetUID() == "" || live.GetResourceVersion() == "" {
 		return managedWriteBlocked("intent publication requires resource UID and resourceVersion")
 	}
@@ -135,10 +140,18 @@ func (w *ManagedResourceWriter) publishIntent(ctx context.Context, owner client.
 	} else if len(plan.atomicReleases) > 0 {
 		candidate.Attempt.AtomicReleaseOperation = candidate.Attempt.ID
 	}
-	candidate.DeletionBase = deletionBase
+	// The previous *confirmed* intent is evidence, including on a schema
+	// change. The planner independently decides whether it authorizes deletion.
+	candidate.DeletionBase = base
+	if base == nil {
+		candidate.Attempt.BeforeDigest, err = businessDigest(live)
+		if err != nil {
+			return err
+		}
+	}
 	if base != nil {
 		candidate.PreviousSchemas = base.PreviousSchemas
-		if deletionBase != nil && base.versionSource != nil {
+		if base.versionSource != nil {
 			candidate.DeletionBase = base.versionSource
 		}
 	}
@@ -190,6 +203,20 @@ func (w *ManagedResourceWriter) publishIntent(ctx context.Context, owner client.
 	a[AnnotationResourceIntentOperation] = candidate.Attempt.ID
 	after.SetAnnotations(a)
 	if err := w.commitIntentPatch(ctx, live, after); err != nil {
+		// A 409 or 422 did not commit this business PATCH. Remember that fact
+		// under the same Secret RV. Never infer rejection from a timeout or a
+		// failed pointer installation following a successful POST.
+		if (apierrors.IsConflict(err) || apierrors.IsInvalid(err)) && !strings.HasPrefix(live.GetAnnotations()[AnnotationResourceIntentOperation], "create-") {
+			candidate.Attempt.Rejected = true
+			data, encodeErr := encodeResourceIntent(*candidate)
+			if encodeErr != nil {
+				return encodeErr
+			}
+			ledger.Data = data
+			if updateErr := w.Client.Update(ctx, ledger); updateErr != nil {
+				return fmt.Errorf("record rejected field transaction: %w", updateErr)
+			}
+		}
 		return err
 	}
 	if after.GetUID() != live.GetUID() {
@@ -234,6 +261,14 @@ func (w *ManagedResourceWriter) finishLedger(ctx context.Context, owner client.O
 	}
 	_, err = readIntentLedger(ledger, owner, live, candidate.Configuration)
 	return err
+}
+
+func businessDigest(live *unstructured.Unstructured) (string, error) {
+	raw, err := json.Marshal(intentObject(live).Object)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(raw)), nil
 }
 
 func (w *ManagedResourceWriter) resolvePendingIntent(ctx context.Context, owner client.Object, live, desired *unstructured.Unstructured, converter managedfields.TypeConverter, hash string, history resourceHistory) (*resourceIntent, error) {
@@ -331,6 +366,20 @@ func (w *ManagedResourceWriter) resolvePendingIntent(ctx context.Context, owner 
 		return &retryBase, nil
 	}
 	if !fenced && !sameDeclaration {
+		if identityOK && operation != pending.Attempt.ID {
+			if pending.Attempt.Rejected {
+				return base, nil
+			}
+			if pending.Attempt.BeforeDigest != "" {
+				digest, err := businessDigest(live)
+				if err != nil {
+					return nil, err
+				}
+				if digest == pending.Attempt.BeforeDigest {
+					return base, nil
+				}
+			}
+		}
 		// The POST succeeded, but the first pointer patch lost its RV race.
 		// There is no confirmed history to withdraw. Replan from live without
 		// promoting the unverified candidate or replaying its old patch.

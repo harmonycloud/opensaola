@@ -259,7 +259,7 @@ func deletePrimaryResource(ctx context.Context, cli client.Client, m *v1.Middlew
 	// if the API already forgot this resource or the delete must be retried.
 	watcher.ReleaseCRWatcherForMiddleware(ctx, m.Namespace, m.Name, cr)
 	synchronizer.StopSyncCustomResource(synchronizer.SyncCustomResourceSessionKey(m.Namespace, m.Name))
-	if err := client.IgnoreNotFound(k8s.DeleteCustomResource(ctx, cli, cr)); err != nil {
+	if err := apply.DeletePrimaryResource(ctx, cli, m, *gvk); err != nil {
 		log.FromContext(ctx).Error(err, "delete custom resource error")
 		return err
 	}
@@ -338,7 +338,7 @@ func buildCustomResource(ctx context.Context, cli client.Client, action consts.H
 		return diagnostic(watcherErr, "check the dynamic custom-resource watcher registration and informer logs", status.ObjectRef{})
 	}
 
-	go syncPrimaryStatus(ctx, cli, cr, m, "custom resource sync exited with error")
+	go syncPrimaryStatus(ctx, cli, cr, m.DeepCopy(), "custom resource sync exited with error")
 	return nil
 }
 

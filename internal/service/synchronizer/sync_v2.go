@@ -713,6 +713,10 @@ func SyncCustomResourceV2(ctx context.Context, cli client.Client, cr *unstructur
 		return err
 	}
 	if !owner {
+		// A package or baseline switch can change status rules without changing
+		// the primary CR. Reuse the existing subscription and recompute from the
+		// latest Middleware. Before registration, TriggerNow covers this join.
+		NotifyMiddleware(ns, mid.Name)
 		log.FromContext(ctx).Info("SyncCustomResourceV2 already running", "key", key, "gvk", cr.GroupVersionKind().String(), "cr", cr.GetName())
 		return nil
 	}

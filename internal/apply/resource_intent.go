@@ -182,7 +182,7 @@ func (w *ManagedResourceWriter) preflightResourceIntent(ctx context.Context, own
 // A matching name or generic field-manager name is never sufficient.
 func verifyIntentIdentity(owner client.Object, live, desired *unstructured.Unstructured, configuration string) error {
 	if configuration == "" {
-		return verifyManagedIdentity(owner, live)
+		return VerifyManagedIdentity(owner, live)
 	}
 	if owner.GetUID() == "" || live.GetUID() == "" || live.GetDeletionTimestamp() != nil {
 		return managedIdentityError(owner, live, configuration, "invalid configuration resource identity: owner UID=%q, resource UID=%q, resource deleting=%t",
@@ -194,7 +194,7 @@ func verifyIntentIdentity(owner client.Object, live, desired *unstructured.Unstr
 			identityMarkerMismatch("annotation", v1.LabelConfigurations, annotations[v1.LabelConfigurations], configuration))
 	}
 	if ref := metav1.GetControllerOf(live); ref != nil {
-		if err := verifyManagedIdentity(owner, live); err != nil {
+		if err := VerifyManagedIdentity(owner, live); err != nil {
 			return fmt.Errorf("%w; configuration=%q", err, configuration)
 		}
 		if uid := annotations[v1.AnnotationConfigurationOwnerUID]; uid != "" && uid != string(owner.GetUID()) {
@@ -382,7 +382,7 @@ func (w *ManagedResourceWriter) initializeResourceIntent(ctx context.Context, ow
 		}
 		if err == nil {
 			candidate := newIntentCandidate(owner, current, input, effective, configuration, hash, nil)
-			err = w.publishIntent(ctx, owner, current, current.DeepCopy(), candidate, base, base, history.secret, plan, converter, nil)
+			err = w.publishIntent(ctx, owner, current, current.DeepCopy(), candidate, base, history.secret, plan, converter, nil)
 		}
 		if !apierrors.IsConflict(err) {
 			return err
@@ -481,42 +481,64 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 		mode = retryAfterAtomicRelease
 	}
 	liveInput := intentObject(live)
-	mergeLive := liveInput
-	var preserved []string
-	var legacyChecks, legacyReleases []DeclaredDeletionCheck
-	if record != nil && record.Version == 1 && !schemaRebase {
-		// Old opaque lists were atomic. A policy upgrade must not retrospectively
-		// invent ownership of their individual members or fields. First apply
-		// only deletions justified by the old policy, then overlay declarations.
-		legacy, planErr := planLegacyResourceIntentDeletions(converter, before, mergeLive, effectiveInput, protected, mode)
-		if planErr != nil {
-			return planErr
+	var approval *FieldConflict
+	review := conflictReview{owner: owner, live: live, desired: input, configuration: configuration, schemaHash: schemaHash, base: record}
+	// Retry planning at most once with precisely the reviewed withdrawal.
+	var plan *DeclaredIntentMergeResult
+	for {
+		mergeLive := liveInput
+		baseline := before
+		var legacy *DeclaredIntentMergeResult
+		if record != nil && record.Version == 1 && !schemaRebase {
+			// Only the historical policy may authorize v1 withdrawals.
+			legacy, err = planLegacyResourceIntentDeletions(converter, baseline, mergeLive, effectiveInput, protected, mode)
+			if err != nil {
+				return err
+			}
+			baseline, mergeLive = nil, legacy.Object
 		}
-		if err := legacy.DeletionConflictError(); err != nil {
+		plan, err = planDeclaredResourceIntent(converter, baseline, mergeLive, effectiveInput, input, protected, mode)
+		if err != nil {
 			return err
 		}
-		mergeLive = legacy.Object
-		preserved = append(preserved, legacy.PreservedExternal...)
-		legacyChecks = legacy.DeletionChecks
-		legacyReleases = legacy.atomicReleases
-		before = nil
-	}
-	plan, err := planDeclaredResourceIntent(converter, before, mergeLive, effectiveInput, input, protected, mode)
-	if err != nil {
-		return err
-	}
-	if schemaRebase {
-		if err := validateSchemaRebasePlan(converter, plan, mergeLive, record.Desired); err != nil {
+		if legacy != nil {
+			plan.BlockedDeletions = append(plan.BlockedDeletions, legacy.BlockedDeletions...)
+			plan.PreservedExternal = append(plan.PreservedExternal, legacy.PreservedExternal...)
+			plan.DeletionChecks = append(plan.DeletionChecks, legacy.DeletionChecks...)
+			plan.atomicReleases = append(plan.atomicReleases, legacy.atomicReleases...)
+		}
+		if blocked := plan.DeletionConflictError(); blocked != nil {
+			if approval != nil || adopting {
+				return blocked
+			}
+			before, approval, err = review.resolveDeletion(converter, before, plan, blocked)
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		proof := record
+		if approval != nil {
+			copy := *record
+			copy.Desired = before
+			proof = &copy
+		}
+		if err := w.preserveAtomicFields(ctx, owner, converter, plan, mergeLive, proof, schemaRebase); err != nil {
+			var loss *atomicFieldLoss
+			if errors.As(err, &loss) {
+				return review.describe(err, loss.path, "Replace")
+			}
 			return err
 		}
+		break
 	}
-	if err := plan.DeletionConflictError(); err != nil {
-		return err
+	// Verify a retained field on both dry-run and the actual write without
+	// adding the field to the next declaration.
+	if approval != nil && approval.retained != nil {
+		plan.assertions = append(plan.assertions, *approval.retained)
 	}
 	merged := plan.Object
-	preserved = append(preserved, plan.PreservedExternal...)
-	plan.DeletionChecks = append(plan.DeletionChecks, legacyChecks...)
-	plan.atomicReleases = append(plan.atomicReleases, legacyReleases...)
+	preserved := plan.PreservedExternal
 	if err := plan.Validate(converter, merged); err != nil {
 		return err
 	}
@@ -556,6 +578,9 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 	}
 	after.SetLabels(labels)
 	var check func() error
+	if approval != nil {
+		check = func() error { return w.verifyApproval(ctx, owner, approval) }
+	}
 	if adopting {
 		adoptConfigurationReferences(after, live, desired)
 		if err := verifyIntentIdentity(owner, after, desired, configuration); err != nil {
@@ -587,14 +612,7 @@ func (w *ManagedResourceWriter) reconcileResourceIntent(ctx context.Context, own
 		return err
 	}
 	candidate := newIntentCandidate(owner, live, input, effective, configuration, schemaHash, preserved)
-	deletionBase := record
-	if schemaRebase {
-		// A changed schema is a new interpretation of the same live object. The
-		// old declaration remains visible in the record, but it cannot authorize
-		// deletion under the new merge topology.
-		deletionBase = nil
-	}
-	if err := w.publishIntent(ctx, owner, live, after, candidate, record, deletionBase, previous, plan, converter, check); err != nil {
+	if err := w.publishIntent(ctx, owner, live, after, candidate, record, previous, plan, converter, check); err != nil {
 		return err
 	}
 	if record == nil {
@@ -665,6 +683,9 @@ type intentRecorderKey struct{}
 
 // WithResourceIntentEvents attaches the owning controller's recorder to writes.
 func WithResourceIntentEvents(ctx context.Context, recorder record.EventRecorder) context.Context {
+	if recorder == nil {
+		return ctx
+	}
 	return context.WithValue(ctx, intentRecorderKey{}, recorder)
 }
 

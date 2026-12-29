@@ -145,7 +145,7 @@ func TestOperatorFinalizerRetriesCleanup(t *testing.T) {
 	g.Expect(ok).To(BeTrue())
 	r.Client = interceptor.NewClient(watchClient, interceptor.Funcs{
 		Delete: func(ctx context.Context, next client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-			if _, ok := obj.(*appsv1.Deployment); ok {
+			if obj.GetObjectKind().GroupVersionKind() == appsv1.SchemeGroupVersion.WithKind("Deployment") {
 				return interrupted
 			}
 			return next.Delete(ctx, obj, opts...)

@@ -62,6 +62,19 @@ func TestSchemaMigrationOnAPIServer(t *testing.T) {
 	preserve := true
 	props["extensions"] = ext.JSONSchemaProps{Type: "object", XPreserveUnknownFields: &preserve}
 	props["settings"] = ext.JSONSchemaProps{Type: "object", AdditionalProperties: &ext.JSONSchemaPropsOrBool{Allows: true, Schema: &ext.JSONSchemaProps{Type: "string"}}}
+	atomic := "atomic"
+	atomicMap := props["settings"]
+	atomicMap.XMapType = &atomic
+	props["options"], props["workers"], props["stable"] = props["settings"], props["containers"], atomicMap
+	// A key other than "name" is lost when a list returns to an untyped CRD.
+	containers := props["containers"]
+	routes := containers.DeepCopy()
+	routes.XListMapKeys = []string{"id"}
+	routes.Items.Schema.Required = []string{"id"}
+	routes.Items.Schema.Properties["id"] = ext.JSONSchemaProps{Type: "string"}
+	extensions := props["extensions"]
+	extensions.Properties = map[string]ext.JSONSchemaProps{"routes": *routes}
+	props["extensions"] = extensions
 	env := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases")}, CRDs: []*ext.CustomResourceDefinition{crd, redisCRD}, ErrorIfCRDPathMissing: true}
 	cfg, err := env.Start()
 	if err != nil {
@@ -156,6 +169,49 @@ func TestSchemaMigrationOnAPIServer(t *testing.T) {
 	redisLive := redis.get()
 	redis.set(redisLive, "external", "spec", "externalField")
 	redis.update(redisLive)
+	// The old package wrote this path, but never declared the operations
+	// annotation. A new CRD now requires replacing the entire pod list.
+	pod := func(image string, annotated bool) []any {
+		item := map[string]any{"initImage": image}
+		if annotated {
+			item["annotations"] = map[string]any{"example.com/ops": "keep"}
+		}
+		return []any{item}
+	}
+	newRedis := func(extra bool) *deletionAPIFixture {
+		f := newDeletionAPIFixture(t, ctx, cli, resolver, redisSchemaGVK, namespace.Name)
+		f.set(f.desired, pod("old", false), "spec", "pod")
+		f.publish()
+		if extra {
+			live := f.get()
+			f.set(live, pod("old", true), "spec", "pod")
+			f.update(live)
+		}
+		return f
+	}
+	clean, annotated, unchanged := newRedis(false), newRedis(true), newRedis(true)
+	beforeChange := func(field string, initial, observed, target any) *deletionAPIFixture {
+		f := newCR()
+		f.set(f.desired, initial, "spec", field)
+		f.publish()
+		if observed != nil {
+			live := f.get()
+			f.set(live, observed, "spec", field)
+			f.update(live)
+		}
+		f.set(f.desired, target, "spec", field)
+		return f
+	}
+	oldSettings, newSettings := map[string]any{"a": "1"}, map[string]any{"a": "3"}
+	extraSettings := map[string]any{"a": "1", "b": "2"}
+	partial := beforeChange("options", oldSettings, extraSettings, newSettings)
+	stable := beforeChange("stable", extraSettings, nil, newSettings)
+	worker := map[string]any{"name": "one", "image": "old"}
+	workers := beforeChange("workers", []any{worker}, []any{worker, map[string]any{"name": "extra"}}, []any{map[string]any{"name": "one", "image": "new"}})
+	route := map[string]any{"id": "one", "image": "old"}
+	rollback := beforeChange("extensions", map[string]any{"routes": []any{route}},
+		map[string]any{"routes": []any{route, map[string]any{"id": "external"}}},
+		map[string]any{"routes": []any{map[string]any{"id": "one", "image": "new"}}})
 	for _, f := range []*deletionAPIFixture{steady, conflict} {
 		f.set(f.desired, map[string]any{"b": "2"}, "spec", "settings")
 		f.publish()
@@ -214,9 +270,11 @@ func TestSchemaMigrationOnAPIServer(t *testing.T) {
 		root.Properties["spec"].Properties["c"] = ext.JSONSchemaProps{Type: "string"}
 		extensions := root.Properties["spec"].Properties["extensions"]
 		textMap := props["settings"]
-		atomicMap := textMap
-		atomic := "atomic"
-		atomicMap.XMapType = &atomic
+		fields := root.Properties["spec"].Properties
+		fields["options"] = atomicMap
+		list := fields["workers"]
+		list.XListType, list.XListMapKeys = &atomic, nil
+		fields["workers"] = list
 		extensions.Properties = map[string]ext.JSONSchemaProps{"flag": {Type: "boolean"}, "options": textMap, "atomicOptions": atomicMap}
 		root.Properties["spec"].Properties["extensions"] = extensions
 	})
@@ -237,8 +295,66 @@ func TestSchemaMigrationOnAPIServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range []*deletionAPIFixture{steady, pending, conflict, noop, legacy, uncommitted, pendingDeletion, redis} {
+	for _, f := range []*deletionAPIFixture{steady, pending, conflict, noop, legacy, uncommitted, pendingDeletion, redis, partial, stable, workers, rollback} {
 		f.writer.IntentSchemas = restarted
+	}
+	for f, path := range map[*deletionAPIFixture]string{workers: ".spec.workers", rollback: ".spec.extensions.routes"} {
+		live := f.get()
+		requireError(f.apply(), path)
+		f.assertUnchanged(live)
+	}
+	partial.publish()
+	if got, _, _ := unstructured.NestedStringMap(partial.get().Object, "spec", "options"); !reflect.DeepEqual(got, map[string]string{"a": "3", "b": "2"}) {
+		t.Fatalf("external map entry lost: %v", got)
+	}
+	// An explicitly retained extra member and a new trailing member are safe.
+	retained := []any{map[string]any{"name": "one", "image": "new"}, map[string]any{"name": "extra"}, map[string]any{"name": "added"}}
+	workers.set(workers.desired, retained, "spec", "workers")
+	workers.publish()
+	if got, _, err := unstructured.NestedSlice(workers.get().Object, "spec", "workers"); err != nil || !reflect.DeepEqual(got, retained) {
+		t.Fatalf("retry with an extra member = %v, %v", got, err)
+	}
+	// A change elsewhere in the CRD must not prevent a compatible whole-field update.
+	stable.publish()
+	if got, _, err := unstructured.NestedMap(stable.get().Object, "spec", "stable"); err != nil || !reflect.DeepEqual(got, newSettings) {
+		t.Fatalf("compatible atomic update = %v, %v", got, err)
+	}
+	for _, f := range []*deletionAPIFixture{clean, annotated, unchanged} {
+		f.writer.IntentSchemas = restarted
+		f.set(f.desired, "updated", "spec", "setting")
+	}
+	clean.set(clean.desired, pod("new", false), "spec", "pod")
+	clean.publish()
+	unchanged.publish()
+	for f, want := range map[*deletionAPIFixture][]any{clean: pod("new", false), unchanged: pod("old", true)} {
+		got, _, err := unstructured.NestedSlice(f.get().Object, "spec", "pod")
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("rebased pod = %v, want %v, err = %v", got, want, err)
+		}
+	}
+	annotated.set(annotated.desired, pod("new", false), "spec", "pod")
+	annotated.publish()
+	for _, f := range []*deletionAPIFixture{annotated, unchanged} {
+		// Moving to the new model in a separate edit must not change the outcome.
+		f.set(f.desired, pod("newer", false), "spec", "pod")
+		f.publish()
+		got := f.get()
+		if items, _, _ := unstructured.NestedSlice(got.Object, "spec", "pod"); !reflect.DeepEqual(items, pod("newer", true)) {
+			t.Fatalf("lost live annotation: %v", items)
+		}
+		h, _, err := f.writer.loadResourceIntent(ctx, f.owner, got, "")
+		if err != nil || h == nil || h.Attempt != nil {
+			t.Fatalf("missing confirmed history: %v", err)
+		}
+		if items, _, _ := unstructured.NestedSlice(h.Desired.Object, "spec", "pod"); !reflect.DeepEqual(items, pod("newer", false)) {
+			t.Fatalf("acquired external annotation: %v", items)
+		}
+	}
+	// A later explicit declaration can still adopt the annotation.
+	annotated.set(annotated.desired, pod("new", true), "spec", "pod")
+	annotated.publish()
+	if got, _, err := unstructured.NestedSlice(annotated.get().Object, "spec", "pod"); err != nil || !reflect.DeepEqual(got, pod("new", true)) {
+		t.Fatalf("retry lost the annotation or the image change: %v, %v", got, err)
 	}
 	for _, f := range []*deletionAPIFixture{steady, conflict} {
 		f.set(f.desired, "changed", "spec", "setting")
@@ -271,11 +387,14 @@ func TestSchemaMigrationOnAPIServer(t *testing.T) {
 		t.Fatalf("schema rebase did not apply the current declaration: %q", got)
 	}
 	opaque.set(opaque.desired, map[string]any{"flag": false, "options": map[string]any{"ours": "changed"}, "atomicOptions": map[string]any{"ours": "changed"}}, "spec", "extensions")
+	opaque.publish()
+	if got, _, _ := unstructured.NestedString(opaque.get().Object, "spec", "extensions", "atomicOptions", "external"); got != "keep" {
+		t.Fatalf("lost supplemental setting: %q", got)
+	}
 	pre := opaque.get()
+	unstructured.RemoveNestedField(opaque.desired.Object, "spec", "extensions", "atomicOptions")
 	requireError(opaque.apply(), "spec.extensions.atomicOptions")
 	opaque.assertUnchanged(pre)
-	unstructured.RemoveNestedField(opaque.desired.Object, "spec", "extensions", "atomicOptions")
-	opaque.publish()
 	if got, _, _ := unstructured.NestedString(opaque.get().Object, "spec", "extensions", "options", "external"); got != "keep" {
 		t.Fatalf("granular overlay removed external value: %q", got)
 	}
@@ -341,6 +460,8 @@ func TestSchemaMigrationOnAPIServer(t *testing.T) {
 		delete(root.Properties, "status")
 		delete(root.Properties["spec"].Properties, "c")
 		root.Properties["spec"].Properties["extensions"] = props["extensions"]
+		root.Properties["spec"].Properties["options"] = props["options"]
+		root.Properties["spec"].Properties["workers"] = props["workers"]
 	})
 	hashWhen(typedDeletionGVK, func(s string) bool { return s == base })
 	pending.publish()

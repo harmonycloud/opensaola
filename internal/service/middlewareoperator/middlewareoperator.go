@@ -32,11 +32,13 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/middlewareconfiguration"
 	"github.com/harmonycloud/opensaola/internal/service/status"
 	"github.com/harmonycloud/opensaola/pkg/tools"
+	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -297,7 +299,7 @@ func HandleResource(ctx context.Context, cli client.Client, action consts.Handle
 			)
 		}
 		// Deployment deletion only needs name/namespace
-		if err := client.IgnoreNotFound(k8s.DeleteDeployment(ctx, cli, rendered.Name, rendered.Namespace)); err != nil {
+		if err := apply.DeletePrimaryResource(ctx, cli, rendered, appsv1.SchemeGroupVersion.WithKind("Deployment")); err != nil {
 			return fmt.Errorf("delete deployment error: %w", err)
 		}
 		return nil
@@ -309,6 +311,10 @@ func HandleResource(ctx context.Context, cli client.Client, action consts.Handle
 	}
 	if err := TemplateParseWithBaseline(ctx, cli, rendered); err != nil {
 		log.FromContext(ctx).Error(err, "template parse with baseline error")
+		return err
+	}
+	if err := checkPrimaryDeployment(ctx, cli, rendered); err != nil {
+		status.GetCondition(ctx, &rendered.Status.Conditions, v1.CondTypeApplyOperator).Failed(ctx, err.Error(), rendered.Generation)
 		return err
 	}
 	if err := handleExtraResource(ctx, cli, action, rendered); err != nil {

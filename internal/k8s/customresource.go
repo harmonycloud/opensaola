@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"strings"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,11 +42,6 @@ func IsCRDNotInstalled(err error) bool {
 	errMsg := err.Error()
 	return strings.Contains(errMsg, "the server could not find the requested resource") ||
 		strings.Contains(errMsg, "no matches for kind")
-}
-
-// DeleteCustomResource deletes a CustomResource.
-func DeleteCustomResource(ctx context.Context, cli client.Client, cr *unstructured.Unstructured) error {
-	return cli.Delete(ctx, cr, client.PropagationPolicy(metav1.DeletePropagationBackground))
 }
 
 // GetCustomResource retrieves a CustomResource.

@@ -24,11 +24,13 @@ import (
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/k8s"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -94,6 +96,85 @@ func readyEnvtestOperator(t *testing.T) (*MiddlewareOperatorReconciler, *v1.Midd
 	return r, createReadyOperator(t, r, ns.Name, ns.Name)
 }
 
+const operatorUIDAnnotation = "middleware.cn/operator-uid"
+
+func legacyClusterRBAC(t *testing.T, r *MiddlewareOperatorReconciler, name string) []client.Object {
+	t.Helper()
+	g := NewWithT(t)
+	pair := []client.Object{&rbacv1.ClusterRole{}, &rbacv1.ClusterRoleBinding{}}
+	for _, obj := range pair {
+		g.Expect(r.Get(t.Context(), client.ObjectKey{Name: name}, obj)).To(Succeed())
+		delete(obj.GetAnnotations(), operatorUIDAnnotation)
+		g.Expect(r.Update(t.Context(), obj)).To(Succeed())
+	}
+	return pair
+}
+
+func TestOperatorDeleteRetriesLegacyRBACBeforeRecreation(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	r, mo := readyEnvtestOperator(t)
+	key := client.ObjectKeyFromObject(mo)
+	global := client.ObjectKey{Name: mo.Name}
+	pair := legacyClusterRBAC(t, r, mo.Name)
+	original := mo.UID
+	g.Expect(r.Delete(ctx, mo)).To(Succeed())
+	api, ok := r.Client.(client.WithWatch)
+	g.Expect(ok).To(BeTrue())
+	r.Client = interceptor.NewClient(api, interceptor.Funcs{
+		Delete: func(ctx context.Context, next client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*rbacv1.ClusterRoleBinding); ok {
+				return errors.New("interrupted binding delete")
+			}
+			return next.Delete(ctx, obj, opts...)
+		},
+	})
+	req := reconcile.Request{NamespacedName: key}
+	_, err := r.Reconcile(ctx, req)
+	g.Expect(err).To(MatchError(ContainSubstring("interrupted binding delete")))
+	g.Expect(api.Get(ctx, key, mo)).To(Succeed())
+	g.Expect(mo.DeletionTimestamp).NotTo(BeNil())
+	g.Expect(mo.Finalizers).To(ContainElement(v1.FinalizerMiddlewareOperator))
+	g.Expect(apierrors.IsNotFound(api.Get(ctx, global, &rbacv1.ClusterRole{}))).To(BeTrue())
+	binding := &rbacv1.ClusterRoleBinding{}
+	g.Expect(api.Get(ctx, global, binding)).To(Succeed())
+	g.Expect(binding.UID).To(Equal(pair[1].GetUID()))
+	g.Expect(binding.Annotations).To(HaveKeyWithValue(operatorUIDAnnotation, string(original)))
+	for _, obj := range []client.Object{&corev1.ServiceAccount{}, &appsv1.Deployment{}} {
+		g.Expect(api.Get(ctx, key, obj)).To(Succeed())
+		g.Expect(obj.GetDeletionTimestamp()).To(BeNil())
+	}
+
+	// The next reconciler has no cached MO or ClusterRole to consult.
+	k8s.MiddlewareOperatorCache.Delete(key.String())
+	r = &MiddlewareOperatorReconciler{Client: api, Scheme: api.Scheme(), Recorder: record.NewFakeRecorder(64)}
+	_, err = r.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(apierrors.IsNotFound(api.Get(ctx, global, binding))).To(BeTrue())
+	for _, obj := range []client.Object{&v1.MiddlewareOperator{}, &corev1.ServiceAccount{}, &appsv1.Deployment{}} {
+		g.Expect(apierrors.IsNotFound(api.Get(ctx, key, obj))).To(BeTrue(), "%T", obj)
+	}
+
+	replacement := &v1.MiddlewareOperator{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, Labels: mo.Labels},
+		Spec:       mo.Spec,
+	}
+	g.Expect(api.Create(ctx, replacement)).To(Succeed())
+	g.Expect(replacement.UID).NotTo(Equal(original))
+	for range 2 { // Finalizer, then publication.
+		_, err = r.Reconcile(ctx, req)
+		g.Expect(err).NotTo(HaveOccurred())
+	}
+	g.Expect(api.Get(ctx, key, replacement)).To(Succeed())
+	g.Expect(replacement.Status.State).To(Equal(v1.StateAvailable))
+	for _, obj := range pair {
+		uid := obj.GetUID()
+		g.Expect(api.Get(ctx, global, obj)).To(Succeed())
+		g.Expect(obj.GetUID()).NotTo(Equal(uid))
+		g.Expect(obj.GetAnnotations()).To(HaveKeyWithValue(operatorUIDAnnotation, string(replacement.UID)))
+	}
+}
+
 func TestOperatorDowngradeAdoptsLegacyClusterRBAC(t *testing.T) {
 	g := NewWithT(t)
 	ctx := t.Context()
@@ -108,14 +189,8 @@ func TestOperatorDowngradeAdoptsLegacyClusterRBAC(t *testing.T) {
 	// Deployment labels at the original version and did not mark cluster RBAC.
 	dep.Labels[v1.LabelPackageName], dep.Labels[v1.LabelPackageVersion] = target.Name, "0"
 	g.Expect(r.Update(ctx, dep)).To(Succeed())
-	const owner = "middleware.cn/operator-uid"
 	global := client.ObjectKey{Name: mo.Name}
-	pair := []client.Object{&rbacv1.ClusterRole{}, &rbacv1.ClusterRoleBinding{}}
-	for _, obj := range pair {
-		g.Expect(r.Get(ctx, global, obj)).To(Succeed())
-		delete(obj.GetAnnotations(), owner)
-		g.Expect(r.Update(ctx, obj)).To(Succeed())
-	}
+	pair := legacyClusterRBAC(t, r, mo.Name)
 
 	// Interrupt the switch after the role is marked but before the binding
 	// changes. The next reconcile must finish from the same pending request.
@@ -146,7 +221,7 @@ func TestOperatorDowngradeAdoptsLegacyClusterRBAC(t *testing.T) {
 		uid := obj.GetUID()
 		g.Expect(r.Get(ctx, global, obj)).To(Succeed())
 		g.Expect(obj.GetUID()).To(Equal(uid))
-		g.Expect(obj.GetAnnotations()).To(HaveKeyWithValue(owner, string(mo.UID)))
+		g.Expect(obj.GetAnnotations()).To(HaveKeyWithValue(operatorUIDAnnotation, string(mo.UID)))
 		g.Expect(obj.GetLabels()).To(HaveKeyWithValue(v1.LabelPackageName, target.Name))
 	}
 	g.Expect(r.Get(ctx, key, dep)).To(Succeed())

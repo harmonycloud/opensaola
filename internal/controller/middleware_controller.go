@@ -321,13 +321,9 @@ func (r *MiddlewareReconciler) deleteMiddleware(ctx context.Context, mid *v1.Mid
 		logger.Info("Middleware delete cleanup skipped because no managed resources were created",
 			"warning", true, "finalizer_action", "remove", "cleanup_result", cleanupResult, "resolve_error", err.Error())
 	} else if err := middleware.HandleResource(ctx, r.Client, consts.HandleActionDelete, resolved); err != nil {
-		if !middleware.CanSkipDeleteCleanup(resolved) {
-			logger.Error(err, "Middleware cleanup failed", "finalizer_action", "keep", "cleanup_result", "error")
-			return err
-		}
-		cleanupResult = "skipped"
-		logger.Info("Middleware delete cleanup skipped after cleanup error because no managed resources were created",
-			"warning", true, "finalizer_action", "remove", "cleanup_result", cleanupResult, "cleanup_error", err.Error())
+		logger.Error(err, "Middleware cleanup failed", "finalizer_action", "keep", "cleanup_result", "error")
+		r.Recorder.Event(mid, "Warning", "CleanupFailed", err.Error())
+		return err
 	}
 
 	err = removeOwnerFinalizer(ctx, r.Client, mid, v1.FinalizerMiddleware, func() (client.Object, error) {

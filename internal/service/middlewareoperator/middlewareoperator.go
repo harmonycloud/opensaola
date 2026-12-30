@@ -32,13 +32,11 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/harmonycloud/opensaola/api/v1"
-	"github.com/harmonycloud/opensaola/internal/apply"
 	"github.com/harmonycloud/opensaola/internal/k8s"
 	"github.com/harmonycloud/opensaola/internal/service/consts"
 	"github.com/harmonycloud/opensaola/internal/service/middlewareconfiguration"
 	"github.com/harmonycloud/opensaola/internal/service/status"
 	"github.com/harmonycloud/opensaola/pkg/tools"
-	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -260,10 +258,14 @@ func HandleResource(ctx context.Context, cli client.Client, action consts.Handle
 	if m == nil {
 		return fmt.Errorf("middleware operator is nil")
 	}
+	if action == consts.HandleActionDelete {
+		_, err := DeleteResources(ctx, cli, m, nil)
+		return err
+	}
 	rendered := m.DeepCopy()
 	rendered.SetGroupVersionKind(v1.GroupVersion.WithKind("MiddlewareOperator"))
 	defer func() { m.Status = rendered.Status }()
-	if action != consts.HandleActionDelete && v1.IsReconcileSuspended(rendered.GetAnnotations()) {
+	if v1.IsReconcileSuspended(rendered.GetAnnotations()) {
 		log.FromContext(ctx).Info("skipping MiddlewareOperator child-resource reconciliation because it is suspended",
 			"name", rendered.Name,
 			"namespace", rendered.Namespace,
@@ -271,38 +273,8 @@ func HandleResource(ctx context.Context, cli client.Client, action consts.Handle
 		)
 		return nil
 	}
-	if action == consts.HandleActionDelete && IsNoOperatorResource(rendered) {
-		return nil
-	}
 	if err := skipNoOperatorResource(ctx, cli, rendered); err != nil {
 		return err
-	}
-
-	if action == consts.HandleActionDelete {
-		if err := hydrateDeleteContext(ctx, cli, rendered); err != nil {
-			return fmt.Errorf("hydrate delete context error: %w", err)
-		}
-		// Delete path: avoid relying on full template rendering (only need to locate name/namespace)
-		if err := handleExtraResource(ctx, cli, action, rendered); err != nil {
-			return err
-		}
-		// RBAC deletion is best-effort (historical behavior: delete does not report condition)
-		if err := handleRBAC(ctx, cli, action, rendered); err != nil {
-			log.FromContext(ctx).Info("MiddlewareOperator failed to delete RBAC, continuing with subsequent cleanup",
-				"warning", true,
-				"name", rendered.Name,
-				"namespace", rendered.Namespace,
-				"packageName", rendered.GetLabels()[v1.LabelPackageName],
-				"permissionScope", rendered.Spec.PermissionScope,
-				"permissions", len(rendered.Spec.Permissions),
-				"err", err.Error(),
-			)
-		}
-		// Deployment deletion only needs name/namespace
-		if err := apply.DeletePrimaryResource(ctx, cli, rendered, appsv1.SchemeGroupVersion.WithKind("Deployment")); err != nil {
-			return fmt.Errorf("delete deployment error: %w", err)
-		}
-		return nil
 	}
 
 	conditionChecked := status.GetCondition(ctx, &rendered.Status.Conditions, v1.CondTypeChecked)
@@ -368,8 +340,7 @@ func hydrateDeleteContext(ctx context.Context, cli client.Client, m *v1.Middlewa
 		}
 		rendered, err := tools.TemplateParse(ctx, perm.ServiceAccountName, values)
 		if err != nil {
-			log.FromContext(ctx).Info("render permission ServiceAccountName failed", "warning", true, "err", err)
-			continue
+			return fmt.Errorf("render RBAC service account name: %w", err)
 		}
 		perm.ServiceAccountName = strings.TrimSpace(rendered)
 	}

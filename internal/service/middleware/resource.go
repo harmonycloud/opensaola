@@ -19,6 +19,7 @@ package middleware
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -39,6 +40,7 @@ import (
 	"github.com/harmonycloud/opensaola/internal/service/middlewareconfiguration"
 	"github.com/harmonycloud/opensaola/internal/service/status"
 	"github.com/harmonycloud/opensaola/internal/service/watcher"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -107,6 +109,12 @@ func HandleResource(ctx context.Context, cli client.Client, action consts.Handle
 	if action == consts.HandleActionDelete {
 		baseline, err := hydrateDeleteContext(ctx, cli, m)
 		if err != nil {
+			// An invalid initial reference can fail before there was a publication.
+			// Only a missing definition qualifies, never a failed API request.
+			if (apierrors.IsNotFound(err) || errors.Is(err, middlewarebaseline.ErrNotFound)) && CanSkipDeleteCleanup(m) {
+				log.FromContext(ctx).Info("Skipping cleanup for unpublished Middleware with missing baseline", "baseline", m.Spec.Baseline)
+				return nil
+			}
 			return fmt.Errorf("hydrate delete context error: %w", err)
 		}
 		log.FromContext(ctx).Info("start executing Middleware delete cleanup",

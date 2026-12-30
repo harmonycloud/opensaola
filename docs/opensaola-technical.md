@@ -1266,22 +1266,18 @@ HandleResource(Delete)
 
 ### 9.1 Middleware 删除
 
-当 Middleware 被删除时（在 Reconcile 中检测到 NotFound）：
-1. 从 `MiddlewareCache` 获取缓存副本
-2. 调用 `HandleResource(Delete)`：
-   - 倒序删除 MiddlewareConfigurations 创建的额外资源
-   - 删除 CustomResource
-3. 清除缓存
+控制器收到带删除时间戳的 MID 后，从当前对象解析清理所需的包和基线信息。只有旧对象缺少定位字段时才尝试用缓存补齐。
+
+1. 根据发布清单或旧版资源标记清理 Configuration 管理的资源，再按归属核对并删除主 CR。
+2. 读取或清理资源失败时保留 finalizer 并重试。缺少成功状态不能证明资源从未创建。只有清理开始前缺少必要的定位信息或基线、且没有发布尝试或已写入资源的记录时，才允许跳过清理。
+3. 完成后移除 finalizer 并清除缓存。
 
 ### 9.2 MiddlewareOperator 删除
 
-当 MiddlewareOperator 被删除时：
-1. 从 `MiddlewareOperatorCache` 获取缓存副本
-2. 调用 `HandleResource(Delete)`：
-   - 倒序删除额外资源
-   - 删除 RBAC 资源（SA、Role/ClusterRole、RB/CRB）
-   - 删除 Deployment
-3. 清除缓存
+1. 使用当前 MO 的身份核对权限资源。对于可以确认归属的旧版 ClusterRole 和 ClusterRoleBinding，先写入 `middleware.cn/operator-uid`，使中断后的重试仍能识别原对象。
+2. 清理 Configuration 管理的资源，再按 UID 和资源版本删除受管角色、绑定和 ServiceAccount，最后删除主 Deployment。已不存在的目标按清理完成处理。
+3. RBAC 读取、标记或删除失败时产生 `RBACCleanupFailed`，保留 finalizer 并重试。其他清理步骤失败同样保留 finalizer。归属其他对象或证据不足的权限资源予以保留，分别记录 `RBACResourcePreserved` 或 `RBACOwnershipUnknown`。
+4. 清理完成后移除 finalizer 并清除缓存。若有意保留了权限资源，完成事件为 `DeletedWithPreservedRBAC`。
 
 ### 9.3 MiddlewarePackage 卸载
 

@@ -19,6 +19,7 @@ package middlewarebaseline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
@@ -51,6 +52,9 @@ func Check(ctx context.Context, cli client.Client, m *v1.MiddlewareBaseline) err
 
 var BaselineCache = cache.New[string, v1.MiddlewareBaseline](0)
 
+// ErrNotFound means the requested baseline was absent even from the package.
+var ErrNotFound = errors.New("middleware baseline not found")
+
 func Get(ctx context.Context, cli client.Client, name, pkgName string) (v1.MiddlewareBaseline, error) {
 	return packages.CachedLoader[v1.MiddlewareBaseline, *v1.MiddlewareBaseline]{
 		Cache:      BaselineCache,
@@ -59,7 +63,7 @@ func Get(ctx context.Context, cli client.Client, name, pkgName string) (v1.Middl
 			return packages.FindByName(ctx, cli, p, n, packages.GetMiddlewareBaselines)
 		},
 		NotFoundError: func(n, _ string) error {
-			return fmt.Errorf("middlewarebaseline %s not found", n)
+			return fmt.Errorf("%w: %s", ErrNotFound, n)
 		},
 	}.Get(ctx, cli, name, pkgName)
 }

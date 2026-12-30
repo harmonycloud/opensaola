@@ -252,7 +252,8 @@ func (r *MiddlewareOperatorReconciler) deleteMiddlewareOperator(ctx context.Cont
 		return err
 	}
 	resolved.SetGroupVersionKind(v1.GroupVersion.WithKind("MiddlewareOperator"))
-	if err := middlewareoperator.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, consts.HandleActionDelete, resolved); err != nil {
+	preserved, err := middlewareoperator.DeleteResources(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, resolved, r.Recorder)
+	if err != nil {
 		logger.Error(err, "MiddlewareOperator cleanup failed", "finalizer_action", "pending", "cleanup_result", "error")
 		return err
 	}
@@ -265,8 +266,12 @@ func (r *MiddlewareOperatorReconciler) deleteMiddlewareOperator(ctx context.Cont
 		return err
 	}
 	k8s.MiddlewareOperatorCache.Delete(key.String())
-	r.Recorder.Event(mo, "Normal", "Deleted", "MiddlewareOperator cleanup completed")
-	logger.Info("MiddlewareOperator deletion cleanup completed", "finalizer_action", "remove", "cleanup_result", "success")
+	if preserved {
+		r.Recorder.Event(mo, "Normal", "DeletedWithPreservedRBAC", "MiddlewareOperator removed with unowned or unverified RBAC preserved")
+	} else {
+		r.Recorder.Event(mo, "Normal", "Deleted", "MiddlewareOperator cleanup completed")
+	}
+	logger.Info("MiddlewareOperator deletion cleanup completed", "finalizer_action", "remove", "cleanup_result", "success", "rbacPreserved", preserved)
 	return nil
 }
 

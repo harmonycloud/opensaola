@@ -37,6 +37,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
@@ -128,6 +129,22 @@ func createReadyOperator(t *testing.T, r *MiddlewareOperatorReconciler, componen
 // An API interruption during operator cleanup must leave the finalizer in place.
 // A later reconciliation finishes deleting the Deployment and cluster-scoped RBAC.
 func TestOperatorFinalizerRetriesCleanup(t *testing.T) {
+	for _, tc := range []struct{ verb, kind string }{
+		{"delete", "Deployment"},
+		{"delete", "ClusterRole"},
+		{"delete", "ClusterRoleBinding"},
+		{"delete", "ServiceAccount"},
+		{"get", "ServiceAccount"},
+		{"patch", "ClusterRoleBinding"},
+	} {
+		t.Run(tc.verb+" "+tc.kind, func(t *testing.T) {
+			testOperatorCleanupRetry(t, tc.verb, tc.kind)
+		})
+	}
+}
+
+func testOperatorCleanupRetry(t *testing.T, verb, kind string) {
+	t.Helper()
 	g := NewWithT(t)
 	r, mo := publishReadyOperator(t)
 	ctx := t.Context()
@@ -135,17 +152,37 @@ func TestOperatorFinalizerRetriesCleanup(t *testing.T) {
 	global := client.ObjectKey{Name: mo.Name}
 	for _, obj := range []client.Object{&rbacv1.ClusterRole{}, &rbacv1.ClusterRoleBinding{}} {
 		g.Expect(r.Get(ctx, global, obj)).To(Succeed())
+		if verb != "delete" {
+			delete(obj.GetAnnotations(), "middleware.cn/operator-uid")
+			g.Expect(r.Update(ctx, obj)).To(Succeed())
+		}
 	}
 	g.Expect(r.Get(ctx, key, &corev1.ServiceAccount{})).To(Succeed())
 
 	g.Expect(r.Delete(ctx, mo)).To(Succeed())
-	interrupted := errors.New("deployment delete connection interrupted")
+	interrupted := errors.New("temporary API failure")
+	recorder := record.NewFakeRecorder(16)
+	r.Recorder = recorder
 	base := r.Client
 	watchClient, ok := base.(client.WithWatch)
 	g.Expect(ok).To(BeTrue())
 	r.Client = interceptor.NewClient(watchClient, interceptor.Funcs{
+		Get: func(ctx context.Context, next client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, sa := obj.(*corev1.ServiceAccount); sa && verb == "get" {
+				return interrupted
+			}
+			return next.Get(ctx, key, obj, opts...)
+		},
+		Patch: func(ctx context.Context, next client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, binding := obj.(*rbacv1.ClusterRoleBinding); binding && verb == "patch" {
+				return interrupted
+			}
+			return next.Patch(ctx, obj, patch, opts...)
+		},
 		Delete: func(ctx context.Context, next client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-			if obj.GetObjectKind().GroupVersionKind() == appsv1.SchemeGroupVersion.WithKind("Deployment") {
+			gvk, err := apiutil.GVKForObject(obj, r.Scheme)
+			g.Expect(err).NotTo(HaveOccurred())
+			if verb == "delete" && gvk.Kind == kind {
 				return interrupted
 			}
 			return next.Delete(ctx, obj, opts...)
@@ -153,11 +190,27 @@ func TestOperatorFinalizerRetriesCleanup(t *testing.T) {
 	})
 	req := ctrl.Request{NamespacedName: key}
 	_, err := r.Reconcile(ctx, req)
-	g.Expect(err).To(MatchError(interrupted))
+	if kind == "Deployment" {
+		g.Expect(err).To(MatchError(interrupted))
+	} else {
+		g.Expect(err).To(MatchError(ContainSubstring(interrupted.Error())))
+		g.Expect(recorder.Events).To(Receive(HavePrefix("Warning RBACCleanupFailed ")))
+	}
 	g.Expect(r.Get(ctx, key, mo)).To(Succeed())
 	g.Expect(mo.DeletionTimestamp).NotTo(BeNil())
 	g.Expect(mo.Finalizers).To(ContainElement(v1.FinalizerMiddlewareOperator))
 	g.Expect(r.Get(ctx, key, &appsv1.Deployment{})).To(Succeed())
+	if kind != "Deployment" {
+		g.Expect(base.Get(ctx, key, &corev1.ServiceAccount{})).To(Succeed())
+	}
+	if verb == "patch" {
+		// The first marker survived. No deletion may start until both are durable.
+		role, binding := &rbacv1.ClusterRole{}, &rbacv1.ClusterRoleBinding{}
+		g.Expect(base.Get(ctx, global, role)).To(Succeed())
+		g.Expect(base.Get(ctx, global, binding)).To(Succeed())
+		g.Expect(role.Annotations).To(HaveKeyWithValue("middleware.cn/operator-uid", string(mo.UID)))
+		g.Expect(binding.Annotations).NotTo(HaveKey("middleware.cn/operator-uid"))
+	}
 
 	r.Client = base
 	_, err = r.Reconcile(ctx, req)
@@ -171,12 +224,58 @@ func TestOperatorFinalizerRetriesCleanup(t *testing.T) {
 	g.Expect(r.Get(ctx, client.ObjectKey{Name: mo.Spec.Baseline}, &v1.MiddlewareOperatorBaseline{})).To(Succeed())
 }
 
+func TestOperatorCleanupPreservesUnownedClusterRole(t *testing.T) {
+	for _, tc := range []struct{ name, owner, event string }{
+		{"other operator", "other-uid", "Normal RBACResourcePreserved "},
+		{"missing ownership evidence", "", "Warning RBACOwnershipUnknown "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			r, mo := publishReadyOperator(t)
+			role := &rbacv1.ClusterRole{}
+			global := client.ObjectKey{Name: mo.Name}
+			g.Expect(r.Get(ctx, global, role)).To(Succeed())
+			if tc.owner != "" {
+				role.Annotations["middleware.cn/operator-uid"] = tc.owner
+			} else {
+				delete(role.Annotations, "middleware.cn/operator-uid")
+				delete(role.Labels, v1.LabelPackageName)
+			}
+			g.Expect(r.Update(ctx, role)).To(Succeed())
+			uid, rv := role.UID, role.ResourceVersion
+			recorder := record.NewFakeRecorder(16)
+			r.Recorder = recorder
+			g.Expect(r.Delete(ctx, mo)).To(Succeed())
+			key := client.ObjectKeyFromObject(mo)
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(apierrors.IsNotFound(r.Get(ctx, key, mo))).To(BeTrue())
+			g.Expect(r.Get(ctx, global, role)).To(Succeed())
+			g.Expect(role.UID).To(Equal(uid))
+			g.Expect(role.ResourceVersion).To(Equal(rv))
+			g.Expect(recorder.Events).To(Receive(HavePrefix(tc.event)))
+		})
+	}
+}
+
 // Losing a delete request after publication must leave the MID available for retry.
 func TestMiddlewareFinalizerRetriesPrimaryDeletion(t *testing.T) {
+	t.Run("published", func(t *testing.T) { testPrimaryDeletionRetry(t, false) })
+	t.Run("lost status write", func(t *testing.T) { testPrimaryDeletionRetry(t, true) })
+}
+
+func testPrimaryDeletionRetry(t *testing.T, lostStatus bool) {
+	t.Helper()
 	g := NewWithT(t)
 	f := newRebuildFixture(t)
 	ctx := f.ctx
 	mid, live := f.publishNewInstance(t)
+	if lostStatus {
+		// The API accepted the child write, but the MID has no publication receipt.
+		mid.Status = v1.MiddlewareStatus{}
+		g.Expect(f.cli.Status().Update(ctx, mid)).To(Succeed())
+	}
 	key := client.ObjectKeyFromObject(mid)
 	req := ctrl.Request{NamespacedName: key}
 	g.Expect(f.cli.Delete(ctx, mid)).To(Succeed())
@@ -210,6 +309,26 @@ func TestMiddlewareFinalizerRetriesPrimaryDeletion(t *testing.T) {
 	g.Expect(apierrors.IsNotFound(f.cli.Get(ctx, key, mid))).To(BeTrue(), "owner")
 	g.Expect(f.cli.Get(ctx, client.ObjectKeyFromObject(f.baseline), &v1.MiddlewareBaseline{})).To(Succeed())
 	g.Expect(f.cli.Get(ctx, client.ObjectKeyFromObject(f.primary), f.primary)).To(Succeed(), "neighbor using the same baseline")
+}
+
+func TestMiddlewareFinalizerAfterInitialTemplateFailure(t *testing.T) {
+	g := NewWithT(t)
+	f := newRebuildFixture(t)
+	mid := &v1.Middleware{
+		ObjectMeta: metav1.ObjectMeta{Name: "invalid", Namespace: f.mid.Namespace, UID: "invalid",
+			Generation: 1, Labels: f.baseline.Labels, Finalizers: []string{v1.FinalizerMiddleware}},
+		Spec: v1.MiddlewareSpec{Baseline: "missing"},
+	}
+	g.Expect(f.cli.Create(f.ctx, mid)).To(Succeed())
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(mid)}
+	_, err := f.r.Reconcile(f.ctx, req)
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(f.cli.Get(f.ctx, req.NamespacedName, mid)).To(Succeed())
+	g.Expect(meta.IsStatusConditionFalse(mid.Status.Conditions, v1.CondTypeTemplateParseWithBaseline)).To(BeTrue())
+	g.Expect(f.cli.Delete(f.ctx, mid)).To(Succeed())
+	_, err = f.r.Reconcile(f.ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(apierrors.IsNotFound(f.cli.Get(f.ctx, req.NamespacedName, mid))).To(BeTrue())
 }
 
 // If cleanup loses an update race, its retry must leave a new object with

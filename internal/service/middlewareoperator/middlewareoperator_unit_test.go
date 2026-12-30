@@ -874,7 +874,7 @@ func TestHandleRBACAndDeployment(t *testing.T) {
 		}
 	})
 
-	t.Run("CompareDeployment renders baseline without mutating caller and handleRBAC propagates cluster delete error", func(t *testing.T) {
+	t.Run("CompareDeployment renders baseline without mutating caller and RBAC cleanup propagates cluster delete error", func(t *testing.T) {
 		setupIsolatedOperatorPackageGlobals(t, "opensaola-data")
 		mob := &v1.MiddlewareOperatorBaseline{
 			ObjectMeta: metav1.ObjectMeta{
@@ -928,8 +928,12 @@ func TestHandleRBACAndDeployment(t *testing.T) {
 		}
 
 		// Delete RBAC without scheme in context still works and surfaces ClusterRole delete errors.
-		if err := handleRBAC(t.Context(), cli, consts.HandleActionDelete, mo); err == nil || !strings.Contains(err.Error(), deleteErr.Error()) {
-			t.Fatalf("handleRBAC(Delete) error = %v, want %v", err, deleteErr)
+		plan, err := prepareRBACCleanup(t.Context(), cli, mo, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := plan.remove(t.Context(), cli); !errors.Is(err, deleteErr) {
+			t.Fatalf("RBAC cleanup error = %v, want %v", err, deleteErr)
 		}
 	})
 }
@@ -1056,14 +1060,28 @@ func TestOperatorDoesNotManageForeignPermissions(t *testing.T) {
 				role = &rbacv1.ClusterRole{ObjectMeta: meta}
 			}
 			for _, foreign := range []client.Object{account, role} {
-				cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(foreign).Build()
+				cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(foreign).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+							obj.SetUID(uuid.NewUUID())
+							return c.Create(ctx, obj, opts...)
+						},
+					}).Build()
 				key := client.ObjectKeyFromObject(foreign)
 				if err := cli.Get(ctx, key, foreign); err != nil {
 					t.Fatal(err)
 				}
 				rv := foreign.GetResourceVersion()
 				for _, act := range []consts.HandleAction{consts.HandleActionPublish, consts.HandleActionUpdate, consts.HandleActionDelete} {
-					if err := handleRBAC(ctx, cli, act, mo); err == nil {
+					if act == consts.HandleActionDelete {
+						plan, err := prepareRBACCleanup(ctx, cli, mo, nil)
+						if err != nil || !plan.preserved {
+							t.Fatalf("expected preserved %T, got %v", foreign, err)
+						}
+						if err := plan.remove(ctx, cli); err != nil {
+							t.Fatal(err)
+						}
+					} else if err := handleRBAC(ctx, cli, act, mo); err == nil {
 						t.Fatalf("%s accepted foreign %T", act, foreign)
 					}
 					if err := cli.Get(ctx, key, foreign); err != nil || foreign.GetUID() != "existing" || foreign.GetResourceVersion() != rv {
@@ -1134,8 +1152,8 @@ func TestLegacyClusterRolesFollowOwnedDeploymentDuringPackageSwitch(t *testing.T
 			}
 			reader := fake.NewClientBuilder().WithScheme(newOperatorTestScheme(t)).WithObjects(sa, dep, binding, role, source).Build()
 			for _, obj := range []client.Object{role, binding} {
-				if got := operatorOwnsRBAC(t.Context(), reader, owner, obj); got != (tc == "matching" || tc == "pending") {
-					t.Fatalf("%T owned=%v", obj, got)
+				if got, err := classifyRBAC(t.Context(), reader, owner, obj); err != nil || (got == rbacOwned) != (tc == "matching" || tc == "pending") {
+					t.Fatalf("%T ownership=%v err=%v", obj, got, err)
 				}
 			}
 		})

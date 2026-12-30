@@ -327,8 +327,8 @@ func TestDeclaredIntentWriterAPI(t *testing.T) {
 		}
 		f.publish()
 		got := f.get()
-		spec := got.Object["spec"].(map[string]any)
-		if got.GetUID() != before.GetUID() || spec["enabled"] != false || spec["external"] != "keep" || got.GetLabels()["extra"] != "new" || got.GetAnnotations()["ticket"] != "next" {
+		spec, ok := got.Object["spec"].(map[string]any)
+		if !ok || got.GetUID() != before.GetUID() || spec["enabled"] != false || spec["external"] != "keep" || got.GetLabels()["extra"] != "new" || got.GetAnnotations()["ticket"] != "next" {
 			t.Fatal("retry lost the original target, declaration or external data")
 		}
 		h, err := f.writer.loadResourceHistory(ctx, f.owner, got, "", false)

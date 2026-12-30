@@ -117,7 +117,7 @@ func reconcileOperatorDeployment(ctx context.Context, cli client.Client, m *v1.M
 	if err := apply.VerifyManagedIdentity(m, live); err != nil {
 		return err
 	}
-	return k8s.ReconcileDeploymentSpec(ctx, cli, live, desired)
+	return k8s.ReconcileDeploymentSpec(ctx, cli, live, desired, m.Labels)
 }
 
 // CompareDeployment compares the Deployment

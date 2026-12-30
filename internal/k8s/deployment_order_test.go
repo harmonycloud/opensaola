@@ -17,15 +17,47 @@ limitations under the License.
 package k8s
 
 import (
+	"maps"
+	"reflect"
 	"slices"
 	"testing"
 
+	v1 "github.com/harmonycloud/opensaola/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
+
+func TestDeploymentPackageLabelsOnly(t *testing.T) {
+	live := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "operator", Namespace: "ns", Labels: map[string]string{
+		v1.LabelPackageName: "old", v1.LabelPackageVersion: "1", "external": "keep",
+	}}}
+	live.Spec.Template.Spec.Containers = []corev1.Container{{Name: "operator", Image: "same", Args: []string{"injected"}}}
+	desired := live.Spec.DeepCopy()
+	desired.Template.Spec.Containers[0].Args = nil
+	labels := map[string]string{v1.LabelPackageName: "new", v1.LabelPackageVersion: "2", "external": "ignore"}
+	cli := fake.NewClientBuilder().WithObjects(live).Build()
+	key := client.ObjectKeyFromObject(live)
+	original := live.Spec.DeepCopy()
+	for i := range 2 {
+		if err := cli.Get(t.Context(), key, live); err != nil {
+			t.Fatal(err)
+		}
+		rv := live.ResourceVersion
+		if err := ReconcileDeploymentSpec(t.Context(), cli, live, *desired, labels); err != nil {
+			t.Fatal(err)
+		}
+		if err := cli.Get(t.Context(), key, live); err != nil {
+			t.Fatal(err)
+		}
+		if !maps.Equal(live.Labels, map[string]string{v1.LabelPackageName: "new", v1.LabelPackageVersion: "2", "external": "keep"}) ||
+			!reflect.DeepEqual(&live.Spec, original) || (i == 1 && live.ResourceVersion != rv) {
+			t.Fatalf("pass %d: labels=%v spec=%+v resourceVersion=%s -> %s", i, live.Labels, live.Spec, rv, live.ResourceVersion)
+		}
+	}
+}
 
 func TestDeploymentStartupDrift(t *testing.T) {
 	desired := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "operator", Namespace: "ns"}}
@@ -57,7 +89,7 @@ func TestDeploymentStartupDrift(t *testing.T) {
 				t.Fatal(err)
 			}
 			observed := live.ResourceVersion
-			if err := ReconcileDeploymentSpec(t.Context(), cli, live, desired.Spec); err != nil {
+			if err := ReconcileDeploymentSpec(t.Context(), cli, live, desired.Spec, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := cli.Get(t.Context(), key, live); err != nil {
@@ -71,7 +103,7 @@ func TestDeploymentStartupDrift(t *testing.T) {
 				t.Fatalf("lost injected step: %v", got)
 			}
 			observed = live.ResourceVersion
-			if err := ReconcileDeploymentSpec(t.Context(), cli, live, desired.Spec); err != nil {
+			if err := ReconcileDeploymentSpec(t.Context(), cli, live, desired.Spec, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := cli.Get(t.Context(), key, live); err != nil || live.ResourceVersion != observed {
@@ -122,7 +154,7 @@ func TestReconcileDeploymentSpec_PreservesSelectorLabelsAndSidecars(t *testing.T
 			t.Fatal(err)
 		}
 		beforeRV := live.ResourceVersion
-		if err := ReconcileDeploymentSpec(t.Context(), cli, live, desired.Spec); err != nil {
+		if err := ReconcileDeploymentSpec(t.Context(), cli, live, desired.Spec, nil); err != nil {
 			t.Fatalf("ReconcileDeploymentSpec() error = %v", err)
 		}
 		if err := cli.Get(t.Context(), key, live); err != nil {
@@ -140,7 +172,7 @@ func TestReconcileDeploymentSpec_PreservesSelectorLabelsAndSidecars(t *testing.T
 		if err := cli.Get(t.Context(), key, live); err != nil {
 			t.Fatal(err)
 		}
-		if err := ReconcileDeploymentSpec(t.Context(), cli, live, desired.Spec); err != nil {
+		if err := ReconcileDeploymentSpec(t.Context(), cli, live, desired.Spec, nil); err != nil {
 			t.Fatalf("ReconcileDeploymentSpec() error = %v", err)
 		}
 		if err := cli.Get(t.Context(), key, live); err != nil {

@@ -40,19 +40,29 @@ func GetDeployment(ctx context.Context, cli client.Client, name, namespace strin
 	return getObject[appsv1.Deployment](ctx, cli, client.ObjectKey{Name: name, Namespace: namespace})
 }
 
-// ReconcileDeploymentSpec compares and, if needed, restores the same observed
-// Deployment version. On conflict the controller starts with a fresh observation.
-func ReconcileDeploymentSpec(ctx context.Context, cli client.Client, live *appsv1.Deployment, desired appsv1.DeploymentSpec) error {
+// ReconcileDeploymentSpec writes the spec and package identity in one update
+// against the observed resourceVersion. Preserve all unrelated metadata.
+func ReconcileDeploymentSpec(ctx context.Context, cli client.Client, live *appsv1.Deployment, desired appsv1.DeploymentSpec, labels map[string]string) error {
 	expected := deploymentDriftTarget(live.Spec, desired)
 	same, err := deploymentSpecMatches(ctx, live.Spec, expected)
 	if err != nil {
 		return fmt.Errorf("compare deployment error: %w", err)
 	}
-	if same {
+	name, version := labels[v1.LabelPackageName], labels[v1.LabelPackageVersion]
+	updatePackage := name != "" && version != "" && (live.Labels[v1.LabelPackageName] != name || live.Labels[v1.LabelPackageVersion] != version)
+	if same && !updatePackage {
 		return nil
 	}
 	target := live.DeepCopy()
-	target.Spec = expected
+	if !same {
+		target.Spec = expected
+	}
+	if updatePackage {
+		if target.Labels == nil {
+			target.Labels = make(map[string]string)
+		}
+		target.Labels[v1.LabelPackageName], target.Labels[v1.LabelPackageVersion] = name, version
+	}
 	if err := cli.Update(ctx, target); err != nil {
 		return fmt.Errorf("update deployment error: %w", err)
 	}

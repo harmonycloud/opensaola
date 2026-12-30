@@ -1075,11 +1075,18 @@ func TestOperatorDoesNotManageForeignPermissions(t *testing.T) {
 	}
 }
 func TestLegacyClusterRolesFollowOwnedDeploymentDuringPackageSwitch(t *testing.T) {
-	m := &v1.MiddlewareOperator{ObjectMeta: metav1.ObjectMeta{Name: "operator", Namespace: "apps", UID: "owner", Labels: map[string]string{v1.LabelPackageName: "target", v1.LabelPackageVersion: "2.0.0"}}}
+	m := &v1.MiddlewareOperator{ObjectMeta: metav1.ObjectMeta{Name: "operator", Namespace: "apps", UID: "owner", Labels: map[string]string{v1.LabelPackageName: "target", v1.LabelPackageVersion: "2.0.0", v1.LabelComponent: "db"}}}
+	m.Spec.Baseline = "ha"
 	m.Status.ObservedGeneration = 1
 	ref := *metav1.NewControllerRef(m, v1.GroupVersion.WithKind("MiddlewareOperator"))
-	old := metav1.ObjectMeta{Name: "worker", Labels: map[string]string{v1.LabelPackageName: "source", v1.LabelPackageVersion: "1.0.0"}}
-	for _, tc := range []string{"matching", "other owner", "other package", "other version", "other binding", "missing deployment", "unowned account", "unpublished"} {
+	old := metav1.ObjectMeta{Name: "worker", Labels: map[string]string{v1.LabelPackageName: "source", v1.LabelPackageVersion: "1.0.0", v1.LabelComponent: "db"}}
+	const receipt = `{"id":"switch","sourceVersion":"1.0.0","target":{"package":"target","version":"2.0.0","baseline":"ha"}}`
+	for _, tc := range []string{
+		"matching", "other owner", "other package", "other version", "other binding", "missing deployment", "unowned account", "unpublished",
+		"pending", "pending wrong source", "pending wrong target", "pending wrong baseline", "pending wrong account",
+		"pending missing package", "pending wrong component", "pending wrong package version", "pending foreign subject",
+		"pending foreign owner", "pending unpublished", "pending invalid receipt",
+	} {
 		t.Run(tc, func(t *testing.T) {
 			owner := m.DeepCopy()
 			sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps", OwnerReferences: []metav1.OwnerReference{ref}}}
@@ -1088,25 +1095,46 @@ func TestLegacyClusterRolesFollowOwnedDeploymentDuringPackageSwitch(t *testing.T
 			dep.Spec.Template.Spec.ServiceAccountName = sa.Name
 			role := &rbacv1.ClusterRole{ObjectMeta: *old.DeepCopy()}
 			binding := &rbacv1.ClusterRoleBinding{ObjectMeta: *old.DeepCopy(), Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: "apps", Name: "worker"}}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: role.Name}}
+			source := &v1.MiddlewarePackage{ObjectMeta: metav1.ObjectMeta{Name: "source"}, Spec: v1.MiddlewarePackageSpec{Name: "db", Version: "1.0.0"}}
+			if strings.HasPrefix(tc, "pending") {
+				owner.Annotations = map[string]string{v1.AnnotationPendingUpgrade: receipt}
+				dep.Labels = m.DeepCopy().Labels
+			}
 			switch tc {
-			case "other owner":
+			case "pending wrong source":
+				owner.Annotations[v1.AnnotationPendingUpgrade] = strings.Replace(receipt, "1.0.0", "0.9.0", 1)
+			case "pending wrong target":
+				owner.Labels[v1.LabelPackageName] = "another"
+			case "pending wrong baseline":
+				owner.Spec.Baseline = "standard"
+			case "pending wrong account":
+				dep.Spec.Template.Spec.ServiceAccountName = "another"
+			case "pending missing package":
+				source.Name = "another"
+			case "pending wrong component":
+				source.Spec.Name = "another"
+			case "pending wrong package version":
+				source.Spec.Version = "0.9.0"
+			case "pending invalid receipt":
+				owner.Annotations[v1.AnnotationPendingUpgrade] = "{"
+			case "other owner", "pending foreign owner":
 				dep.OwnerReferences[0].UID = "another"
 			case "other package":
 				dep.Labels[v1.LabelPackageName] = "third"
 			case "other version":
 				dep.Labels[v1.LabelPackageVersion] = "0.9.0"
-			case "other binding":
+			case "other binding", "pending foreign subject":
 				binding.Subjects[0].Namespace = "external"
 			case "missing deployment":
 				dep.Name = "another"
 			case "unowned account":
 				sa.OwnerReferences = nil
-			case "unpublished":
+			case "unpublished", "pending unpublished":
 				owner.Status.ObservedGeneration = 0
 			}
-			reader := fake.NewClientBuilder().WithScheme(newOperatorTestScheme(t)).WithObjects(sa, dep, binding, role).Build()
+			reader := fake.NewClientBuilder().WithScheme(newOperatorTestScheme(t)).WithObjects(sa, dep, binding, role, source).Build()
 			for _, obj := range []client.Object{role, binding} {
-				if got := operatorOwnsRBAC(t.Context(), reader, owner, obj); got != (tc == "matching") {
+				if got := operatorOwnsRBAC(t.Context(), reader, owner, obj); got != (tc == "matching" || tc == "pending") {
 					t.Fatalf("%T owned=%v", obj, got)
 				}
 			}

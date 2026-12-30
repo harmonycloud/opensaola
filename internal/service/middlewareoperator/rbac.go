@@ -18,6 +18,7 @@ package middlewareoperator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -187,13 +188,16 @@ func operatorOwnsRBAC(ctx context.Context, reader client.Reader, m *v1.Middlewar
 	if m.Status.ObservedGeneration == 0 || pkg == "" {
 		return false
 	}
-	// Package selection updates the MO and account before the legacy
-	// cluster pair. The owned Deployment still identifies its source.
+	// Selection switches the MO and account before the legacy cluster pair.
+	// Older controllers updated the Deployment spec but left its original labels.
 	if pkg != m.Labels[v1.LabelPackageName] {
 		version := live.GetLabels()[v1.LabelPackageVersion]
 		dep := &appsv1.Deployment{}
-		if version == "" || reader.Get(ctx, client.ObjectKeyFromObject(m), dep) != nil ||
-			!metav1.IsControlledBy(dep, m) || dep.Labels[v1.LabelPackageName] != pkg || dep.Labels[v1.LabelPackageVersion] != version {
+		if version == "" || reader.Get(ctx, client.ObjectKeyFromObject(m), dep) != nil || !metav1.IsControlledBy(dep, m) {
+			return false
+		}
+		matchesDeployment := dep.Labels[v1.LabelPackageName] == pkg && dep.Labels[v1.LabelPackageVersion] == version
+		if !matchesDeployment && (dep.Spec.Template.Spec.ServiceAccountName != live.GetName() || !matchesPendingRBACSource(ctx, reader, m, live)) {
 			return false
 		}
 	}
@@ -215,4 +219,27 @@ func operatorOwnsRBAC(ctx context.Context, reader client.Reader, m *v1.Middlewar
 	}
 	sa := &corev1.ServiceAccount{}
 	return reader.Get(ctx, client.ObjectKey{Name: name, Namespace: m.Namespace}, sa) == nil && metav1.IsControlledBy(sa, m)
+}
+
+// A receipt records the source version, not the package name. Resolve the
+// actual package referenced by the legacy RBAC before trusting that version.
+func matchesPendingRBACSource(ctx context.Context, reader client.Reader, m *v1.MiddlewareOperator, live client.Object) bool {
+	var pending status.UpgradePublication
+	if json.Unmarshal([]byte(m.Annotations[v1.AnnotationPendingUpgrade]), &pending) != nil || pending.ID == "" ||
+		pending.SourceVersion != live.GetLabels()[v1.LabelPackageVersion] {
+		return false
+	}
+	target := pending.Target
+	if target.Package == "" || target.Package != m.Labels[v1.LabelPackageName] ||
+		target.Version == "" || target.Version != m.Labels[v1.LabelPackageVersion] ||
+		target.Baseline == "" || target.Baseline != m.Spec.Baseline {
+		return false
+	}
+	component := m.Labels[v1.LabelComponent]
+	if component == "" || live.GetLabels()[v1.LabelComponent] != component {
+		return false
+	}
+	source := &v1.MiddlewarePackage{}
+	key := client.ObjectKey{Name: live.GetLabels()[v1.LabelPackageName]}
+	return reader.Get(ctx, key, source) == nil && source.Spec.Name == component && source.Spec.Version == pending.SourceVersion
 }

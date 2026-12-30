@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-29
+
+### Added
+- Bundle Saola CLI v1.4.0 with `saola resolve` for preview and confirmation of a blocked field withdrawal.
+- Publish a value-free field review on Middleware and MiddlewareOperator when an edit needs a decision. Compatible clients can keep a live field or approve a specific withdrawal when offered.
+
+### Fixed
+- Preserve independent live settings across whole-list writes, schema changes, retries and pause recovery. Withdraw unchanged legacy mounts and volumes together, including when the server added empty resources.
+- Verify primary resource and RBAC ownership before modifying or deleting existing objects, including legacy operator upgrades across package names.
+- Resume interrupted writes when previous attempts provably did not apply. Refresh existing status subscriptions after publication and keep configuration errors separate from registry TLS diagnostics.
+- Protect live configuration when a CRD changes how a field is merged. A previous declaration of the same path alone no longer authorizes replacing the entire object or list. Unchanged values and explicit edits that preserve supplemental fields can still proceed.
+- Gate release tags on the tested master commit, publish the chart after the image, and create the GitHub Release before promoting the stable image digest to `latest`.
+
+## [1.8.1] - 2026-12-24
+
+### Fixed
+- Rebase confirmed resource-intent history when a same-GVK CRD schema changes. Current declarations continue to apply without inferring deletions from the old topology, while pending withdrawals retain their strict topology checks.
+- Allow a compatible package upgrade to replace an atomic field already declared by the previous package. Newly claimed atomic fields with a different live value still require explicit migration.
+
 ## [1.8.0] - 2026-12-17
 
 ### Added

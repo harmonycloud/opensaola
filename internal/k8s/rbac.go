@@ -66,6 +66,19 @@ func updateRBAC[T any, P objectPointer[T]](ctx context.Context, cli client.Clien
 		if err := cli.Get(ctx, rbacKey(desired), now); err != nil {
 			return err
 		}
+		// A controller that already verified ownership pins its decision to
+		// that exact object. Retry from the controller on any newer revision.
+		if desired.GetUID() != "" && (now.GetUID() != desired.GetUID() || now.GetResourceVersion() != desired.GetResourceVersion()) {
+			return fmt.Errorf("%s %s changed after ownership verification", kind, desired.GetName())
+		}
+		if len(desired.GetAnnotations()) > 0 {
+			annotations := maps.Clone(now.GetAnnotations())
+			if annotations == nil {
+				annotations = map[string]string{}
+			}
+			maps.Copy(annotations, desired.GetAnnotations())
+			now.SetAnnotations(annotations)
+		}
 		now.SetLabels(desired.GetLabels())
 		merge(now)
 		if err := cli.Update(ctx, now); err != nil {
@@ -127,13 +140,6 @@ func CreateOrUpdateServiceAccount(ctx context.Context, cli client.Client, sa *co
 
 func UpdateServiceAccount(ctx context.Context, cli client.Client, sa *corev1.ServiceAccount) error {
 	return updateRBAC(ctx, cli, sa, "ServiceAccount", "service account", func(now *corev1.ServiceAccount) {
-		if len(sa.Annotations) > 0 {
-			now.Annotations = maps.Clone(now.Annotations)
-			if now.Annotations == nil {
-				now.Annotations = make(map[string]string, len(sa.Annotations))
-			}
-			maps.Copy(now.Annotations, sa.Annotations)
-		}
 		if sa.AutomountServiceAccountToken != nil {
 			now.AutomountServiceAccountToken = sa.AutomountServiceAccountToken
 		}

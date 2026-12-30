@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -35,7 +36,40 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
 	smdschema "sigs.k8s.io/structured-merge-diff/v6/schema"
+	"sigs.k8s.io/structured-merge-diff/v6/value"
 )
+
+func TestDeclaredPathValueUsesPreviousDeclaration(t *testing.T) {
+	previous := &unstructured.Unstructured{Object: map[string]any{
+		"spec": map[string]any{
+			"pod": []any{
+				map[string]any{"name": "redis", "settings": map[string]any{"mode": "sentinel"}},
+			},
+		},
+	}}
+	name := "name"
+	key := value.FieldList{{Name: name, Value: value.NewValueInterface("redis")}}
+	if got, ok := declaredPathValue(previous, fieldpath.Path{
+		{FieldName: testPointer("spec")},
+		{FieldName: testPointer("pod")},
+		{Key: &key},
+		{FieldName: testPointer("settings")},
+	}); !ok || !reflect.DeepEqual(got, map[string]any{"mode": "sentinel"}) {
+		t.Fatalf("wrong declaration for keyed path: %v", got)
+	}
+	if _, ok := declaredPathValue(previous, fieldpath.MakePathOrDie("spec", "pod", "missing")); ok {
+		t.Fatal("missing path was treated as declared")
+	}
+	previous.Object["spec"] = map[string]any{"pod": []any{
+		map[string]any{"name": "redis", "zone": "a"},
+		map[string]any{"name": "redis", "zone": "b"},
+	}}
+	if _, ok := declaredPathValue(previous, fieldpath.MakePathOrDie("spec", "pod", &key)); ok {
+		t.Fatal("ambiguous list identity was treated as a previous declaration")
+	}
+}
+
+func testPointer[T any](v T) *T { return &v }
 
 func TestDeclaredIntentSchemaPolicyHash(t *testing.T) {
 	legacy := "sha256:legacy-topology"

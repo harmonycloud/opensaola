@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/managedfields"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
 	"sigs.k8s.io/structured-merge-diff/v6/typed"
 )
 
@@ -136,6 +137,21 @@ func applyObservedSpecChanges(converter managedfields.TypeConverter, before, aft
 	if !ok {
 		return nil, fmt.Errorf("schema converter returned unsupported adopted resource %T", obj)
 	}
+	// ExtractItems returns a whole atomic array even for one newly added
+	// annotation. Compose just that addition with the current render.
+	change.Modified.Iterate(func(path fieldpath.Path) {
+		value, _, _ := lookupDeclaration(result, path)
+		target, isList := value.([]any)
+		if !isList {
+			return
+		}
+		b, _, _ := lookupDeclaration(scoped[0], path)
+		a, _, _ := lookupDeclaration(scoped[1], path)
+		d, _, _ := lookupDeclaration(scoped[2], path)
+		if combined, ok := composeListAdditions(b, a, d); ok && len(target) == len(combined) {
+			copy(target, combined)
+		}
+	})
 	// Preserve all desired metadata and status; adoption concerns spec only.
 	output := desired.DeepCopy()
 	delete(output.Object, "spec")

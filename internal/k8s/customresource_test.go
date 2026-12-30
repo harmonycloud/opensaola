@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/opensaola/internal/apply"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -37,12 +38,16 @@ func TestFieldOwnerConstant(t *testing.T) {
 	}
 }
 
-func TestDeleteCustomResourceUsesBackgroundPropagation(t *testing.T) {
+func TestPrimaryDeletionChecksOwnershipAndUsesPreconditions(t *testing.T) {
 	t.Parallel()
 	cr := &unstructured.Unstructured{}
 	cr.SetGroupVersionKind(schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "StatefulSet"})
 	cr.SetNamespace("middleware")
 	cr.SetName("demo")
+	cr.SetUID("uid-1")
+	cr.SetResourceVersion("23")
+	owner := &v1.Middleware{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "middleware", UID: "mid-1"}}
+	cr.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(owner, v1.GroupVersion.WithKind("Middleware"))})
 
 	scheme := runtime.NewScheme()
 	var observed []client.DeleteOptions
@@ -54,11 +59,20 @@ func TestDeleteCustomResourceUsesBackgroundPropagation(t *testing.T) {
 		},
 	})
 
-	if err := DeleteCustomResource(context.Background(), cli, cr); err != nil {
-		t.Fatalf("DeleteCustomResource() error = %v", err)
+	other := owner.DeepCopy()
+	other.UID = "mid-2"
+	if err := apply.DeletePrimaryResource(t.Context(), cli, other, cr.GroupVersionKind()); err != nil || len(observed) != 0 {
+		t.Fatalf("foreign primary deletion: %v %v", err, observed)
+	}
+	if err := apply.DeletePrimaryResource(t.Context(), cli, owner, cr.GroupVersionKind()); err != nil {
+		t.Fatal(err)
 	}
 	if len(observed) != 1 {
 		t.Fatalf("expected 1 Delete call, got %d", len(observed))
+	}
+	pre := observed[0].Preconditions
+	if pre == nil || pre.UID == nil || *pre.UID != "uid-1" || pre.ResourceVersion == nil || *pre.ResourceVersion != "23" {
+		t.Fatalf("unexpected deletion preconditions %+v", pre)
 	}
 	if observed[0].PropagationPolicy == nil || *observed[0].PropagationPolicy != metav1.DeletePropagationBackground {
 		t.Fatalf("expected DeletePropagationBackground, got %v", observed[0].PropagationPolicy)

@@ -20,6 +20,7 @@ package apply
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"reflect"
@@ -186,6 +187,64 @@ func TestDeclaredIntentWriterAPI(t *testing.T) {
 	if err := cli.Create(ctx, ns); err != nil {
 		t.Fatal(err)
 	}
+	for _, strategy := range []string{keepLive, useDesired} {
+		t.Run("field_review_"+strategy, func(t *testing.T) {
+			f := newDeletionAPIFixture(t, ctx, cli, resolver, gvk, ns.Name)
+			f.publish()
+			live := f.get()
+			f.set(live, "external-value", "spec", "setting")
+			f.update(live)
+			unstructured.RemoveNestedField(f.desired.Object, "spec", "setting")
+			f.set(f.desired, "next", "spec", "another")
+			before := f.get()
+			var c *FieldConflict
+			if err := f.apply(); !errors.As(err, &c) || len(c.Strategies) != 2 {
+				t.Fatalf("expected an actionable field review, got %v", err)
+			}
+			f.assertUnchanged(before)
+			raw, err := json.Marshal(c)
+			if err != nil || strings.Contains(string(raw), "external-value") || c.Location != ".spec.setting" {
+				t.Fatalf("unexpected review %s: %v", raw, err)
+			}
+			f.owner.Status.Conditions = []metav1.Condition{{Type: FieldConflictCondition, Status: metav1.ConditionTrue, Reason: "ReviewRequired", ObservedGeneration: f.owner.Generation, Message: string(raw), LastTransitionTime: metav1.Now()}}
+			if err := cli.Status().Update(ctx, f.owner); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"expired", c.ID} {
+				msg, err := json.Marshal(map[string]string{"id": id, "strategy": strategy})
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.owner.Annotations = map[string]string{ResolveConflictAnnotation: string(msg)}
+				if err := cli.Update(ctx, f.owner); err != nil {
+					t.Fatal(err)
+				}
+				if id == "expired" {
+					var again *FieldConflict
+					if err := f.apply(); !errors.As(err, &again) || again.ID != c.ID {
+						t.Fatalf("expired id: %v", err)
+					}
+					f.assertUnchanged(before)
+				}
+			}
+			f.publish()
+			f.set(f.desired, "later", "spec", "another")
+			f.publish()
+			end := f.get()
+			if end.GetUID() != before.GetUID() {
+				t.Fatal("target replaced")
+			}
+			got, found, err := unstructured.NestedString(end.Object, "spec", "setting")
+			if err != nil || found != (strategy == keepLive) || found && got != "external-value" {
+				t.Fatalf("unexpected live value after %s and next edit", strategy)
+			}
+			record, _, err := f.writer.loadResourceIntent(ctx, f.owner, end, "")
+			if err != nil || record == nil {
+				t.Fatalf("invalid history: %v", err)
+			}
+			f.assertAbsent(record.Desired, "spec", "setting")
+		})
+	}
 	t.Run("init_container_withdrawal", func(t *testing.T) { testInitContainerWithdrawal(t, ctx, resolver) })
 	t.Run("native_container_withdrawal", func(t *testing.T) {
 		testContainerWithdrawal(t, ctx, cli, resolver, ns.Name)
@@ -268,8 +327,8 @@ func TestDeclaredIntentWriterAPI(t *testing.T) {
 		}
 		f.publish()
 		got := f.get()
-		spec := got.Object["spec"].(map[string]any)
-		if got.GetUID() != before.GetUID() || spec["enabled"] != false || spec["external"] != "keep" || got.GetLabels()["extra"] != "new" || got.GetAnnotations()["ticket"] != "next" {
+		spec, ok := got.Object["spec"].(map[string]any)
+		if !ok || got.GetUID() != before.GetUID() || spec["enabled"] != false || spec["external"] != "keep" || got.GetLabels()["extra"] != "new" || got.GetAnnotations()["ticket"] != "next" {
 			t.Fatal("retry lost the original target, declaration or external data")
 		}
 		h, err := f.writer.loadResourceHistory(ctx, f.owner, got, "", false)

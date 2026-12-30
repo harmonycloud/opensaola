@@ -282,3 +282,34 @@ func TestManagedWriterFencesPauseChangesIncludingConflictRetries(t *testing.T) {
 		})
 	}
 }
+
+// Neither the unchanged old image nor a supplemental annotation should
+// prevent the other change from taking effect across a schema change.
+func TestComposeListAdditions(t *testing.T) {
+	items := func(raw string) any {
+		spec, ok := intentTestObject(t, `{"pod":`+raw+`}`).Object["spec"].(map[string]any)
+		if !ok {
+			t.Fatal("invalid test spec")
+		}
+		return spec["pod"]
+	}
+	for _, tc := range []struct{ name, old, adopted, desired, want string }{
+		{"named", `[{"name":"main","image":"a"}]`, `[{"name":"main","image":"a","annotations":{"ops":"keep"}}]`, `[{"name":"main","image":"b","annotations":{"new":"yes"}}]`, `[{"name":"main","image":"b","annotations":{"ops":"keep","new":"yes"}}]`},
+		{"single", `[{"image":"a"}]`, `[{"image":"a","x":1}]`, `[{"image":"b"}]`, `[{"image":"b","x":1}]`},
+		{"different identity", `[{"name":"a"}]`, `[{"name":"a","x":1}]`, `[{"name":"b"}]`, ""},
+		{"duplicate identity", `[{"name":"a"},{"name":"a"}]`, `[{"name":"a","x":1},{"name":"a"}]`, `[{"name":"a"},{"name":"a"}]`, ""},
+		{"ambiguous", `[{},{}]`, `[{"x":1},{}]`, `[{},{}]`, ""},
+		{"removal", `[{"name":"a","x":1}]`, `[{"name":"a"}]`, `[{"name":"a","x":2}]`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			desired := items(tc.desired)
+			result, ok := composeListAdditions(items(tc.old), items(tc.adopted), desired)
+			if ok != (tc.want != "") || ok && !reflect.DeepEqual(result, items(tc.want)) {
+				t.Fatalf("result %v, composed %t", result, ok)
+			}
+			if !reflect.DeepEqual(desired, items(tc.desired)) {
+				t.Fatal("mutated rendered input")
+			}
+		})
+	}
+}

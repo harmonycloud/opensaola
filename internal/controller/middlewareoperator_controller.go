@@ -32,6 +32,7 @@ import (
 	"github.com/harmonycloud/opensaola/pkg/tools/ctxkeys"
 	appsv1 "k8s.io/api/apps/v1"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -112,7 +113,7 @@ func (r *MiddlewareOperatorReconciler) Reconcile(ctx context.Context, req ctrl.R
 // Uses named return value retErr so the deferred status-write logic can detect and propagate errors.
 func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Context, mo *v1.MiddlewareOperator) (retErr error) {
 	if !mo.DeletionTimestamp.IsZero() {
-		return r.deleteMiddlewareOperator(ctx, mo)
+		return r.deleteMiddlewareOperator(apply.WithResourceIntentEvents(ctx, r.Recorder), mo)
 	}
 	// Object is not being deleted, ensure finalizer exists
 	if !controllerutil.ContainsFinalizer(mo, v1.FinalizerMiddlewareOperator) {
@@ -162,7 +163,11 @@ func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Cont
 			mo.Status.ObservedGeneration = max(mo.Status.ObservedGeneration, mo.Generation)
 		}
 
+		review := updateFieldReview(mo, &mo.Status.Conditions, retErr, r.Recorder)
 		statusErr := k8s.UpdateMiddlewareOperatorStatus(ctx, r.Client, mo)
+		if statusErr == nil && (retErr == nil || review) {
+			statusErr = clearFieldChoice(ctx, r.Client, mo)
+		}
 		if statusErr != nil {
 			log.FromContext(ctx).Error(statusErr, "failed to update middlewareOperator status")
 			// If business logic succeeded but status write failed, propagate the error so the controller requeues.
@@ -202,8 +207,8 @@ func (r *MiddlewareOperatorReconciler) handleMiddlewareOperator(ctx context.Cont
 	ctx = apply.WithResourceIntentEvents(ctx, r.Recorder)
 	mo.SetGroupVersionKind(v1.GroupVersion.WithKind("MiddlewareOperator"))
 	pendingUpgrade := mo.Annotations[v1.AnnotationPendingUpgrade] != ""
-	needsPublication := observedGeneration == 0 || generation > observedGeneration || mo.Status.State == v1.StateUpdating ||
-		pendingUpgrade || wasReconcilePaused || mo.Status.PendingConfigurationWrite != nil || needsFieldTopologyRetry(mo.Status.Conditions, generation, false)
+	needsPublication := meta.IsStatusConditionTrue(mo.Status.Conditions, apply.FieldConflictCondition) || observedGeneration == 0 || generation > observedGeneration || mo.Status.State == v1.StateUpdating ||
+		pendingUpgrade || wasReconcilePaused || meta.IsStatusConditionFalse(mo.Status.Conditions, v1.CondTypeApplyOperator) || mo.Status.PendingConfigurationWrite != nil || needsFieldTopologyRetry(mo.Status.Conditions, generation, false)
 	if !needsPublication {
 		return nil
 	}
@@ -247,7 +252,8 @@ func (r *MiddlewareOperatorReconciler) deleteMiddlewareOperator(ctx context.Cont
 		return err
 	}
 	resolved.SetGroupVersionKind(v1.GroupVersion.WithKind("MiddlewareOperator"))
-	if err := middlewareoperator.HandleResource(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, consts.HandleActionDelete, resolved); err != nil {
+	preserved, err := middlewareoperator.DeleteResources(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, resolved, r.Recorder)
+	if err != nil {
 		logger.Error(err, "MiddlewareOperator cleanup failed", "finalizer_action", "pending", "cleanup_result", "error")
 		return err
 	}
@@ -260,8 +266,12 @@ func (r *MiddlewareOperatorReconciler) deleteMiddlewareOperator(ctx context.Cont
 		return err
 	}
 	k8s.MiddlewareOperatorCache.Delete(key.String())
-	r.Recorder.Event(mo, "Normal", "Deleted", "MiddlewareOperator cleanup completed")
-	logger.Info("MiddlewareOperator deletion cleanup completed", "finalizer_action", "remove", "cleanup_result", "success")
+	if preserved {
+		r.Recorder.Event(mo, "Normal", "DeletedWithPreservedRBAC", "MiddlewareOperator removed with unowned or unverified RBAC preserved")
+	} else {
+		r.Recorder.Event(mo, "Normal", "Deleted", "MiddlewareOperator cleanup completed")
+	}
+	logger.Info("MiddlewareOperator deletion cleanup completed", "finalizer_action", "remove", "cleanup_result", "success", "rbacPreserved", preserved)
 	return nil
 }
 
@@ -299,7 +309,10 @@ func (r *MiddlewareOperatorReconciler) handleDeployment(ctx context.Context, req
 		// Compare the actual deployment against the published deployment for diffs
 		err = middlewareoperator.CompareDeployment(ctxkeys.WithScheme(ctx, r.Scheme), r.Client, deployment, mo)
 		if err != nil {
-			return fmt.Errorf("failed to compare deployment with published deployment: %w", err)
+			err = fmt.Errorf("failed to compare deployment with published deployment: %w", err)
+			status.GetCondition(ctx, &mo.Status.Conditions, v1.CondTypeApplyOperator).Failed(ctx, err.Error(), mo.Generation)
+			mo.Status.State, mo.Status.Reason = v1.StateUnavailable, err.Error()
+			return errors.Join(err, k8s.UpdateMiddlewareOperatorStatus(ctx, r.Client, mo))
 		}
 	} else if apiErrors.IsNotFound(err) {
 		conditionApplyOperator := status.GetCondition(ctx, &mo.Status.Conditions, v1.CondTypeApplyOperator)

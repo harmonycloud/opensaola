@@ -19,6 +19,10 @@ package synchronizer
 import (
 	"context"
 	"testing"
+	"time"
+
+	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
@@ -182,4 +186,34 @@ func TestAcquireSyncCustomResourceSession_GVKHandover(t *testing.T) {
 		t.Fatalf("session registry = %#v, want replacement session after old release", actual)
 	}
 	second.release(key)
+}
+
+func TestPublicationJoinRefreshesOnlyItsExistingSubscription(t *testing.T) {
+	mid := new(v1.Middleware)
+	mid.Namespace, mid.Name = "projection-test", "primary"
+	cr := new(unstructured.Unstructured)
+	cr.SetGroupVersionKind(schema.GroupVersionKind{Group: "example.org", Version: "v1", Kind: "Broker"})
+	cr.SetName(mid.Name)
+	key := SyncCustomResourceSessionKey(mid.Namespace, mid.Name)
+	s, owner, err := acquireSyncCustomResourceSession(t.Context(), key, cr.GroupVersionKind(), cr.GetName())
+	if err != nil || !owner {
+		t.Fatalf("session setup: %v", err)
+	}
+	defer s.release(key)
+	events := make(chan string, 4)
+	for _, name := range []string{mid.Name, "unrelated"} {
+		d := RegisterDebouncer(mid.Namespace, name, func() { events <- name })
+		defer UnregisterDebouncerIfCurrent(mid.Namespace, name, d)
+	}
+	if err := SyncCustomResourceV2(t.Context(), nil, cr, mid); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case name := <-events:
+		if name != mid.Name || s.isStopped() {
+			t.Fatalf("unexpected subscription change: %s", name)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("new status rules had to wait for a Pod event")
+	}
 }

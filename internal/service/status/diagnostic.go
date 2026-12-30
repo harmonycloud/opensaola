@@ -207,7 +207,8 @@ func CauseCategory(err error) string {
 	// Stable resource intent errors take precedence over incidental words in
 	// field paths (for example template, tls, or registry). Match the complete
 	// prefix so wrapped and joined errors retain the same classification.
-	case strings.Contains(msg, "resource intent deletion blocked:"):
+	case strings.Contains(msg, "resource intent deletion blocked:"), strings.Contains(msg, "managed resource write blocked:"), strings.Contains(msg, "field topology migration:"):
+
 		return "Conflict"
 	case strings.Contains(msg, "resource did not fulfill intended deletions at ") || strings.Contains(msg, "resource did not converge to its declared fields") || strings.Contains(msg, "rendered intent does not match the resource schema"):
 		return "Validation"

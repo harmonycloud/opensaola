@@ -262,7 +262,7 @@ func TestCompleteAndFinalizeMiddlewareReconcileResume(t *testing.T) {
 		t.Fatalf("reconcile overrides = %#v", stored.Spec.ReconcileOverrides)
 	}
 
-	if err := FinalizeMiddlewareReconcileResume(context.Background(), cli, live.Name, live.Namespace, "pause-snapshot", v1.ReconcileResumePolicyMerge); err != nil {
+	if err := FinalizeMiddlewareReconcileResume(context.Background(), cli, &stored, v1.ReconcileResumePolicyMerge); err != nil {
 		t.Fatalf("FinalizeMiddlewareReconcileResume() error = %v", err)
 	}
 	if err := cli.Get(context.Background(), client.ObjectKey{Name: live.Name, Namespace: live.Namespace}, &stored); err != nil {

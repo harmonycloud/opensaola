@@ -90,6 +90,10 @@ def _delete_middleware_and_wait(ctx: PeriodicContext, ns: str, name: str, cr_kin
         timeout=180,
         diagnose=lambda: dump_cluster_diagnostics([ns]),
     )
+    return _setup_job_pods(ns, name)
+
+
+def _setup_job_pods(ns: str, name: str):
     return sorted(
         (
             {
@@ -285,6 +289,7 @@ def run_pending_upgrade(ctx: PeriodicContext):
     wait_package_ready("demo-2.0.0")
 
     vap_name = "opensaola-periodic-block-upgrade-deploy"
+    denial = "injected transient Deployment write failure"
     vap = {
         "apiVersion": "admissionregistration.k8s.io/v1",
         "kind": "ValidatingAdmissionPolicy",
@@ -302,7 +307,7 @@ def run_pending_upgrade(ctx: PeriodicContext):
             },
             "validations": [{
                 "expression": "object.metadata.name != 'upgrade-app'",
-                "message": "injected transient Deployment write failure",
+                "message": denial,
             }],
         },
     }
@@ -323,6 +328,18 @@ def run_pending_upgrade(ctx: PeriodicContext):
         apply_json(vap)
         apply_json(binding)
 
+        # Creating the binding does not mean admission is enforcing it yet.
+        # Prove that this Deployment update is denied before starting the upgrade.
+        wait_for(
+            "injected Deployment admission denial",
+            lambda: denial in run_expect_fail(
+                "kubectl", "-n", ns, "patch", "deployment/upgrade-app",
+                "--dry-run=server", "--type=merge", "-p", '{"spec":{"minReadySeconds":7}}',
+                timeout=10,
+            ),
+            timeout=60,
+            interval=1,
+        )
         kubectl(ns, "annotate", "mid", "upgrade-app", "middleware.cn/update=2.0.0")
 
         def observe_interrupted():
@@ -333,7 +350,7 @@ def run_pending_upgrade(ctx: PeriodicContext):
             st = m.get("status") or {}
             if (
                 st.get("state") == "Unavailable"
-                and "injected transient Deployment write failure" in st.get("reason", "")
+                and denial in st.get("reason", "")
                 and ann.get("middleware.cn/pending-upgrade")
                 and "middleware.cn/update" not in ann
                 and kubectl_json(ns, "cm", "upgrade-extra")
@@ -801,6 +818,27 @@ def _mc_get_sha(client_ns: str, endpoint: str, password: str, bucket: str, key: 
 
 
 def run_minio(ctx: PeriodicContext):
+    setup_at_deletion = {}
+
+    def delete_minio(ns, name):
+        # Background deletion removes the Job before its Pods. Verify collection
+        # before deleting the namespace, keeping the initial observation too.
+        remaining = _delete_middleware_and_wait(ctx, ns, name, "statefulset")
+        setup_at_deletion[name] = remaining
+
+        def collected():
+            nonlocal remaining
+            remaining = _setup_job_pods(ns, name)
+            return not remaining
+
+        if remaining:
+            wait_for(
+                f"MinIO setup Pods for {ns}/{name} deleted",
+                collected, timeout=180, interval=1,
+                diagnose=lambda: dump_cluster_diagnostics([ns]),
+            )
+        return remaining
+
     images = [
         ctx.candidate_image,
         KUBECTL_IMAGE,
@@ -975,7 +1013,7 @@ def run_minio(ctx: PeriodicContext):
     pvcs_after = {c["metadata"]["name"]: c["metadata"]["uid"] for c in kubectl_json(ns, "pvc")["items"]}
     check(pvcs_after == pvc_uids, f"MinIO PVC UIDs changed across member rejoin: {pvcs_after} != {pvc_uids}")
 
-    orphaned_ha = _delete_middleware_and_wait(ctx, ns, mid_name, "statefulset")
+    orphaned_ha = delete_minio(ns, mid_name)
 
     # Part B: Dual-AZ control (single valid SC) + dual-SC check
     apply_json({
@@ -1075,7 +1113,7 @@ def run_minio(ctx: PeriodicContext):
         aa_sha = _mc_put_and_sha(client_ns, aa_svc_ep, password, "minio-test", "aa-check.bin", size_kib=32)
         check(_mc_get_sha(client_ns, aa_svc_ep, password, "minio-test", "aa-check.bin") == aa_sha, "AA control S3 readback mismatch")
         _mc_exec(client_ns, f'mc --config-dir=/tmp/mc alias set target "{aa_svc_ep}" minio "{password}" >/dev/null && mc --config-dir=/tmp/mc rm "target/minio-test/aa-check.bin" >/dev/null')
-        orphaned_aa = _delete_middleware_and_wait(ctx, probe_ns, single_mid, "statefulset")
+        orphaned_aa = delete_minio(probe_ns, single_mid)
 
         dual_mid = "minio-aa-dual"
         dual_file = ctx.work_dir / "minio-aa-dual.json"
@@ -1145,7 +1183,7 @@ def run_minio(ctx: PeriodicContext):
             dual_pvcs = kubectl_json(probe_ns, "pvc")["items"]
             dual_result["pvcClasses"] = sorted({p["spec"].get("storageClassName") for p in dual_pvcs})
 
-        orphaned_dual = _delete_middleware_and_wait(ctx, probe_ns, dual_mid, "statefulset")
+        orphaned_dual = delete_minio(probe_ns, dual_mid)
     finally:
         run("kubectl", "delete", "storageclass", "standard-b", "--ignore-not-found")
         kubectl(None, "delete", "namespace", probe_ns, "--ignore-not-found", "--wait=true", "--timeout=120s")
@@ -1157,13 +1195,12 @@ def run_minio(ctx: PeriodicContext):
         "minioAaSingle": orphaned_aa,
         "minioAaDual": orphaned_dual,
     }
-    if any(orphaned_setup.values()):
-        orphaned_setup["note"] = "controller-delete-missing-background-propagation"
     return {
         "packageCommit": pkg_commit,
         "degradedReadWrite": {"obj1SHA": sha1, "obj2SHA": sha2, "rejoinReadableSeconds": rejoin_readable_s, "transientErrors": len(transient_errors)},
         "aaSingleControlZoneCounts": zone_counts,
         "dualStorageClassResult": dual_result,
+        "setupPodsAtJobDeletion": setup_at_deletion,
         "orphanedSetupJobPods": orphaned_setup,
     }
 

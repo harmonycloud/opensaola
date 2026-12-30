@@ -19,10 +19,12 @@ package apply
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
 
+	v1 "github.com/harmonycloud/opensaola/api/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -45,6 +47,10 @@ func intentLedgerName(owner client.Object, target *unstructured.Unstructured, co
 }
 
 type intentAttempt struct {
+	// The pre-image ignores status and server metadata. A rejected submit or a
+	// byte-equivalent business object is safe to replan after the RV fence.
+	BeforeDigest      string `json:"beforeDigest,omitempty"`
+	Rejected          bool   `json:"rejected,omitempty"`
 	ID                string `json:"id"`
 	AtomicWithdrawals bool   `json:"atomicWithdrawals,omitempty"`
 	// A matching operation on the target proves the atomic value was submitted
@@ -135,7 +141,15 @@ func (w *ManagedResourceWriter) publishIntent(ctx context.Context, owner client.
 	} else if len(plan.atomicReleases) > 0 {
 		candidate.Attempt.AtomicReleaseOperation = candidate.Attempt.ID
 	}
+	// The previous *confirmed* intent is evidence, including on a schema
+	// change. The planner independently decides whether it authorizes deletion.
 	candidate.DeletionBase = base
+	if base == nil {
+		candidate.Attempt.BeforeDigest, err = businessDigest(live)
+		if err != nil {
+			return err
+		}
+	}
 	if base != nil {
 		candidate.PreviousSchemas = base.PreviousSchemas
 		if base.versionSource != nil {
@@ -190,6 +204,20 @@ func (w *ManagedResourceWriter) publishIntent(ctx context.Context, owner client.
 	a[AnnotationResourceIntentOperation] = candidate.Attempt.ID
 	after.SetAnnotations(a)
 	if err := w.commitIntentPatch(ctx, live, after); err != nil {
+		// A 409 or 422 did not commit this business PATCH. Remember that fact
+		// under the same Secret RV. Never infer rejection from a timeout or a
+		// failed pointer installation following a successful POST.
+		if (apierrors.IsConflict(err) || apierrors.IsInvalid(err)) && !strings.HasPrefix(live.GetAnnotations()[AnnotationResourceIntentOperation], "create-") {
+			candidate.Attempt.Rejected = true
+			data, encodeErr := encodeResourceIntent(*candidate)
+			if encodeErr != nil {
+				return encodeErr
+			}
+			ledger.Data = data
+			if updateErr := w.Client.Update(ctx, ledger); updateErr != nil {
+				return fmt.Errorf("record rejected field transaction: %w", updateErr)
+			}
+		}
 		return err
 	}
 	if after.GetUID() != live.GetUID() {
@@ -234,6 +262,14 @@ func (w *ManagedResourceWriter) finishLedger(ctx context.Context, owner client.O
 	}
 	_, err = readIntentLedger(ledger, owner, live, candidate.Configuration)
 	return err
+}
+
+func businessDigest(live *unstructured.Unstructured) (string, error) {
+	raw, err := json.Marshal(intentObject(live).Object)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(raw)), nil
 }
 
 func (w *ManagedResourceWriter) resolvePendingIntent(ctx context.Context, owner client.Object, live, desired *unstructured.Unstructured, converter managedfields.TypeConverter, hash string, history resourceHistory) (*resourceIntent, error) {
@@ -331,13 +367,27 @@ func (w *ManagedResourceWriter) resolvePendingIntent(ctx context.Context, owner 
 		return &retryBase, nil
 	}
 	if !fenced && !sameDeclaration {
+		if identityOK && operation != pending.Attempt.ID {
+			if pending.Attempt.Rejected {
+				return base, nil
+			}
+			if pending.Attempt.BeforeDigest != "" {
+				digest, err := businessDigest(live)
+				if err != nil {
+					return nil, err
+				}
+				if digest == pending.Attempt.BeforeDigest {
+					return base, nil
+				}
+			}
+		}
 		// The POST succeeded, but the first pointer patch lost its RV race.
 		// There is no confirmed history to withdraw. Replan from live without
 		// promoting the unverified candidate or replaying its old patch.
-		if base == nil && identityOK && pending.Configuration == "" && pending.versionSource == nil &&
+		if base == nil && identityOK && pending.versionSource == nil &&
 			len(checks) == 0 && pending.Attempt.AtomicReleaseOperation == "" &&
 			strings.HasPrefix(operation, "create-") && live.GetAnnotations()[AnnotationResourceIntent] == "" &&
-			onlyAddsIntentMetadata(pending.Desired, next) {
+			canRetryInitialCreate(converter, plan, pending, live, next) {
 			return nil, nil
 		}
 		if !previousProjectionSatisfied(converter, base, pending, live) {
@@ -345,6 +395,51 @@ func (w *ManagedResourceWriter) resolvePendingIntent(ctx context.Context, owner 
 		}
 	}
 	return base, nil
+}
+
+func canRetryInitialCreate(c managedfields.TypeConverter, plan *DeclaredIntentMergeResult, pending *resourceIntent, live, next *unstructured.Unstructured) bool {
+	if pending.Configuration == "" {
+		return onlyAddsIntentMetadata(pending.Desired, next)
+	}
+
+	// Only the live POST's field manager proves creation. Both the pending
+	// attempt and the next inventory checkpoint may already be retries.
+	current := live.GetAnnotations()
+	old := pending.Desired.GetAnnotations()
+	want := next.GetAnnotations()
+	const writeID, uid = v1.AnnotationConfigurationWriteID, v1.AnnotationConfigurationUID
+	if !HasConfigurationCreateReceipt(live, current[writeID]) || old[writeID] == "" || want[writeID] == "" ||
+		old[v1.LabelConfigurations] != pending.Configuration || old[v1.AnnotationConfigurationOwnerUID] != string(pending.OwnerUID) {
+		return false
+	}
+
+	// A package-local Configuration can acquire a UID once published to the
+	// API. An existing UID must never be replaced or withdrawn on this path.
+	if old[uid] != "" && old[uid] != want[uid] {
+		return false
+	}
+	// A retry may already declare the UID while the original POST lacks it.
+	if current[uid] != old[uid] && (current[uid] != "" || current[writeID] == old[writeID]) {
+		return false
+	}
+
+	// Compare declarations exactly and verify the live projection. Normalize
+	// only the checkpoint markers on private copies, preserving external fields.
+	normalize := func(obj *unstructured.Unstructured) {
+		a := obj.GetAnnotations()
+		a[writeID] = old[writeID]
+		if old[uid] == "" {
+			delete(a, uid)
+		} else {
+			a[uid] = old[uid]
+		}
+		obj.SetAnnotations(a)
+	}
+	retry := next.DeepCopy()
+	normalize(retry)
+	observed := intentObject(live)
+	normalize(observed)
+	return reflect.DeepEqual(pending.Desired.Object, retry.Object) && plan.Validate(c, observed) == nil
 }
 
 // Compare the entire declared surface except for newly added metadata keys.

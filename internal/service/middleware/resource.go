@@ -19,6 +19,7 @@ package middleware
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -39,6 +40,7 @@ import (
 	"github.com/harmonycloud/opensaola/internal/service/middlewareconfiguration"
 	"github.com/harmonycloud/opensaola/internal/service/status"
 	"github.com/harmonycloud/opensaola/internal/service/watcher"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -107,6 +109,12 @@ func HandleResource(ctx context.Context, cli client.Client, action consts.Handle
 	if action == consts.HandleActionDelete {
 		baseline, err := hydrateDeleteContext(ctx, cli, m)
 		if err != nil {
+			// An invalid initial reference can fail before there was a publication.
+			// Only a missing definition qualifies, never a failed API request.
+			if (apierrors.IsNotFound(err) || errors.Is(err, middlewarebaseline.ErrNotFound)) && CanSkipDeleteCleanup(m) {
+				log.FromContext(ctx).Info("Skipping cleanup for unpublished Middleware with missing baseline", "baseline", m.Spec.Baseline)
+				return nil
+			}
 			return fmt.Errorf("hydrate delete context error: %w", err)
 		}
 		log.FromContext(ctx).Info("start executing Middleware delete cleanup",
@@ -259,7 +267,7 @@ func deletePrimaryResource(ctx context.Context, cli client.Client, m *v1.Middlew
 	// if the API already forgot this resource or the delete must be retried.
 	watcher.ReleaseCRWatcherForMiddleware(ctx, m.Namespace, m.Name, cr)
 	synchronizer.StopSyncCustomResource(synchronizer.SyncCustomResourceSessionKey(m.Namespace, m.Name))
-	if err := client.IgnoreNotFound(k8s.DeleteCustomResource(ctx, cli, cr)); err != nil {
+	if err := apply.DeletePrimaryResource(ctx, cli, m, *gvk); err != nil {
 		log.FromContext(ctx).Error(err, "delete custom resource error")
 		return err
 	}
@@ -338,7 +346,7 @@ func buildCustomResource(ctx context.Context, cli client.Client, action consts.H
 		return diagnostic(watcherErr, "check the dynamic custom-resource watcher registration and informer logs", status.ObjectRef{})
 	}
 
-	go syncPrimaryStatus(ctx, cli, cr, m, "custom resource sync exited with error")
+	go syncPrimaryStatus(ctx, cli, cr, m.DeepCopy(), "custom resource sync exited with error")
 	return nil
 }
 

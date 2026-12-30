@@ -26,10 +26,8 @@ import (
 	"github.com/harmonycloud/opensaola/pkg/tools"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/client-go/util/retry"
+
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 /*
@@ -37,98 +35,34 @@ File: deploy.go defines Deployment-related operations
 including but not limited to: resource creation, update, and deletion.
 */
 
-// CreateOrPatchDeployment creates or patches a Deployment.
-func CreateOrPatchDeployment(ctx context.Context, cli client.Client, deployment *appsv1.Deployment) error {
-	old, err := GetDeployment(ctx, cli, deployment.Name, deployment.Namespace)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	if old == nil {
-		return CreateDeployment(ctx, cli, deployment)
-	}
-	return PatchDeployment(ctx, cli, deployment)
-}
-
-// PatchDeployment updates a Deployment using patch.
-func PatchDeployment(ctx context.Context, cli client.Client, deployment *appsv1.Deployment) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		// Get the current Deployment
-		current, err := GetDeployment(ctx, cli, deployment.Name, deployment.Namespace)
-		if err != nil {
-			return err
-		}
-
-		// Use Patch to update only the changed fields
-		patch := client.MergeFrom(current.DeepCopy())
-
-		originalSelector := current.Spec.Selector
-		originalTemplateLabels := current.Spec.Template.Labels
-		current.Spec = deployment.Spec
-		current.Spec.Selector = originalSelector
-		current.Spec.Template.Labels = originalTemplateLabels
-
-		err = cli.Patch(ctx, current, patch)
-		if err != nil {
-			return err
-		}
-
-		log.FromContext(ctx).Info("Patch Deployment succeeded", "name", deployment.Name, "namespace", deployment.Namespace)
-		return nil
-	})
-}
-
-// CreateDeployment creates a Deployment.
-func CreateDeployment(ctx context.Context, cli client.Client, deployment *appsv1.Deployment) error {
-	// Check if the Deployment already exists
-	err := cli.Get(ctx, client.ObjectKey{
-		Namespace: deployment.Namespace,
-		Name:      deployment.Name,
-	}, &appsv1.Deployment{})
-	if err != nil && apierrors.IsNotFound(err) {
-		if err = cli.Create(ctx, deployment); err != nil {
-			return err
-		}
-		return nil
-	} else if err != nil {
-		return fmt.Errorf("get deployment error: %w", err)
-	}
-	return nil
-}
-
 // GetDeployment retrieves a Deployment.
 func GetDeployment(ctx context.Context, cli client.Client, name, namespace string) (*appsv1.Deployment, error) {
 	return getObject[appsv1.Deployment](ctx, cli, client.ObjectKey{Name: name, Namespace: namespace})
 }
 
-// DeleteDeployment deletes a Deployment.
-func DeleteDeployment(ctx context.Context, cli client.Client, name, namespace string) error {
-	deployment := new(appsv1.Deployment)
-	err := cli.Get(ctx, client.ObjectKey{
-		Namespace: namespace,
-		Name:      name,
-	}, deployment)
-	if err != nil {
-		return err
-	}
-	if err = cli.Delete(ctx, deployment); err != nil {
-		return err
-	}
-	return nil
-}
-
-// ReconcileDeploymentSpec compares and, if needed, restores the same observed
-// Deployment version. On conflict the controller starts with a fresh observation.
-func ReconcileDeploymentSpec(ctx context.Context, cli client.Client, live *appsv1.Deployment, desired appsv1.DeploymentSpec) error {
+// ReconcileDeploymentSpec writes the spec and package identity in one update
+// against the observed resourceVersion. Preserve all unrelated metadata.
+func ReconcileDeploymentSpec(ctx context.Context, cli client.Client, live *appsv1.Deployment, desired appsv1.DeploymentSpec, labels map[string]string) error {
 	expected := deploymentDriftTarget(live.Spec, desired)
 	same, err := deploymentSpecMatches(ctx, live.Spec, expected)
 	if err != nil {
 		return fmt.Errorf("compare deployment error: %w", err)
 	}
-	if same {
+	name, version := labels[v1.LabelPackageName], labels[v1.LabelPackageVersion]
+	updatePackage := name != "" && version != "" && (live.Labels[v1.LabelPackageName] != name || live.Labels[v1.LabelPackageVersion] != version)
+	if same && !updatePackage {
 		return nil
 	}
 	target := live.DeepCopy()
-	target.Spec = expected
+	if !same {
+		target.Spec = expected
+	}
+	if updatePackage {
+		if target.Labels == nil {
+			target.Labels = make(map[string]string)
+		}
+		target.Labels[v1.LabelPackageName], target.Labels[v1.LabelPackageVersion] = name, version
+	}
 	if err := cli.Update(ctx, target); err != nil {
 		return fmt.Errorf("update deployment error: %w", err)
 	}

@@ -409,7 +409,7 @@ func (m *intentDeclaredMerger) canRemoveLeaf(before, live any, typ intentDeclare
 		return false
 	}
 	if !m.equivalent(before, live, typ, path) {
-		m.blockDeletion(path, "historically declared value was changed externally")
+		m.blockDeletion(path, changedExternally)
 		return false
 	}
 	return true
@@ -535,9 +535,10 @@ func declaredListKeys(atom schema.Atom, opaque bool, path fieldpath.Path, inputs
 }
 
 type intentDeclaredMember struct {
-	id    string
-	value any
-	path  fieldpath.PathElement
+	position int
+	id       string
+	value    any
+	path     fieldpath.PathElement
 }
 
 // Both list identity and default capture may fill an absent schema key.
@@ -594,7 +595,7 @@ func (m *intentDeclaredMerger) listMembers(input intentDeclaredValue, atom schem
 			return nil, fmt.Errorf("duplicate associative identity at %s", intentSafePath(path))
 		}
 		seen[id] = true
-		out = append(out, intentDeclaredMember{id: id, value: item, path: element})
+		out = append(out, intentDeclaredMember{id: id, value: item, path: element, position: len(out)})
 	}
 	return out, nil
 }

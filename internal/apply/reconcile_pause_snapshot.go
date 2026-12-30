@@ -24,6 +24,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"reflect"
+	"slices"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -64,7 +67,7 @@ func (w *ManagedResourceWriter) PrepareReconcilePauseSnapshot(ctx context.Contex
 	if mid == nil || live == nil || mid.UID == "" || mid.ResourceVersion == "" {
 		return nil, invalidPauseSnapshot("owner UID and resourceVersion are required")
 	}
-	if err := verifyManagedIdentity(mid, live); err != nil {
+	if err := VerifyManagedIdentity(mid, live); err != nil {
 		return nil, err
 	}
 	if live.GetName() != mid.Name || live.GetNamespace() != mid.Namespace {
@@ -302,24 +305,33 @@ func CompleteMiddlewareReconcileResume(ctx context.Context, cli client.Client, m
 	return updateOverrideMirror(ctx, cli, now)
 }
 
-// FinalizeMiddlewareReconcileResume consumes a resume policy only after the
-// desired primary CR apply has succeeded. It preserves every other concurrent
-// metadata change.
-func FinalizeMiddlewareReconcileResume(ctx context.Context, cli client.Client, name, namespace, snapshotHash string, expectedPolicy v1.ReconcileResumePolicy) error {
+// FinalizeMiddlewareReconcileResume commits the successful apply before
+// consuming approval. After a lost response the remaining work is metadata
+// cleanup only. Never attach the old approval to another pause or instance.
+func FinalizeMiddlewareReconcileResume(ctx context.Context, cli client.Client, mid *v1.Middleware, policy v1.ReconcileResumePolicy) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		now := &v1.Middleware{}
-		if err := cli.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, now); err != nil {
+		now := new(v1.Middleware)
+		if err := ManagedResourceReader(cli).Get(ctx, client.ObjectKeyFromObject(mid), now); err != nil {
 			return err
 		}
-		if snapshotHash != "" && (now.Status.ReconcilePause == nil || now.Status.ReconcilePause.Hash != snapshotHash) {
-			return fmt.Errorf("middleware reconcile pause snapshot changed before resume finalization")
+		if now.UID != mid.UID || now.DeletionTimestamp != nil || now.Generation != mid.Generation ||
+			v1.IsReconcileSuspended(now.Annotations) || now.Status.ReconcileOverridesSecret != mid.Status.ReconcileOverridesSecret ||
+			now.Annotations[v1.AnnotationResumePolicy] != string(policy) {
+			return fmt.Errorf("middleware or permission changed before resume finalization")
 		}
-		policy, ok := v1.ReconcileResumePolicyFor(now.GetAnnotations())
-		if !ok {
-			return fmt.Errorf("middleware reconcile resume policy missing before finalization")
-		}
-		if policy != expectedPolicy {
-			return fmt.Errorf("middleware reconcile resume policy changed before finalization: got %q, want %q", policy, expectedPolicy)
+		if now.Status.ReconcilePause != nil || meta.IsStatusConditionTrue(now.Status.Conditions, v1.CondTypeReconcilePaused) {
+			if !reflect.DeepEqual(now.Status.ReconcilePause, mid.Status.ReconcilePause) {
+				return fmt.Errorf("middleware reconcile pause snapshot changed before resume finalization")
+			}
+			now.Status.Conditions = slices.Clone(mid.Status.Conditions)
+			meta.RemoveStatusCondition(&now.Status.Conditions, v1.CondTypeReconcilePaused)
+			meta.RemoveStatusCondition(&now.Status.Conditions, v1.CondTypeReconcileAdoption)
+			now.Status.ReconcilePause = nil
+			now.Status.ObservedGeneration = max(now.Status.ObservedGeneration, mid.Generation)
+			now.Status.State, now.Status.Reason = mid.Status.State, mid.Status.Reason
+			if err := cli.Status().Update(ctx, now); err != nil {
+				return err
+			}
 		}
 		delete(now.Annotations, v1.AnnotationResumePolicy)
 		return cli.Update(ctx, now)

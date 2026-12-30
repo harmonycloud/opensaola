@@ -267,6 +267,9 @@ func TestMiddlewareOperatorReconcile_ConvergesStatusInSingleUpdateAndRetriesErro
 				return nil
 			},
 			Create: func(ctx context.Context, next client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if obj.GetUID() == "" {
+					obj.SetUID(uuid.NewUUID())
+				}
 				if injectFuncs.Create != nil {
 					return injectFuncs.Create(ctx, next, obj, opts...)
 				}

@@ -39,7 +39,7 @@ helm package chart/opensaola \
 
 This keeps `dev` and `master` merge-friendly while still producing release charts with exact versions.
 
-If a chart-only fix is needed, bump only the chart version. The application image version can remain unchanged.
+The Docker workflow publishes each official chart, image and GitHub Release under the same version.
 
 ## Image Tag Policy
 
@@ -74,7 +74,7 @@ The bootstrap is fail-closed: until the first final Saola CLI Release exists and
 
 ### Required GitHub configuration
 
-No cross-repository secret is required. The only write path is the isolated `dev` lock sync job using the repository `GITHUB_TOKEN`, with `contents: write` and `actions: write`, so it can commit the stable lock and explicitly dispatch the follow-up Docker run.
+The workflow uses the repository's `GITHUB_TOKEN`. Only the `dev` CLI lock sync job commits source changes and dispatches another build. The tag check reads Actions runs, the image and chart jobs write packages to GHCR, and the final job uses `contents: write` and `packages: write` to create the GitHub Release and promote the stable image.
 
 Repository administrators should still verify the normal platform controls before relying on releases:
 
@@ -122,19 +122,27 @@ HELM_IMAGE_TAG=sha-abcdef1 make helm-deploy
 
 Before tagging a candidate, run `make test-release` on the local validation machine with the original packages and images. Keep the resulting `summary.tsv` and package matrix report, and verify the required cases passed for the candidate being promoted. See the [testing guide](testing-guide.md) for inputs and reruns.
 
-1. Merge all intended changes into `master`.
-2. Ensure CI and Docker workflows are green on `master`.
-3. Create an immutable release tag:
+1. Merge the candidate into `master` through a PR and verify the resulting source matches what was tested. Wait for CI and Docker to succeed on that exact `master` commit. If path filters skipped Docker for a documentation change, dispatch Docker manually on the same commit on `master`.
+2. Verify the full SHA and tag the tested remote `master` commit. Substitute the actual remote and version.
 
    ```bash
-   git tag v0.1.3
-   git push origin v0.1.3
+   git fetch origin master
+   git log -1 --format='%H %s' origin/master
+   git tag -a v0.1.3 origin/master -m 'OpenSaola v0.1.3'
+   git push origin refs/tags/v0.1.3
    ```
 
-4. Confirm the Docker workflow published the matching image tags, especially `vX.Y.Z` and `sha-<shortsha>`.
-5. Confirm the Helm Chart Release workflow published the matching OCI chart. The workflow injects `--version X.Y.Z` and `--app-version vX.Y.Z`; do not hand-edit those values differently on `master`.
-6. Create or update the GitHub Release notes with image and chart references.
-7. Bump source branch development metadata only when the next development line changes; keep the same `Chart.yaml` content across `dev` and `master`.
+3. Follow the **Docker** run for the tag. It checks the tag against the current remote `master` commit and both successful branch runs. It publishes the versioned image and calls the Helm Chart Release workflow from the same commit. The chart uses the version from the tag. The job downloads the pushed chart and compares it byte for byte with the local package.
+4. Once both artifacts are available, the workflow verifies the versioned image digest against the build and creates a GitHub Release with image and chart references. For a stable version it verifies GitHub Latest, promotes the exact multi-platform digest to `latest`, and verifies the result. For a prerelease, it checks the prerelease flag and leaves both stable pointers unchanged.
+5. Verify the completed run, release URL, tag, image digest and chart version. Keep the development defaults in `Chart.yaml`.
+
+### Failures and retries
+
+- If a tag targets the wrong commit, keep the tag immutable. Merge the correction into `master` and use a new version. For pending branch checks, rerun failed jobs after the checks pass on that commit.
+- Publishing the versioned image, chart and Release happens in separate steps. Inspect any existing artifacts and select **Re-run failed jobs** on the tagged Docker run. Never move the tag. Dispatching the chart workflow alone for a version tag cannot publish the chart.
+- A retry leaves a matching published Release intact. Resolve any draft or conflicting release type manually. GitHub Latest and image `latest` change separately. Wait for the final digest check before considering the release complete.
+- Rerunning a tag created before this change uses its original workflow. Only tags containing the new workflow have these checks.
+- Run `make test-release-automation` to check scripts and job dependencies offline. Verify hosted permissions and branch protection on GitHub.
 
 ## Conflict Resolution Rule
 

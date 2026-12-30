@@ -22,6 +22,7 @@ import (
 	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/managedfields"
 	"k8s.io/kube-openapi/pkg/validation/spec"
@@ -274,4 +275,157 @@ func declaredTestConverter(tb testing.TB) managedfields.TypeConverter {
 		tb.Fatal(err)
 	}
 	return converter
+}
+
+func TestLegacyNamedWithdrawalRequiresWholeListProof(t *testing.T) {
+	c := declaredTestConverter(t)
+	base := intentTestObject(t, `{"containers":[{"name":"worker","mounts":[{"name":"logs","dir":"/logs"}]}],"volumes":[{"name":"logs"}]}`)
+	for _, tt := range []struct {
+		name, desired, extra string
+		fail                 bool
+	}{
+		{"whole", `{}`, `"resources":{}`, false},
+		{"retained member", `{"containers":[{"name":"worker"}]}`, `"resources":{}`, false},
+		{"limits", `{}`, `"resources":{"cpu":"1"}`, true},
+		{"external payload", `{}`, `"env":[{"name":"ops"}]`, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			live := intentTestObject(t, `{"containers":[{"name":"worker","mounts":[{"name":"logs","dir":"/logs"}],`+tt.extra+`}],"volumes":[{"name":"logs"}]}`)
+			d := intentTestObject(t, tt.desired)
+			p, err := PlanLegacyResourceIntentDeletions(c, base, live, d, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = p.DeletionConflictError(); tt.fail {
+				if err == nil {
+					t.Fatal("expected protection")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected := intentTestObject(t, `{"containers":[{"name":"worker","resources":{}}]}`)
+			if !reflect.DeepEqual(expected.Object, p.Object.Object) {
+				t.Fatalf("did not withdraw just the declared data: %s", intentTestJSON(p.Object.Object))
+			}
+			if err := ValidateResourceIntentDeletions(c, p, p.Object); err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateResourceIntentDeletions(c, p, live); err == nil {
+				t.Fatal("accepted unreleased fields")
+			}
+		})
+	}
+}
+func TestAtomicDefaultSupplementsAreScopedToNativeResource(t *testing.T) {
+	path := fieldpath.MakePathOrDie("spec", "limits", 0)
+	m := intentDeclaredMerger{nativeType: reflect.TypeFor[*corev1.LimitRange]()}
+	target := map[string]any{"type": "Container", "max": map[string]any{"cpu": "3"}}
+	for _, field := range []string{"default", "defaultRequest"} {
+		values := map[string]any{"cpu": "2", "memory": "1Gi"}
+		if m.omitDerivedLimits(path, target, field, values) || !reflect.DeepEqual(values, map[string]any{"memory": "1Gi"}) {
+			t.Fatalf("unrelated %s was lost or a derived CPU value was pinned: %v", field, values)
+		}
+		custom := intentDeclaredMerger{}
+		if custom.omitDerivedLimits(path, target, field, map[string]any{"cpu": "2"}) {
+			t.Fatal("a CR with the same property names must retain its own data")
+		}
+	}
+}
+
+// The legacy writer saw the whole list. When a different mount has been
+// added since, the user can explicitly preserve it and withdraw the old
+// pair in one edit. Both lists must agree even when the old path changed.
+func TestLegacyExplicitSiblingWithdrawal(t *testing.T) {
+	c := declaredTestConverter(t)
+	base := intentTestObject(t, `{"containers":[{"name":"worker","mounts":[{"name":"logs","dir":"/logs"}]}],"volumes":[{"name":"logs"}]}`)
+	next := intentTestObject(t, `{"containers":[{"name":"worker","mounts":[{"name":"ops","dir":"/ops"}]}],"volumes":[{"name":"ops"}]}`)
+	for _, tc := range []struct {
+		name, log string
+		blocked   bool
+	}{
+		{"explicit supplement", "/logs", false},
+		{"old member externally changed", "/manual", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := intentTestObject(t, `{"containers":[{"name":"worker","mounts":[{"name":"ops","dir":"/ops"},{"name":"logs","dir":"`+tc.log+`"}]}],"volumes":[{"name":"ops"},{"name":"logs"}]}`)
+			p, err := PlanLegacyResourceIntentDeletions(c, base, live, next, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (p.DeletionConflictError() != nil) != tc.blocked {
+				t.Fatalf("unexpected decision: %v", p.DeletionConflictError())
+			}
+			if tc.blocked {
+				return
+			}
+			if !reflect.DeepEqual(p.Object.Object, next.Object) {
+				t.Fatalf("stale mount or volume: %s", intentTestJSON(p.Object.Object))
+			}
+			if err := ValidateResourceIntentDeletions(c, p, next); err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateResourceIntentDeletions(c, p, live); err == nil {
+				t.Fatal("accepted stale mounts")
+			}
+		})
+	}
+}
+
+func TestAtomicTemplateSupplements(t *testing.T) {
+	converter := declaredTestConverter(t)
+	const original = `{"metadata":{"name":"data"},"spec":{"size":"1Gi","dataSource":null}}`
+	const actual = `{"metadata":{"name":"data","annotations":{"ops":"keep"}},"spec":{"size":"1Gi"},"status":{}}`
+	const resized = `{"metadata":{"name":"data"},"spec":{"size":"2Gi","dataSource":null}}`
+	const kept = `{"metadata":{"name":"data","annotations":{"ops":"keep"}},"spec":{"size":"2Gi","dataSource":null},"status":{}}`
+	const logs = `{"metadata":{"name":"logs"},"spec":{"size":"1Gi"}}`
+	templates := func(t *testing.T, items string) *unstructured.Unstructured {
+		t.Helper()
+		return intentTestObject(t, `{"templates":[`+items+`]}`)
+	}
+	for _, tc := range []struct{ name, live, desired, want string }{
+		{"append", actual, resized + "," + logs, kept + "," + logs},
+		{"prepend", actual, logs + "," + resized, logs + "," + kept},
+		{"do not transfer on rename", actual, logs, ""},
+		{"duplicate destination", actual, resized + "," + resized, ""},
+		{"duplicate source", actual + "," + actual, resized, ""},
+		{"different namespace", actual, `{"metadata":{"name":"data","namespace":"other"}}`, ""},
+		{"different UID", actual, `{"metadata":{"name":"data","uid":"replacement"}}`, ""},
+		{"different kind", actual, `{"kind":"Service","metadata":{"name":"data"}}`, ""},
+		{"external member omitted", actual + "," + logs, resized, ""},
+		{"mixed name formats", actual, `{"name":"data"}`, ""},
+		{"unidentified member", actual, resized + `,{"spec":{}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before, live, wanted := templates(t, original), templates(t, tc.live), templates(t, tc.desired)
+			plan, err := PlanDeclaredResourceIntent(converter, before, live, wanted, wanted, nil)
+			if err == nil {
+				w := new(ManagedResourceWriter)
+				err = w.preserveAtomicFields(t.Context(), nil, converter, plan, live, &resourceIntent{Desired: before}, false)
+			}
+			if tc.want == "" {
+				if err == nil || !strings.Contains(err.Error(), ".spec.templates") {
+					t.Fatalf("ambiguous template replacement: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			expect := templates(t, tc.want)
+			if !reflect.DeepEqual(plan.Object.Object, expect.Object) {
+				t.Fatalf("unexpected templates: %s", intentTestJSON(plan.Object.Object))
+			}
+			if err := plan.Validate(converter, expect); err != nil {
+				t.Fatal(err)
+			}
+			if err := plan.Validate(converter, wanted); err == nil {
+				t.Fatal("server discarded a carried field")
+			}
+			if !reflect.DeepEqual(wanted, templates(t, tc.desired)) {
+				t.Fatal("supplement entered the desired declaration")
+			}
+		})
+	}
 }

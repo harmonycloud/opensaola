@@ -78,7 +78,7 @@ func managedWriteBlocked(format string, args ...any) error {
 
 // Identity failures reach MID/MO status as well as logs. Include only the
 // identity and known ownership markers, never rendered data or arbitrary metadata.
-func managedIdentityError(owner client.Object, live *unstructured.Unstructured, configuration, format string, args ...any) error {
+func managedIdentityError(owner, live client.Object, configuration, format string, args ...any) error {
 	kind := owner.GetObjectKind().GroupVersionKind().Kind
 	switch owner.(type) {
 	case *v1.Middleware:
@@ -96,8 +96,9 @@ func managedIdentityError(owner client.Object, live *unstructured.Unstructured, 
 	if ref := metav1.GetControllerOf(live); ref != nil {
 		controller = fmt.Sprintf("%s %s (apiVersion=%s, uid=%q)", ref.Kind, ref.Name, ref.APIVersion, ref.UID)
 	}
+	gvk := live.GetObjectKind().GroupVersionKind()
 	details := fmt.Sprintf("resource=%s %s (apiVersion=%s); expected owner=%s %s (apiVersion=%s, uid=%q); actual controller owner=%s",
-		live.GetKind(), resourceName, live.GetAPIVersion(), kind, client.ObjectKeyFromObject(owner), v1.GroupVersion, owner.GetUID(), controller)
+		gvk.Kind, resourceName, gvk.GroupVersion().String(), kind, client.ObjectKeyFromObject(owner), v1.GroupVersion, owner.GetUID(), controller)
 	if configuration != "" {
 		details += fmt.Sprintf("; configuration=%q", configuration)
 	}
@@ -158,7 +159,17 @@ func (w *ManagedResourceWriter) freshWriteOwner(ctx context.Context, owner clien
 	return fresh, nil
 }
 
-func verifyManagedIdentity(owner client.Object, live *unstructured.Unstructured) error {
+// VerifyManagedIdentity checks the current controller reference, not the name or
+// a previous successful publication. A write must still use this exact version.
+func VerifyManagedIdentity(owner, live client.Object) error {
+	if owner.GetUID() == "" || live.GetUID() == "" || owner.GetDeletionTimestamp() != nil || live.GetDeletionTimestamp() != nil {
+		return managedIdentityError(owner, live, "", "invalid resource identity: owner UID=%q, resource UID=%q, owner deleting=%t, resource deleting=%t",
+			owner.GetUID(), live.GetUID(), owner.GetDeletionTimestamp() != nil, live.GetDeletionTimestamp() != nil)
+	}
+	return verifyController(owner, live)
+}
+
+func verifyController(owner, live client.Object) error {
 	kind := ""
 	switch owner.(type) {
 	case *v1.Middleware:
@@ -167,10 +178,6 @@ func verifyManagedIdentity(owner client.Object, live *unstructured.Unstructured)
 		kind = "MiddlewareOperator"
 	default:
 		return managedIdentityError(owner, live, "", "unsupported owner %T", owner)
-	}
-	if owner.GetUID() == "" || live.GetUID() == "" || owner.GetDeletionTimestamp() != nil || live.GetDeletionTimestamp() != nil {
-		return managedIdentityError(owner, live, "", "invalid resource identity: owner UID=%q, resource UID=%q, owner deleting=%t, resource deleting=%t",
-			owner.GetUID(), live.GetUID(), owner.GetDeletionTimestamp() != nil, live.GetDeletionTimestamp() != nil)
 	}
 	ref := metav1.GetControllerOf(live)
 	if ref == nil {
@@ -182,6 +189,30 @@ func verifyManagedIdentity(owner client.Object, live *unstructured.Unstructured)
 	}
 	return nil
 }
+
+// DeletePrimaryResource also runs for failed installations. Skip unrelated
+// objects and let finalization continue. A change after the read must cause a
+// fresh reconcile, including when we lost the response to an earlier DELETE.
+func DeletePrimaryResource(ctx context.Context, cli client.Client, owner client.Object, gvk schema.GroupVersionKind) error {
+	live := &unstructured.Unstructured{}
+	live.SetGroupVersionKind(gvk)
+	if err := ManagedResourceReader(cli).Get(ctx, client.ObjectKeyFromObject(owner), live); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if err := verifyController(owner, live); err != nil {
+		reportIntentPreserved(ctx, owner, live, "skipped deletion: "+err.Error())
+		return nil
+	}
+	if live.GetDeletionTimestamp() != nil {
+		return nil
+	}
+	uid, rv := live.GetUID(), live.GetResourceVersion()
+	if owner.GetUID() == "" || uid == "" || rv == "" {
+		return managedWriteBlocked("missing primary resource deletion precondition for %s %s", gvk.Kind, client.ObjectKeyFromObject(live))
+	}
+	return client.IgnoreNotFound(cli.Delete(ctx, live, client.Preconditions{UID: &uid, ResourceVersion: &rv}, client.PropagationPolicy(metav1.DeletePropagationBackground)))
+}
+
 func cleanApplyObject(desired *unstructured.Unstructured) *unstructured.Unstructured {
 	result := desired.DeepCopy()
 	result.SetManagedFields(nil)
@@ -192,7 +223,7 @@ func cleanApplyObject(desired *unstructured.Unstructured) *unstructured.Unstruct
 		unstructured.RemoveNestedField(result.Object, "metadata", key)
 	}
 	annotations := result.GetAnnotations()
-	for _, key := range []string{AnnotationResourceIntent, AnnotationResourceIntentOperation} {
+	for _, key := range []string{AnnotationResourceIntent, AnnotationResourceIntentOperation, ResolveConflictAnnotation} {
 		delete(annotations, key)
 	}
 	result.SetAnnotations(annotations)
@@ -331,7 +362,7 @@ func (w *ManagedResourceWriter) ReconcileWithUID(ctx context.Context, owner clie
 		} else if err == nil {
 			adopt := false
 			if configuration == "" {
-				if err = verifyManagedIdentity(fresh, live); err != nil {
+				if err = VerifyManagedIdentity(fresh, live); err != nil {
 					return "", err
 				}
 			} else {

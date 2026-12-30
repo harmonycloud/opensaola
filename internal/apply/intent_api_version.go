@@ -224,7 +224,7 @@ func (w *ManagedResourceWriter) VerifyVersionedSpecs(ctx context.Context, owner 
 			err = fmt.Errorf("paused fields %s -> %s: %w", from.GroupVersion(), to.GroupVersion(), err)
 		}
 	}()
-	if err := verifyManagedIdentity(owner, live); err != nil {
+	if err := VerifyManagedIdentity(owner, live); err != nil {
 		return err
 	}
 	if sourceHash == "" {

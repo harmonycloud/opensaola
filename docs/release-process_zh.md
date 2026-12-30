@@ -39,7 +39,7 @@ helm package chart/opensaola \
 
 这样 `dev` 和 `master` 合并时不需要为版本字段反复解决冲突，同时正式 chart 仍然有精确版本。
 
-如果只是修复 chart 模板或 values，可以只递增 chart version，应用镜像版本不必同步变化。
+正式版本由 Docker 工作流统一发布，Chart、应用镜像和 GitHub Release 使用同一版本号。
 
 ## 镜像 Tag 策略
 
@@ -74,7 +74,7 @@ Saola CLI 独立发布。OpenSaola 不需要下游 dispatch token、自动化 PA
 
 ### 必需的 GitHub 外部配置
 
-不需要跨仓库 secret。唯一写路径是隔离的 `dev` lock 同步 job，使用仓库 `GITHUB_TOKEN`，只授予 `contents: write` 和 `actions: write`，用于提交 stable lock 并显式触发后续 Docker 运行。
+工作流使用仓库自带的 `GITHUB_TOKEN`。只有 `dev` 的 CLI lock 同步任务需要提交源码并重新触发构建。版本标签的前置检查读取 Actions 记录，镜像和 Chart 任务写入 GHCR，最后一个发布任务需要 `contents: write` 和 `packages: write` 来创建 GitHub Release 并更新稳定镜像。
 
 仓库管理员仍应在正式依赖该链路前核验常规平台控制：
 
@@ -122,19 +122,27 @@ HELM_IMAGE_TAG=sha-abcdef1 make helm-deploy
 
 封板时，在能访问原包与镜像的本地测试机对候选源码运行 `make test-release`。保存本轮 `summary.tsv` 和原包矩阵报告，确认必测场景通过后，再对该候选提交执行下列发布步骤。测试输入、阻塞状态和复跑方法见[测试指南](testing-guide_zh.md)。
 
-1. 将计划发布的变更全部合入 `master`。
-2. 确认 `master` 上 CI 和 Docker workflow 均已通过。
-3. 创建不可变发布 tag：
+1. 将候选变更通过 PR 合入 `master`，确认合入后的源码与验收范围一致。等该提交在 `master` 上的 CI 和 Docker 两项检查都成功。仅修改文档时，若 Docker 因路径过滤没有启动，可对同一 `master` 提交手动运行 Docker 工作流。
+2. 从远端 `master` 的已验证提交打标签。先核对完整 SHA，再替换示例版本和远端名。
 
    ```bash
-   git tag v0.1.3
-   git push origin v0.1.3
+   git fetch origin master
+   git log -1 --format='%H %s' origin/master
+   git tag -a v0.1.3 origin/master -m 'OpenSaola v0.1.3'
+   git push origin refs/tags/v0.1.3
    ```
 
-4. 确认 Docker workflow 已发布匹配的镜像 tag，尤其是 `vX.Y.Z` 和 `sha-<shortsha>`。
-5. 确认 Helm Chart Release workflow 已发布匹配的 OCI chart。该 workflow 会注入 `--version X.Y.Z` 和 `--app-version vX.Y.Z`；不要在 `master` 上手工维护另一套不同值。
-6. 创建或更新 GitHub Release notes，写清镜像和 chart 引用。
-7. 只有进入下一条开发线时才调整源码分支的开发态元数据；`dev` 和 `master` 应尽量保持相同的 `Chart.yaml` 内容。
+3. 查看该标签的 **Docker** 工作流。它先确认标签提交等于远端 `master` 当前提交，且同一个提交的 CI 和 Docker 均已成功。检查通过后发布版本镜像，再调用同一提交中的 Helm Chart Release 工作流。Chart 使用标签注入版本，推送后重新下载并逐字节比对。
+4. 核对版本镜像摘要与本次构建一致后，自动生成带镜像和 Chart 地址的 GitHub Release。正式版须回读确认 GitHub Latest，再将该次构建的双架构镜像摘要标记为 `latest` 并回读校验。预发布版本会回读确认已标记为 prerelease，两个稳定版指向保持不变。
+5. 确认整个工作流成功，核对 Release 链接、版本标签、镜像摘要和 Chart 版本。源码中的 `Chart.yaml` 保持开发态默认值。
+
+### 失败和重试
+
+- 标签指向错误提交时，停止发布，保留已推送的标签。将修复合入 `master` 后使用新的版本。测试尚未完成时，等同一提交的检查通过后重跑失败的任务。
+- 版本镜像、Chart 和 Release 分步骤发布。中途失败时，已经推送的制品仍可能存在。检查原运行的结果，在该标签的 Docker 工作流中选择 **Re-run failed jobs**，不要重建同名标签。对版本标签单独触发 Helm 工作流不会发布 Chart。
+- 重试会保留同一标签下已发布且类型一致的 Release。已有草稿或正式版与预发布标记冲突时，先人工核实。GitHub Latest 和镜像 `latest` 分别更新，只有最后的摘要检查通过后才算完成。
+- 工作流改动只在包含修复的提交上生效。重跑旧标签的工作流仍然使用旧流程。
+- 本地执行 `make test-release-automation` 可离线验证脚本和任务依赖。托管运行权限和分支保护需在 GitHub 核实。
 
 ## 冲突处理规则
 

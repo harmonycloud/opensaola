@@ -67,6 +67,29 @@ func (m *intentDeclaredMerger) withdrawContainer(before, live intentDeclaredValu
 	return intentDeclaredValue{}
 }
 
+// LimitRange recalculates omitted container defaults from the declared limits.
+// Do not pin the last admission result on the next edit. Filter each resource
+// independently on a copy, so a CPU change cannot drop unrelated memory keys.
+func (m *intentDeclaredMerger) omitDerivedLimits(path fieldpath.Path, target map[string]any, field string, copyOfLive any) bool {
+	if (field != "default" && field != "defaultRequest") || target["type"] != string(corev1.LimitTypeContainer) ||
+		declaredNativePathType(m.nativeType, path) != reflect.TypeFor[corev1.LimitRangeItem]() {
+		return false
+	}
+	values, ok := copyOfLive.(map[string]any)
+	if !ok {
+		return false
+	}
+	maximum, _ := target["max"].(map[string]any)
+	minimum, _ := target["min"].(map[string]any)
+	defaults, _ := target["default"].(map[string]any)
+	for resource := range values {
+		if maximum[resource] != nil || (field == "defaultRequest" && (minimum[resource] != nil || defaults[resource] != nil)) {
+			delete(values, resource)
+		}
+	}
+	return len(values) == 0
+}
+
 func nativeDefaultParent(root reflect.Type, path fieldpath.Path) reflect.Type {
 	return nativeUnderlyingType(declaredNativePathType(root, path[:len(path)-1]))
 }

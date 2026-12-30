@@ -25,17 +25,17 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// CanSkipDeleteCleanup reports whether finalizer removal can proceed without
-// rendering/deleting owned resources. If neither extra resources nor the main
-// custom resource were ever successfully applied, there is nothing for the
-// Middleware delete handler to clean up.
+// CanSkipDeleteCleanup is only for missing prerequisites before cleanup starts.
+// A failed publication may have written children before reporting its error.
+// Never use missing status to suppress a failure during resource cleanup.
 func CanSkipDeleteCleanup(m *v1.Middleware) bool {
 	if m == nil {
 		return true
 	}
-	return m.Status.PendingConfigurationWrite == nil && len(m.Status.RenderedConfigurationResources) == 0 &&
-		!meta.IsStatusConditionTrue(m.Status.Conditions, v1.CondTypeBuildExtraResource) &&
-		!meta.IsStatusConditionTrue(m.Status.Conditions, v1.CondTypeApplyCluster)
+	return m.Status.ObservedGeneration == 0 && m.Status.CustomResources.CreationTimestamp.IsZero() &&
+		m.Status.PendingConfigurationWrite == nil && len(m.Status.RenderedConfigurationResources) == 0 &&
+		meta.FindStatusCondition(m.Status.Conditions, v1.CondTypeBuildExtraResource) == nil &&
+		meta.FindStatusCondition(m.Status.Conditions, v1.CondTypeApplyCluster) == nil
 }
 
 func deleteFields(m *v1.Middleware) k8s.DeleteFields {

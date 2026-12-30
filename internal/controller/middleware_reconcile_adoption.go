@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"net"
+	"time"
 
 	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/opensaola/internal/apply"
@@ -52,6 +54,10 @@ func isTransientPauseError(err error) bool {
 
 func (r *MiddlewareReconciler) handlePauseActionError(ctx context.Context, mid *v1.Middleware, reason, message string, actionErr error) (bool, ctrl.Result, error) {
 	recordErr := r.recordMiddlewarePauseFailure(ctx, mid, reason, message)
+	if recordErr == nil && apierrors.IsNotFound(actionErr) && mid.Status.ReconcilePause != nil {
+		// The Secret can be restored without a change to the Middleware.
+		return true, ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+	}
 	if !isTransientPauseError(actionErr) {
 		return true, ctrl.Result{}, recordErr
 	}
@@ -76,6 +82,26 @@ func (r *MiddlewareReconciler) handleMiddlewareReconcilePause(ctx context.Contex
 	suspended := v1.IsReconcileSuspended(annotations)
 	paused := hasReconcilePaused(mid.Status.Conditions)
 
+	if policy == v1.ReconcileResumePolicyApply && (suspended || paused) {
+		// A failed merge may already have published a provisional override.
+		// Apply restores the accepted state from before this pause, never that
+		// intermediate approval. Explicit apply also works without a valid snapshot.
+		previous := mid.Spec.ReconcileOverrides
+		if snap := mid.Status.ReconcilePause; snap != nil {
+			data, err := apply.NewManagedResourceWriter(r.Client).LoadReconcilePauseSnapshot(ctx, mid, snap)
+			if err == nil {
+				previous = data.PreviousOverrides
+			} else if !apierrors.IsNotFound(err) && !errors.Is(err, apply.ErrReconcilePauseSnapshotInvalid) {
+				return true, ctrl.Result{}, err
+			}
+		}
+		if suspended || !equality.Semantic.DeepEqual(previous, mid.Spec.ReconcileOverrides) {
+			if err := apply.CompleteMiddlewareReconcileResume(ctx, r.Client, mid, snapshotHash(mid), policy, previous); err != nil {
+				return true, ctrl.Result{}, err
+			}
+			return true, ctrl.Result{Requeue: true}, nil
+		}
+	}
 	if suspended {
 		if policyRaw != "" && !policyValid {
 			return true, ctrl.Result{}, r.recordMiddlewarePauseFailure(ctx, mid, v1.CondReasonReconcileAdoptionFailed,
@@ -84,18 +110,18 @@ func (r *MiddlewareReconciler) handleMiddlewareReconcilePause(ctx context.Contex
 		switch policy {
 		case v1.ReconcileResumePolicyMerge:
 			return r.mergePausedMiddleware(ctx, mid)
-		case v1.ReconcileResumePolicyApply:
-			if err := apply.CompleteMiddlewareReconcileResume(ctx, r.Client, mid, snapshotHash(mid), v1.ReconcileResumePolicyApply, mid.Spec.ReconcileOverrides); err != nil {
-				return true, ctrl.Result{}, err
-			}
-			log.FromContext(ctx).Info("Middleware reconcile resume approved with apply policy", "name", mid.Name, "namespace", mid.Namespace)
-			return true, ctrl.Result{Requeue: true}, nil
 		default:
 			return r.captureMiddlewarePause(ctx, mid)
 		}
 	}
 
 	if !paused {
+		if policyValid && mid.Status.ReconcilePause == nil {
+			if err := apply.FinalizeMiddlewareReconcileResume(ctx, r.Client, mid, policy); err != nil {
+				return true, ctrl.Result{}, err
+			}
+			return true, ctrl.Result{Requeue: true}, nil
+		}
 		return false, ctrl.Result{}, nil
 	}
 	if !policyValid {
@@ -203,37 +229,17 @@ func (r *MiddlewareReconciler) finalizeMiddlewareReconcileResume(ctx context.Con
 	if !ok {
 		return fmt.Errorf("middleware reconcile resume policy missing before finalization")
 	}
-	expectedSnapshotHash := snapshotHash(mid)
-	if err := apply.FinalizeMiddlewareReconcileResume(ctx, r.Client, mid.Name, mid.Namespace, expectedSnapshotHash, policy); err != nil {
+	removeCondition(&mid.Status.Conditions, v1.CondTypeReconcilePaused)
+	removeCondition(&mid.Status.Conditions, v1.CondTypeReconcileAdoption)
+	mid.Status.State, mid.Status.Reason = publicationState(mid, &mid.Status.Conditions, nil)
+	if err := apply.FinalizeMiddlewareReconcileResume(ctx, r.Client, mid, policy); err != nil {
 		return err
-	}
-	cleared := false
-	if err := r.patchMiddlewarePauseStatus(ctx, mid, func(status *v1.MiddlewareStatus) {
-		cleared = false // Each conflict retry must confirm the current session.
-		currentHash := ""
-		if status.ReconcilePause != nil {
-			currentHash = status.ReconcilePause.Hash
-		}
-		if currentHash != expectedSnapshotHash {
-			return
-		}
-		status.ReconcilePause = nil
-		removeCondition(&status.Conditions, v1.CondTypeReconcilePaused)
-		// A previous failed merge must not keep the Middleware Unavailable after
-		// an explicitly approved apply or a later merged apply has succeeded.
-		removeCondition(&status.Conditions, v1.CondTypeReconcileAdoption)
-		cleared = true
-	}); err != nil {
-		return err
-	}
-	if !cleared {
-		return fmt.Errorf("middleware reconcile pause snapshot changed before status finalization")
 	}
 	if err := apply.NewManagedResourceWriter(r.Client).CleanupReconcilePauseSnapshot(ctx, mid, mid.Status.ReconcilePause); err != nil {
 		log.FromContext(ctx).Error(err, "pause Secret cleanup deferred to background collection", "name", mid.Name, "namespace", mid.Namespace)
 	}
-	removeCondition(&mid.Status.Conditions, v1.CondTypeReconcilePaused)
-	removeCondition(&mid.Status.Conditions, v1.CondTypeReconcileAdoption)
+	mid.Status.ReconcilePause = nil
+	delete(mid.Annotations, v1.AnnotationResumePolicy)
 	return nil
 }
 

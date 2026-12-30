@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 
+	v1 "github.com/harmonycloud/opensaola/api/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -211,6 +212,103 @@ func TestPendingLedgerAtomicWithdrawalBeforeUpgrade(t *testing.T) {
 			}
 			if ledgerPending(ledger) == tc.confirmed {
 				t.Fatalf("pending=%t, want confirmed=%t", ledgerPending(ledger), tc.confirmed)
+			}
+		})
+	}
+}
+
+// A pre-upgrade first write has no BeforeDigest and no confirmed deletion base.
+// Recovery may replan an unchanged declaration but must not promote the attempt.
+func TestPendingConfigurationCreateBeforeUpgrade(t *testing.T) {
+	const cfg = "example"
+	setMarker := func(obj *unstructured.Unstructured, key, value string) {
+		a := obj.GetAnnotations()
+		a[key] = value
+		obj.SetAnnotations(a)
+	}
+
+	converter := declaredTestConverter(t)
+	owner := intentUnitOwner()
+	original := intentTestObject(t, `{"atomicMap":{"setting":"keep"}}`)
+	original.SetNamespace(owner.Namespace)
+	original.SetLabels(map[string]string{v1.LabelApp: owner.Name})
+	original.SetAnnotations(map[string]string{
+		v1.LabelConfigurations: cfg, v1.AnnotationConfigurationOwnerUID: string(owner.UID),
+		v1.AnnotationConfigurationWriteID: "first", "example.org/note": "",
+	})
+	for _, tc := range []struct {
+		name       string
+		initialUID string
+		change     func(live, next *unstructured.Unstructured)
+		allow      bool
+	}{
+		{name: "configuration published after POST", allow: true},
+		{name: "write ID only", initialUID: "published", allow: true},
+		{name: "configuration UID replaced", initialUID: "previous"},
+		{name: "configuration UID withdrawn", initialUID: "published", change: func(l, n *unstructured.Unstructured) {
+			unstructured.RemoveNestedField(n.Object, "metadata", "annotations", v1.AnnotationConfigurationUID)
+		}},
+		{name: "configuration UID removed from POST", initialUID: "published", change: func(l, n *unstructured.Unstructured) {
+			unstructured.RemoveNestedField(l.Object, "metadata", "annotations", v1.AnnotationConfigurationUID)
+		}},
+		{name: "missing retry ID", change: func(l, n *unstructured.Unstructured) {
+			unstructured.RemoveNestedField(n.Object, "metadata", "annotations", v1.AnnotationConfigurationWriteID)
+		}},
+		{name: "no creation receipt", change: func(l, n *unstructured.Unstructured) { l.SetManagedFields(nil) }},
+		{name: "different live write ID", change: func(l, n *unstructured.Unstructured) { setMarker(l, v1.AnnotationConfigurationWriteID, "other") }},
+		{name: "different owner", change: func(l, n *unstructured.Unstructured) { setMarker(l, v1.AnnotationConfigurationOwnerUID, "other") }},
+		{name: "different configuration", change: func(l, n *unstructured.Unstructured) { setMarker(l, v1.LabelConfigurations, "other") }},
+		{name: "history already installed", change: func(l, n *unstructured.Unstructured) { setMarker(l, AnnotationResourceIntent, "prior") }},
+		{name: "missing POST marker", change: func(l, n *unstructured.Unstructured) { setMarker(l, AnnotationResourceIntentOperation, "other") }},
+		{name: "withdrawn annotation", change: func(l, n *unstructured.Unstructured) {
+			unstructured.RemoveNestedField(n.Object, "metadata", "annotations", "example.org/note")
+		}},
+		{name: "new label", change: func(l, n *unstructured.Unstructured) {
+			n.SetLabels(map[string]string{v1.LabelApp: owner.Name, "extra": "label"})
+		}},
+		{name: "changed declaration", change: func(l, n *unstructured.Unstructured) { n.Object["spec"] = map[string]any{} }},
+		{name: "missing declared field", change: func(l, n *unstructured.Unstructured) { delete(l.Object, "spec") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			declared := original.DeepCopy()
+			if tc.initialUID != "" {
+				setMarker(declared, v1.AnnotationConfigurationUID, tc.initialUID)
+			}
+			live, next := declared.DeepCopy(), declared.DeepCopy()
+			live.SetUID("target")
+			live.SetResourceVersion("2")
+			setMarker(live, AnnotationResourceIntentOperation, "create-example")
+			live.SetManagedFields([]metav1.ManagedFieldsEntry{{
+				Manager: configurationCreateManager("first"), Operation: metav1.ManagedFieldsOperationUpdate,
+				APIVersion: live.GetAPIVersion(), FieldsType: "FieldsV1", FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:spec":{}}`)},
+			}})
+			if err := unstructured.SetNestedField(live.Object, "external", "spec", "atomicMap", "added"); err != nil {
+				t.Fatal(err)
+			}
+			setMarker(next, v1.AnnotationConfigurationWriteID, "retry")
+			setMarker(next, v1.AnnotationConfigurationUID, "published")
+			if tc.change != nil {
+				tc.change(live, next)
+			}
+			pending := newIntentCandidate(owner, live, declared, nil, cfg, "schema", nil)
+			pending.BaseResourceVersion = "1"
+			pending.Attempt = &intentAttempt{ID: "interrupted", AtomicWithdrawals: true}
+			ledger, err := buildIntentLedger(owner, live, pending)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cli := intentUnitClient(t, owner, live, ledger)
+			w := ManagedResourceWriter{Client: cli, Reader: cli}
+			history, err := w.loadResourceHistory(t.Context(), owner, live, cfg, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			base, err := w.resolvePendingIntent(t.Context(), owner, live, next, converter, "schema", history)
+			if base != nil || (err == nil) != tc.allow || err != nil && !strings.Contains(err.Error(), "only partially verified") {
+				t.Fatalf("unexpected recovery: base=%v, err=%v", base, err)
+			}
+			if !ledgerPending(history.secret) || !reflect.DeepEqual(declared, history.pending.Desired) {
+				t.Fatal("retry changed the unconfirmed history")
 			}
 		})
 	}

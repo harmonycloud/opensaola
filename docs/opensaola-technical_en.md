@@ -1269,22 +1269,18 @@ The MO switches to the target `spec.baseline` and carries over only `globe` and 
 
 ### 9.1 Middleware Deletion
 
-When a Middleware is deleted (NotFound detected during Reconcile):
-1. Get cached copy from `MiddlewareCache`
-2. Call `HandleResource(Delete)`:
-   - Delete extra resources created by MiddlewareConfigurations in reverse order
-   - Delete the CustomResource
-3. Clear cache
+When a MID has a deletion timestamp, the controller reads its package and baseline references from the live object. It consults the cache only for missing legacy fields.
+
+1. Clean up Configuration resources using the publication inventory or legacy resource markers. Verify ownership before deleting the primary CR.
+2. Keep the finalizer and retry if reading or cleaning up resources fails. Missing success conditions alone do not prove that no children exist. Cleanup can be skipped only when required identity fields or the baseline are missing before cleanup begins and there is no evidence of attempted publication or writes.
+3. Remove the finalizer and evict the cache entry after cleanup.
 
 ### 9.2 MiddlewareOperator Deletion
 
-When a MiddlewareOperator is deleted:
-1. Get cached copy from `MiddlewareOperatorCache`
-2. Call `HandleResource(Delete)`:
-   - Delete extra resources in reverse order
-   - Delete RBAC resources (SA, Role/ClusterRole, RB/CRB)
-   - Delete Deployment
-3. Clear cache
+1. Verify RBAC ownership against the current MO. Mark verified legacy ClusterRoles and ClusterRoleBindings with `middleware.cn/operator-uid` before cleanup so a retry can identify them after a partial deletion.
+2. Clean up Configuration resources, then delete owned roles, bindings and service accounts using UID and resource version preconditions. Delete the primary Deployment last. An absent target counts as already removed.
+3. RBAC read, marking or deletion failures emit `RBACCleanupFailed`. These and other cleanup failures retain the finalizer for retry. Preserve foreign objects with an `RBACResourcePreserved` event and objects with insufficient ownership evidence with an `RBACOwnershipUnknown` warning.
+4. Remove the finalizer and evict the cache entry after cleanup. The completion event is `DeletedWithPreservedRBAC` if any RBAC objects were intentionally preserved.
 
 ### 9.3 MiddlewarePackage Uninstallation
 

@@ -29,12 +29,17 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
 	"sigs.k8s.io/structured-merge-diff/v6/schema"
+	"sigs.k8s.io/structured-merge-diff/v6/value"
 )
 
-// A history may authorize a withdrawal even when the field is absent from both
-// the new declaration and live. Check its entire recorded surface before planning.
+// A normal same-GVK rebase checks individual whole-field writes in the
+// resulting plan. Pending deletions and API-version transitions still need
+// the full historical topology before their obligations can be recovered.
 func (w *ManagedResourceWriter) verifyIntentSchema(ctx context.Context, owner client.Object, c managedfields.TypeConverter, hash string, record *resourceIntent, live, desired *unstructured.Unstructured) error {
 	if record == nil || record.matchesSchema(hash) {
+		return nil
+	}
+	if record.Desired.GroupVersionKind() == live.GroupVersionKind() && !intentHasPendingDeletion(record) {
 		return nil
 	}
 	now, ok := c.(*resolvedIntentModel)
@@ -46,6 +51,59 @@ func (w *ManagedResourceWriter) verifyIntentSchema(ctx context.Context, owner cl
 		return err
 	}
 	return compareIntentTopology(old, now, record, live, desired)
+}
+
+// A schema rebase must preserve the old declaration whenever no deletion is
+// waiting for confirmation. Pending withdrawals keep the old topology fence so
+// a retry cannot silently reinterpret a partially completed removal.
+func intentHasPendingDeletion(record *resourceIntent) bool {
+	if record == nil {
+		return false
+	}
+	if record.pendingDeletion {
+		return true
+	}
+	return record.Attempt != nil && (len(record.Attempt.Deletions) > 0 || len(record.Attempt.NamedEmptyLists) > 0 || record.Attempt.AtomicReleaseOperation != "")
+}
+
+// Read the raw declaration without filling list keys from the new schema.
+// Two old members matching the same new identity are never proof of ownership.
+func declaredPathValue(previous *unstructured.Unstructured, path fieldpath.Path) (any, bool) {
+	current, found, _ := lookupDeclaration(previous, path)
+	return current, found
+}
+
+// Ambiguous historical keys cannot authorize a replacement or withdrawal.
+func lookupDeclaration(previous *unstructured.Unstructured, path fieldpath.Path) (any, bool, bool) {
+	if previous == nil {
+		return nil, false, false
+	}
+	var current any = previous.Object
+	for _, element := range path {
+		if element.FieldName != nil {
+			object, _ := current.(map[string]any)
+			var found bool
+			current, found = object[*element.FieldName]
+			if !found {
+				return nil, false, false
+			}
+			continue
+		}
+		items, _ := current.([]any)
+		found := false
+		for i, item := range items {
+			if matchesIntentMember(value.NewValueInterface(item), schema.Atom{Map: &schema.Map{}}, element, i) {
+				if found {
+					return nil, false, true
+				}
+				current, found = item, true
+			}
+		}
+		if !found {
+			return nil, false, false
+		}
+	}
+	return current, true, false
 }
 
 func compareIntentTopology(old, now *resolvedIntentModel, record *resourceIntent, live, desired *unstructured.Unstructured) error {

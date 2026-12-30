@@ -42,9 +42,15 @@ type DeclaredIntentMergeResult struct {
 	atomicReleases    []DeclaredDeletionCheck // omissions verified on submission, not against defaulted receipts
 }
 
+const (
+	changedExternally = "historically declared value was changed externally"
+	changedLegacy     = changedExternally + " under legacy deletion policy"
+)
+
 // Public diagnostics contain only redacted paths and fixed reasons. Actual
 // associative keys remain private and must never appear in Events or logs.
 type DeclaredDeletionConflict struct {
+	path   fieldpath.Path
 	Path   string
 	Reason string
 }
@@ -71,7 +77,7 @@ func (p *DeclaredIntentMergeResult) DeletionConflictError() error {
 }
 
 func (m *intentDeclaredMerger) blockDeletion(path fieldpath.Path, reason string) {
-	m.blocked = append(m.blocked, DeclaredDeletionConflict{Path: safeDeclaredPath(path), Reason: reason})
+	m.blocked = append(m.blocked, DeclaredDeletionConflict{Path: safeDeclaredPath(path), Reason: reason, path: append(fieldpath.Path{}, path...)})
 }
 
 func declaredDeletionCheck(path fieldpath.Path) DeclaredDeletionCheck {
@@ -351,7 +357,10 @@ func (check DeclaredDeletionCheck) hasPayload(item any) bool {
 }
 
 type declaredDeletionLookup struct {
-	merger *intentDeclaredMerger
+	// Optional private copy of a review path. Replace list keys with
+	// their live offsets without disclosing any key values.
+	location fieldpath.Path
+	merger   *intentDeclaredMerger
 	// Logical paths include private key values only in memory, never diagnostics.
 	lists map[string]map[string]intentDeclaredMember
 }
@@ -439,6 +448,9 @@ func (l *declaredDeletionLookup) find(root any, rootType intentDeclaredType, pat
 			if !exists {
 				return intentDeclaredValue{}, typ, nil
 			}
+			if l.location != nil {
+				l.location[i] = fieldpath.PathElement{Index: &member.position}
+			}
 			current = member.value
 			typ = declaredListChildType(atom, opaque)
 		default:
@@ -468,6 +480,119 @@ func declaredMapChildType(atom schema.Atom, opaque bool, key string) (intentDecl
 // genuine external edits and external Apply protection block the transaction.
 func PlanLegacyResourceIntentDeletions(converter managedfields.TypeConverter, before, live, desired *unstructured.Unstructured, protected *fieldpath.Set) (*DeclaredIntentMergeResult, error) {
 	return planLegacyResourceIntentDeletions(converter, before, live, desired, protected, declaredUpdate)
+}
+
+// V1 owned a whole opaque list. Every old item must still be intact and
+// in its original relative order. An inserted item is safe only if it is
+// explicitly carried over unchanged. Apply the same proof to nested lists.
+func intactLegacyList(before, live, desired any) bool {
+	old, ok := before.([]any)
+	current, isList := live.([]any)
+	next, _ := desired.([]any)
+	if !ok || !isList || len(old) == 0 || len(old) > len(current) {
+		return false
+	}
+	previous, oldOK := uniqueMembers(old)
+	_, liveOK := uniqueMembers(current)
+	target, nextOK := uniqueMembers(next)
+	if !oldOK || !liveOK || !nextOK {
+		return false
+	}
+	seen := 0
+	for _, raw := range current {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			return false
+		}
+		name, ok := item["name"].(string)
+		if !ok {
+			return false
+		}
+		var kept map[string]any
+		if j, present := target[name]; present {
+			kept, ok = next[j].(map[string]any)
+			if !ok {
+				return false
+			}
+		}
+		i, known := previous[name]
+		if !known {
+			if !reflect.DeepEqual(item, kept) {
+				return false
+			}
+			continue
+		}
+		if i != seen {
+			return false
+		}
+		seen++
+		b, ok := old[i].(map[string]any)
+		if !ok {
+			return false
+		}
+		for k, v := range b {
+			got, present := item[k]
+			if !present || (!reflect.DeepEqual(got, v) && (kept == nil || !intactLegacyList(v, got, kept[k]))) {
+				return false
+			}
+		}
+		if kept != nil {
+			continue
+		}
+		// Only empty supplements can be carried when retiring a member.
+		for k, v := range item {
+			if _, owned := b[k]; owned {
+				continue
+			}
+			if extra, ok := v.(map[string]any); !ok || len(extra) > 0 {
+				return false
+			}
+		}
+	}
+	return seen == len(old)
+}
+
+func legacyCollectionWithdrawal(before, live, wanted any) bool {
+	old, _ := before.([]any)
+	current, _ := live.([]any)
+	next, _ := wanted.([]any)
+	for _, item := range old {
+		b, _ := item.(map[string]any)
+		find := func(items []any) map[string]any {
+			for _, v := range items {
+				m, _ := v.(map[string]any)
+				if m["name"] == b["name"] {
+					return m
+				}
+			}
+			return nil
+		}
+		l, d := find(current), find(next)
+		if l == nil || d == nil {
+			continue
+		}
+		for key, v := range b {
+			prior, wasList := v.([]any)
+			actual, _ := l[key].([]any)
+			requested, _ := d[key].([]any)
+			if !wasList || len(prior) == 0 || len(actual) == 0 {
+				continue
+			}
+			if len(requested) == 0 {
+				return true
+			}
+			existing, _ := uniqueMembers(actual)
+			kept, _ := uniqueMembers(requested)
+			names, _ := uniqueMembers(prior)
+			for name := range names {
+				_, present := existing[name]
+				if _, keep := kept[name]; present && !keep {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func planLegacyResourceIntentDeletions(converter managedfields.TypeConverter, before, live, desired *unstructured.Unstructured, protected *fieldpath.Set, mode declaredMergeMode) (*DeclaredIntentMergeResult, error) {
@@ -558,6 +683,27 @@ func planLegacyResourceIntentDeletions(converter managedfields.TypeConverter, be
 		return merger.deletionProtected(t.path) || intentPathsOverlap(externalChanges, t.path) &&
 			!merger.equivalent(t.before.value, t.live.value, t.typ, t.path)
 	}
+	// Use the ordinary planner for proven whole-list edits, retaining even
+	// empty supplemental objects. Verify their omissions against the API reply.
+	type listEdit struct {
+		path  fieldpath.Path
+		value intentDeclaredValue
+	}
+	var edits []listEdit
+	editList := func(t removedTarget, wanted intentDeclaredValue) (bool, error) {
+		if len(t.path) == 0 || t.path[len(t.path)-1].FieldName == nil || merger.deletionProtected(t.path) || !intactLegacyList(t.before.value, t.live.value, wanted.value) {
+			return false, nil
+		}
+		if _, named, err := declaredListKeys(schema.Atom{}, true, t.path, t.before, t.live, wanted); err != nil || !named {
+			return false, err
+		}
+		val, err := merger.merge(t.before, t.live, wanted, wanted, t.typ, t.path, false)
+		if err != nil {
+			return false, err
+		}
+		edits = append(edits, listEdit{append(fieldpath.Path{}, t.path...), val})
+		return true, nil
+	}
 	// A conflict on a keyed member also blocks removal of its children.
 	blockedItems := fieldpath.NewSet()
 	for _, t := range targets {
@@ -570,6 +716,15 @@ func planLegacyResourceIntentDeletions(converter managedfields.TypeConverter, be
 		atom, opaque, err := merger.resolve(target.typ, path)
 		if err != nil {
 			return nil, err
+		}
+		if opaque && !intentPathsOverlap(blockedItems, path) && !reflect.DeepEqual(target.before.value, target.live.value) {
+			handled, editErr := editList(target, intentDeclaredValue{})
+			if editErr != nil {
+				return nil, editErr
+			}
+			if handled {
+				continue
+			}
 		}
 		field := len(path) > 0 && path[len(path)-1].FieldName != nil
 		previousMap, wasMap := target.before.value.(map[string]any)
@@ -592,7 +747,7 @@ func planLegacyResourceIntentDeletions(converter managedfields.TypeConverter, be
 			merger.retain(path)
 			continue
 		}
-		reason := "historically declared value was changed externally under legacy deletion policy"
+		reason := changedLegacy
 		if merger.deletionProtected(path) {
 			reason = "field is protected by another Apply manager"
 		}
@@ -629,8 +784,19 @@ func planLegacyResourceIntentDeletions(converter managedfields.TypeConverter, be
 			return err
 		}
 		if opaque {
-			if _, named, err := declaredListKeys(atom, true, path, target.live, wanted); err != nil || named {
+			if _, named, err := declaredListKeys(atom, true, path, target.live, wanted); err != nil {
 				return err
+			} else if named {
+				edited, editErr := editList(target, wanted)
+				if editErr != nil || edited {
+					return editErr
+				}
+				// A plain overlay would leave withdrawn child lists in place while
+				// other fields (for example a referenced volume) are deleted.
+				if legacyCollectionWithdrawal(target.before.value, target.live.value, wanted.value) {
+					merger.blockDeletion(path, "legacy list changed before a collection withdrawal")
+				}
+				return nil
 			}
 			// Ambiguous v1 names grant no authority over individual items.
 			if _, named, err := declaredListKeys(atom, true, path, target.before); named || err != nil {
@@ -662,6 +828,26 @@ func planLegacyResourceIntentDeletions(converter managedfields.TypeConverter, be
 		return nil, fmt.Errorf("schema converter returned unsupported legacy deletion result")
 	}
 	result = result.DeepCopy()
+	updated := declaredDeletionLookup{merger: &merger}
+	for _, edit := range edits {
+		parent, _, err := updated.find(result.Object, root, edit.path[:len(edit.path)-1])
+		if err != nil {
+			return nil, err
+		}
+		m, ok := parent.value.(map[string]any)
+		if !ok {
+			if !edit.value.present {
+				continue
+			}
+			return nil, fmt.Errorf("cannot retain legacy member at %s", safeDeclaredPath(edit.path))
+		}
+		field := *edit.path[len(edit.path)-1].FieldName
+		if edit.value.present {
+			m[field] = edit.value.value
+		} else {
+			delete(m, field)
+		}
+	}
 	restoreIntentSystemFields(result, live)
 	preserved := sortedFieldNames(merger.retained)
 	return &DeclaredIntentMergeResult{Object: result, PreservedExternal: preserved, BlockedDeletions: merger.blocked, DeletionChecks: compactDeclaredDeletionChecks(merger.checks), atomicReleases: merger.atomicReleases}, nil
